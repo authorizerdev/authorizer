@@ -371,6 +371,14 @@ export const emailTemplateVariables = {
 		description: `CIBA approval: the API the agent will call`,
 		value: '{.resource}}',
 	},
+	scopes: {
+		description: `CIBA approval: requested scopes, a list (use {{range .scopes}}{{.}}{{end}})`,
+		value: '{range .scopes}}{{.}} {{end}',
+	},
+	details: {
+		description: `CIBA approval: the action as key/value rows (use {{range .details}}{{.key}}: {{.value}}{{end}})`,
+		value: '{range .details}}{{.key}}: {{.value}} {{end}',
+	},
 };
 
 // cibaEmailTemplateVariables are only rendered for the CIBA approval email.
@@ -380,6 +388,8 @@ export const cibaEmailTemplateVariables = [
 	'approval_url',
 	'expires_in_minutes',
 	'resource',
+	'scopes',
+	'details',
 ];
 
 export const webhookPayloadExample: string = `{
