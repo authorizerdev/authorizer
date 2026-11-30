@@ -123,6 +123,7 @@ Deploy production ready Authorizer instance using one click deployment options a
 | ZopDay | <a target="_blank" href="https://zop.dev/zopday/app/deploy?image=docker.io/lakhansamani/authorizer-oneclick:latest&port=8080&utm_source=github&utm_medium=one_click&utm_content=authorizer"><img src="https://zop.dev/deploytozopday-inkhard.svg" alt="Deploy on ZopDay" /></a> | [docs](https://github.com/authorizerdev/authorizer-oneclick) |
 | Railyard | <a target="_blank" href="https://app.railyard.run/deploy?repo=https://github.com/authorizerdev/authorizer"><img src="https://app.railyard.run/deploy/badge" alt="Deploy to Railyard" /></a> | [docs](https://railyard.run/docs/deploy-button/) |
 | Pethost | <a target="_blank" href="https://pethost.dev/templates/authorizer/"><img src="https://pethost.dev/button.svg" alt="Deploy on Pethost" /></a> | [docs](https://pethost.dev/templates/authorizer/) |
+| Simafri | <a target="_blank" href="https://www.simafri.com/en/guides/self-host-authorizer/"><img src="https://www.simafri.com/assets/img/self-host-on-simafri.svg" alt="Self-host on Simafri" /></a> | [docs](https://www.simafri.com/en/guides/self-host-authorizer/) |
 
 
 ### Deploy Authorizer Using Source Code
