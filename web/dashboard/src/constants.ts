@@ -373,11 +373,11 @@ export const emailTemplateVariables = {
 	},
 	scopes: {
 		description: `CIBA approval: requested scopes, a list (use {{range .scopes}}{{.}}{{end}})`,
-		value: '{range .scopes}}{{.}} {{end}',
+		value: '{.scopes}}',
 	},
 	details: {
 		description: `CIBA approval: the action as key/value rows (use {{range .details}}{{.key}}: {{.value}}{{end}})`,
-		value: '{range .details}}{{.key}}: {{.value}} {{end}',
+		value: '{.details}}',
 	},
 };
 
