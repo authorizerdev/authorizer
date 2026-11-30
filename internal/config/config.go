@@ -152,6 +152,27 @@ type Config struct {
 	// Requires AuthorizerURL. Startup refuses the combination without it —
 	// see MCPResource for why.
 	MCPEnabled bool
+
+	// EnableCIBA serves OpenID CIBA Core 1.0 in poll mode: the backchannel
+	// authentication endpoint, the approval page and the CIBA grant. Off by
+	// default. Each client must also opt in (backchannel_token_delivery_mode).
+	EnableCIBA bool
+	// CIBARequestTTL is a CIBA request's lifetime in seconds (expires_in).
+	CIBARequestTTL int64
+	// CIBAPollInterval is the minimum seconds between token polls (interval).
+	CIBAPollInterval int64
+	// CIBAMaxRequestsPerUser caps requests one client may make for one user per
+	// CIBARequestTTL window.
+	CIBAMaxRequestsPerUser int64
+	// CIBAMaxRequestsPerUserTotal caps requests all clients together may make
+	// for one user per CIBARequestTTL window.
+	CIBAMaxRequestsPerUserTotal int64
+	// CIBAStepUpMaxAge is how recently, in seconds, the approving session must
+	// have signed in.
+	CIBAStepUpMaxAge int64
+	// CIBAAuthorizationDetailsTypes lists the RFC 9396 authorization_details
+	// types accepted on CIBA requests. Empty refuses all of them.
+	CIBAAuthorizationDetailsTypes []string
 	// GRPCInsecure permits cleartext gRPC. For local dev only; production
 	// should always set TLS material.
 	GRPCInsecure bool

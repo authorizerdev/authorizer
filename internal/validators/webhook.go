@@ -8,19 +8,20 @@ import "github.com/authorizerdev/authorizer/internal/constants"
 // registering a webhook for any of them was rejected as invalid - the whole
 // SCIM webhook feature had no working configuration path.
 var validWebhookEventNames = map[string]bool{
-	constants.UserCreatedWebhookEvent:       true,
-	constants.UserLoginWebhookEvent:         true,
-	constants.UserSignUpWebhookEvent:        true,
-	constants.UserDeletedWebhookEvent:       true,
-	constants.UserAccessEnabledWebhookEvent: true,
-	constants.UserAccessRevokedWebhookEvent: true,
-	constants.UserDeactivatedWebhookEvent:   true,
-	constants.UserProvisionedWebhookEvent:   true,
-	constants.UserDeprovisionedWebhookEvent: true,
-	constants.UserScimUpdatedWebhookEvent:   true,
-	constants.GroupCreatedWebhookEvent:      true,
-	constants.GroupUpdatedWebhookEvent:      true,
-	constants.GroupDeletedWebhookEvent:      true,
+	constants.UserCreatedWebhookEvent:           true,
+	constants.UserLoginWebhookEvent:             true,
+	constants.UserSignUpWebhookEvent:            true,
+	constants.UserDeletedWebhookEvent:           true,
+	constants.UserAccessEnabledWebhookEvent:     true,
+	constants.UserAccessRevokedWebhookEvent:     true,
+	constants.UserDeactivatedWebhookEvent:       true,
+	constants.UserProvisionedWebhookEvent:       true,
+	constants.UserDeprovisionedWebhookEvent:     true,
+	constants.UserScimUpdatedWebhookEvent:       true,
+	constants.GroupCreatedWebhookEvent:          true,
+	constants.GroupUpdatedWebhookEvent:          true,
+	constants.GroupDeletedWebhookEvent:          true,
+	constants.UserApprovalRequestedWebhookEvent: true,
 }
 
 // IsValidWebhookEventName to validate webhook event name

@@ -115,6 +115,11 @@ func getDefaultTemplate(event string) *model.EmailTemplate {
 			Subject:  templates.OtpEmailSubject,
 			Template: templates.OtpEmailTemplate,
 		}
+	case constants.CIBAApprovalEmailEvent:
+		return &model.EmailTemplate{
+			Subject:  templates.CIBAApprovalSubject,
+			Template: templates.CIBAApprovalTemplate,
+		}
 	default:
 		return nil
 	}

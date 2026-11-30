@@ -163,6 +163,24 @@ func init() {
 			"comparison must not depend on a request header. Off by default — it is a new "+
 			"internet-facing authenticated surface")
 
+	// CIBA flags (OpenID CIBA Core 1.0, poll mode)
+	f.BoolVar(&rootArgs.config.EnableCIBA, "enable-ciba", false,
+		"Serve OpenID CIBA (poll mode): POST <url>/oauth/bc-authorize, the approval page at <url>/oauth/bc-approve "+
+			"and the CIBA grant. Clients must also be registered for it (backchannel_token_delivery_mode=poll). "+
+			"Requires an https --url (or http on a loopback host). Beta; off by default")
+	f.Int64Var(&rootArgs.config.CIBARequestTTL, "ciba-request-ttl", 300,
+		"Lifetime of a CIBA request in seconds (1-600). requested_expiry may shorten it")
+	f.Int64Var(&rootArgs.config.CIBAPollInterval, "ciba-poll-interval", 5,
+		"Minimum seconds between CIBA token polls (1-60)")
+	f.Int64Var(&rootArgs.config.CIBAMaxRequestsPerUser, "ciba-max-requests-per-user", 3,
+		"CIBA requests one client may make for one user per request-TTL window")
+	f.Int64Var(&rootArgs.config.CIBAMaxRequestsPerUserTotal, "ciba-max-requests-per-user-total", 10,
+		"CIBA requests all clients together may make for one user per request-TTL window")
+	f.Int64Var(&rootArgs.config.CIBAStepUpMaxAge, "ciba-step-up-max-age", 300,
+		"Seconds since sign-in after which the user must sign in again before approving a CIBA request")
+	f.StringSliceVar(&rootArgs.config.CIBAAuthorizationDetailsTypes, "ciba-authorization-details-types", nil,
+		"RFC 9396 authorization_details types accepted on CIBA requests, comma-separated. Empty refuses all")
+
 	// Organization flags
 	f.StringVar(&rootArgs.config.OrganizationLogo, "organization-logo", defaultOrganizationLogo, "Logo of the organization")
 	f.StringVar(&rootArgs.config.OrganizationName, "organization-name", defaultOrganizationName, "Name of the organization")
@@ -440,6 +458,11 @@ func runRoot(c *cobra.Command, args []string) {
 		os.Exit(1)
 	}
 
+	if err := validateCIBAConfig(&rootArgs.config); err != nil {
+		fmt.Fprintln(os.Stderr, err.Error())
+		os.Exit(1)
+	}
+
 	if err := validateRedirectURIs(&rootArgs.config); err != nil {
 		fmt.Fprintln(os.Stderr, err.Error())
 		os.Exit(1)
@@ -533,6 +556,10 @@ func runRoot(c *cobra.Command, args []string) {
 	// become permanent.
 	if rootArgs.config.OAuthAllowUnverifiedProviderEmail {
 		log.Warn().Msg("--oauth-allow-unverified-provider-email is set: a social login whose provider does not attest the email address may still sign up or return to an account that same provider owns. Cross-credential takeover is still blocked, but two principals of the SAME provider (e.g. two Entra tenants) can collide on one address. Pin --microsoft-tenant-id, set --microsoft-allowed-tenants, or enable the xms_edov optional claim, then remove this flag. See docs/email-verification-contract.md.")
+	}
+
+	for _, w := range cibaStartupWarnings(&rootArgs.config) {
+		log.Warn().Msg(w)
 	}
 
 	// Initialize prometheus metrics
@@ -950,6 +977,74 @@ func validateRedirectURIs(cfg *config.Config) error {
 		}
 	}
 	return nil
+}
+
+// validateCIBAConfig refuses a CIBA configuration that is unsafe or cannot
+// work. CIBA Core 1.0 §7: "Communication with the Backchannel Authentication
+// Endpoint MUST utilize TLS." The approval links and the issuer are built from
+// --url, so that is what is checked; a TLS-terminating proxy in front of a
+// plain listener is fine as long as --url says https.
+func validateCIBAConfig(cfg *config.Config) error {
+	if !cfg.EnableCIBA {
+		return nil
+	}
+	u, err := url.Parse(parsers.SanitizeAuthorizerURL(cfg.AuthorizerURL))
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("--enable-ciba requires a valid --url")
+	}
+	if u.Scheme != "https" && !isLoopbackHost(u.Hostname()) {
+		return fmt.Errorf("--enable-ciba requires an https --url (CIBA Core 1.0 §7 requires TLS); "+
+			"http is accepted only on a loopback host for local development, got %q", cfg.AuthorizerURL)
+	}
+	switch {
+	case cfg.CIBARequestTTL < 1 || cfg.CIBARequestTTL > 600:
+		return fmt.Errorf("--ciba-request-ttl must be between 1 and 600 seconds")
+	case cfg.CIBAPollInterval < 1 || cfg.CIBAPollInterval > 60:
+		return fmt.Errorf("--ciba-poll-interval must be between 1 and 60 seconds")
+	case cfg.CIBAMaxRequestsPerUser < 1 || cfg.CIBAMaxRequestsPerUserTotal < 1:
+		return fmt.Errorf("--ciba-max-requests-per-user and --ciba-max-requests-per-user-total must be at least 1")
+	case cfg.CIBAStepUpMaxAge < 1:
+		return fmt.Errorf("--ciba-step-up-max-age must be at least 1 second")
+	}
+	for _, t := range cfg.CIBAAuthorizationDetailsTypes {
+		if strings.TrimSpace(t) == "" {
+			return fmt.Errorf("--ciba-authorization-details-types must not contain an empty type")
+		}
+	}
+	return nil
+}
+
+// cibaStartupWarnings returns the CIBA misconfigurations that do not stop the
+// server but would stop requests from being approved.
+func cibaStartupWarnings(cfg *config.Config) []string {
+	if !cfg.EnableCIBA {
+		return nil
+	}
+	var warnings []string
+	if !cfg.IsEmailServiceEnabled {
+		warnings = append(warnings, "CIBA: SMTP is not configured, so approval requests reach users only through a "+
+			"webhook registered for user.approval_requested")
+	}
+	if cfg.EnableMagicLinkLogin && !cfg.EnableBasicAuthentication && !cfg.EnableMobileBasicAuthentication {
+		warnings = append(warnings, "CIBA: magic link is the only password-style sign-in enabled. A magic-link "+
+			"session cannot approve a CIBA request (the approval link also arrives by email), so users need a "+
+			"passkey, social or SSO sign-in to approve")
+	}
+	if host := parsers.SanitizeAuthorizerURL(cfg.AuthorizerURL); host != "" &&
+		!validators.IsValidRedirectURI(host+"/oauth/bc-approve", cfg.AllowedOrigins, host) {
+		warnings = append(warnings, "CIBA: --allowed-origins does not include this server's own origin, so the "+
+			"login page cannot return users to the approval page after they sign in. Add "+host+" to --allowed-origins")
+	}
+	return warnings
+}
+
+// isLoopbackHost reports whether host is localhost or a loopback IP.
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // validateMCPConfig refuses a configuration that would enable MCP without a
