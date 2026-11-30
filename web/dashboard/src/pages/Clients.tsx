@@ -170,6 +170,11 @@ const Clients = () => {
 									</TableCell>
 									<TableCell className="max-w-[220px] text-sm">
 										{clientItem.name}
+										{clientItem.backchannel_token_delivery_mode === 'poll' && (
+											<Badge variant="secondary" className="ml-2">
+												CIBA
+											</Badge>
+										)}
 									</TableCell>
 									<TableCell className="max-w-[300px]">
 										<div className="flex flex-wrap gap-1">
