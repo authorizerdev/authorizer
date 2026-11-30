@@ -83,7 +83,7 @@ func (h *httpProvider) handleCIBAGrant(gc *gin.Context, client *schemas.Client, 
 			return
 		}
 		if !claimed {
-			_, _ = h.MemoryStoreProvider.IncrementCache(cibaSlowdownsKey(reqHash), req.ExpiresAt-now+cibaGraceSeconds)
+			_, _ = h.MemoryStoreProvider.IncrementCache(cibaSlowdownsKey(reqHash), cibaRemainingTTL(req, now))
 			fail(http.StatusBadRequest, "slow_down", "Polling too fast; increase the interval by 5 seconds")
 			return
 		}
@@ -99,7 +99,7 @@ func (h *httpProvider) handleCIBAGrant(gc *gin.Context, client *schemas.Client, 
 	}
 
 	// Single redemption (CIBA §10.1.1): claimed before minting.
-	claimed, err := h.MemoryStoreProvider.SetCacheNX(cibaRedeemedKey(reqHash), "1", req.ExpiresAt-now+cibaGraceSeconds)
+	claimed, err := h.MemoryStoreProvider.SetCacheNX(cibaRedeemedKey(reqHash), "1", cibaRemainingTTL(req, now))
 	if err != nil {
 		fail(http.StatusInternalServerError, "server_error", "Could not process the request")
 		return
@@ -198,6 +198,15 @@ func (h *httpProvider) handleCIBAGrant(gc *gin.Context, client *schemas.Client, 
 		resp["authorization_details"] = details
 	}
 	gc.JSON(http.StatusOK, resp)
+}
+
+// cibaRemainingTTL is how long state tied to req must live: until its record
+// expires. Never below 1 second, because a TTL of 0 means "no expiry" to Redis.
+func cibaRemainingTTL(req *cibaRequest, now int64) int64 {
+	if ttl := req.ExpiresAt - now + cibaGraceSeconds; ttl > 1 {
+		return ttl
+	}
+	return 1
 }
 
 // cibaIDTokenUser is the user as the CIBA ID token may describe them: the id

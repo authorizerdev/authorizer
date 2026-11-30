@@ -304,10 +304,6 @@ func (h *httpProvider) cibaUserCanBeAsked(gc *gin.Context, client *schemas.Clien
 	if err != nil {
 		return nil, err
 	}
-	total, err := h.MemoryStoreProvider.IncrementCache(cibaCapTotalKey(userHash, window), 2*ttl)
-	if err != nil {
-		return nil, err
-	}
 	// Both lookups run for every request, whether or not the user exists, so
 	// an unknown user costs the same storage round trips as a known one.
 	user, userErr := h.StorageProvider.GetUserByID(gc, userID)
@@ -326,8 +322,24 @@ func (h *httpProvider) cibaUserCanBeAsked(gc *gin.Context, client *schemas.Clien
 			inOrg = m.Active()
 		}
 	}
-	if userErr != nil || !inOrg || user.RevokedTimestamp != nil ||
-		blocked != "" || perClient > h.Config.CIBAMaxRequestsPerUser || total > h.Config.CIBAMaxRequestsPerUserTotal {
+	deliverable := userErr == nil && inOrg && user.RevokedTimestamp == nil &&
+		blocked == "" && perClient <= h.Config.CIBAMaxRequestsPerUser
+	// The cross-client total counts only requests that would reach the user,
+	// so one client (blocked, out of org, or over its own cap) cannot use up
+	// the user's budget and silence every other agent. Non-deliverable
+	// requests read the counter instead, so both paths make one round trip.
+	totalKey := cibaCapTotalKey(userHash, window)
+	if !deliverable {
+		if _, err := h.MemoryStoreProvider.GetCache(totalKey); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	}
+	total, err := h.MemoryStoreProvider.IncrementCache(totalKey, 2*ttl)
+	if err != nil {
+		return nil, err
+	}
+	if total > h.Config.CIBAMaxRequestsPerUserTotal {
 		return nil, nil
 	}
 	return user, nil
@@ -346,6 +358,7 @@ func (h *httpProvider) notifyCIBAUser(ctx context.Context, user *schemas.User, r
 		}
 		expiresInMinutes := (ttl + 59) / 60
 		err := h.EmailProvider.SendEmail([]string{refs.StringValue(user.Email)}, constants.CIBAApprovalEmailEvent, map[string]interface{}{
+			"user":               user.ToMap(),
 			"organization":       utils.GetOrganization(h.Config),
 			"agent_name":         req.ClientName,
 			"binding_message":    req.BindingMessage,

@@ -164,15 +164,17 @@ func (h *httpProvider) loadCIBADecision(reqHash string) (*cibaDecision, error) {
 // of one id cannot multiply the per-user caps.
 var cibaUserIDPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
-// cibaSafeText reports whether s is valid UTF-8 with no control (Cc) or
-// format (Cf) characters. Cf covers bidi overrides and zero-width characters,
-// which could make a message display differently from what it says.
+// cibaSafeText reports whether s is valid UTF-8 with no control (Cc), format
+// (Cf) or line/paragraph separator (Zl, Zp) characters. Cf covers bidi
+// overrides and zero-width characters, which could make a message display
+// differently from what it says.
 func cibaSafeText(s string) bool {
 	if !utf8.ValidString(s) {
 		return false
 	}
 	for _, r := range s {
-		if unicode.Is(unicode.Cc, r) || unicode.Is(unicode.Cf, r) {
+		if unicode.Is(unicode.Cc, r) || unicode.Is(unicode.Cf, r) ||
+			unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) {
 			return false
 		}
 	}
@@ -323,7 +325,11 @@ func isUnderAuthorizerURL(resource, base string) bool {
 	if err != nil {
 		return true
 	}
-	if !strings.EqualFold(r.Scheme, b.Scheme) || !strings.EqualFold(r.Host, b.Host) {
+	// Compare hosts only: scheme and port are ignored, and a trailing dot or
+	// letter case does not make the same host different. Over-refusing a
+	// same-host resource is safe; under-refusing is the bug.
+	host := func(u *url.URL) string { return strings.TrimSuffix(strings.ToLower(u.Hostname()), ".") }
+	if host(r) != host(b) {
 		return false
 	}
 	basePath := strings.TrimRight(b.Path, "/")

@@ -26,6 +26,18 @@ func TestValidateCIBAConfig(t *testing.T) {
 	for _, u := range []string{"http://auth.example.com", "", "auth.example.com"} {
 		assert.Error(t, validateCIBAConfig(validCIBAConfig(u)), "CIBA §7 requires TLS: %q", u)
 	}
+	t.Run("non-atomic memory stores need Redis", func(t *testing.T) {
+		for _, db := range []string{"dynamodb", "cassandradb", "scylladb"} {
+			c := validCIBAConfig("https://auth.example.com")
+			c.DatabaseType = db
+			assert.Error(t, validateCIBAConfig(c), db)
+			c.RedisURL = "redis://localhost:6379"
+			assert.NoError(t, validateCIBAConfig(c), db+" with redis")
+		}
+		c := validCIBAConfig("https://auth.example.com")
+		c.DatabaseType = "postgres"
+		assert.NoError(t, validateCIBAConfig(c))
+	})
 	for name, mutate := range map[string]func(*config.Config){
 		"ttl too long":      func(c *config.Config) { c.CIBARequestTTL = 601 },
 		"ttl zero":          func(c *config.Config) { c.CIBARequestTTL = 0 },

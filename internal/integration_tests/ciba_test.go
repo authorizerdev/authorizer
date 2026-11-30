@@ -384,6 +384,24 @@ func TestCIBAPollFlow(t *testing.T) {
 		assert.NotEqual(t, http.StatusOK, resp.StatusCode)
 	})
 
+	t.Run("the CIBA token cannot be exchanged for an unbound one", func(t *testing.T) {
+		// Security review H1: token exchange would otherwise mint a token for
+		// any resource, without authorization_details or the ciba claim, with a
+		// fresh lifetime.
+		status, cc := e.post(t, "/oauth/token", url.Values{"grant_type": {"client_credentials"}})
+		require.Equal(t, http.StatusOK, status, cc)
+		status, ex := e.post(t, "/oauth/token", url.Values{
+			"grant_type":         {constants.GrantTypeTokenExchange},
+			"subject_token":      {body["access_token"].(string)},
+			"subject_token_type": {constants.TokenTypeURNAccessToken},
+			"actor_token":        {cc["access_token"].(string)},
+			"actor_token_type":   {constants.TokenTypeURNAccessToken},
+			"resource":           {"https://other.example.com/admin"},
+		})
+		assert.Equal(t, http.StatusBadRequest, status, ex)
+		assert.Equal(t, "invalid_grant", ex["error"])
+	})
+
 	t.Run("redeemed only once", func(t *testing.T) {
 		_, body := e.poll(t, authReqID)
 		assert.Equal(t, "invalid_grant", body["error"])
@@ -453,6 +471,29 @@ func TestCIBACaps(t *testing.T) {
 	require.NotEmpty(t, body["auth_req_id"])
 	time.Sleep(300 * time.Millisecond)
 	assert.Equal(t, sent, e.emailsSent(), "but the user is not asked a fourth time")
+}
+
+// TestCIBAOneAgentCannotSilenceAnother: security review M1. Requests that
+// will never reach the user (here: over the flooding client's own cap) must
+// not use up the user's cross-client budget.
+func TestCIBAOneAgentCannotSilenceAnother(t *testing.T) {
+	e := newCIBAEnv(t)
+	for i := 0; i < 15; i++ {
+		status, _ := e.request(t, nil)
+		require.Equal(t, http.StatusOK, status)
+	}
+	_, ctx := createContext(e.ts)
+	setAdminCookie(t, e.ts)
+	res, err := e.ts.GraphQLProvider.CreateClient(ctx, &model.CreateClientRequest{
+		Name: "second-agent", AllowedScopes: []string{"openid", "payments:write"},
+		BackchannelTokenDeliveryMode: refs.NewStringRef("poll"),
+	})
+	require.NoError(t, err)
+	other := &cibaEnv{ts: e.ts, srv: e.srv, clientID: res.Client.ClientID, clientSecret: res.ClientSecret, user: e.user, resource: e.resource}
+	before := e.emailsSent()
+	status, _ := other.request(t, nil)
+	require.Equal(t, http.StatusOK, status)
+	assert.NotEmpty(t, e.approvalURL(t, before), "the second agent still reaches the user")
 }
 
 func TestCIBARequestValidation(t *testing.T) {

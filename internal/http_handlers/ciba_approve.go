@@ -220,7 +220,7 @@ func (h *httpProvider) cibaDecide(gc *gin.Context) {
 	}
 	payload, _ := json.Marshal(decision)
 	// First decision wins (approve/deny race, double submit).
-	claimed, err := h.MemoryStoreProvider.SetCacheNX(cibaDecisionKey(fs.ReqHash), string(payload), req.ExpiresAt-now+cibaGraceSeconds)
+	claimed, err := h.MemoryStoreProvider.SetCacheNX(cibaDecisionKey(fs.ReqHash), string(payload), cibaRemainingTTL(req, now))
 	if err != nil {
 		h.cibaNotice(gc, http.StatusInternalServerError, "Something went wrong", "Nothing was approved. Please try again.", "", "")
 		return

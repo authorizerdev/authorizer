@@ -20,12 +20,6 @@ const Settings = lazy(() => import('./pages/settings'));
 const SignUp = lazy(() => import('./pages/signup'));
 
 /**
- * True only for the exact shape `bounceSAMLIDPToLogin` (saml_idp.go) produces:
- * same-origin, path `/saml/idp/{slug}/sso`, carrying `saml_continue`. This is
- * deliberately narrow — `redirect_uri` is a client-controllable query param on
- * /app, so anything looser here becomes a post-login open redirect.
- */
-/**
  * isCibaApproveURL reports whether url is this server's CIBA approval page
  * (`/oauth/bc-approve?id=...`), the other server page that sends users here to
  * sign in and expects them back. Same exact-shape rule as
@@ -46,6 +40,12 @@ function isCibaApproveURL(url: string): boolean {
 	);
 }
 
+/**
+ * True only for the exact shape `bounceSAMLIDPToLogin` (saml_idp.go) produces:
+ * same-origin, path `/saml/idp/{slug}/sso`, carrying `saml_continue`. This is
+ * deliberately narrow — `redirect_uri` is a client-controllable query param on
+ * /app, so anything looser here becomes a post-login open redirect.
+ */
 function isSamlIdpContinueURL(url: string): boolean {
 	if (!hasWindow() || !url) return false;
 	let parsed: URL;

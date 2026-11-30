@@ -21,6 +21,7 @@ const (
 			<h2 style="margin: 16px 0 8px;">{{.agent_name}} is asking for your approval</h2>
 			<p style="margin: 0 0 16px;">An application acting for your {{.organization.name}} account wants to do the following. Nothing happens unless you approve it.</p>
 			{{if .details}}
+			<p style="margin: 0 0 4px; color: #6b7280;">The action, as described by {{.agent_name}} (not verified by {{.organization.name}}):</p>
 			<table style="border-collapse: collapse; margin: 0 0 16px;">
 				{{range .details}}<tr><td style="padding: 2px 12px 2px 0; color: #6b7280;">{{.key}}</td><td style="padding: 2px 0;">{{.value}}</td></tr>{{end}}
 			</table>

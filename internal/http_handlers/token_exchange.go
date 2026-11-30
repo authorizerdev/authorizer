@@ -116,6 +116,21 @@ func (h *httpProvider) handleTokenExchangeGrant(gc *gin.Context, agent *schemas.
 		return
 	}
 
+	// An action-bound token (a CIBA approval, or anything carrying RFC 9396
+	// authorization_details) authorizes one approved action at one resource.
+	// Exchanging it would mint a token for any resource without the binding,
+	// and restart the clock — turning a single approval into a general grant.
+	if _, ok := subjectClaims["ciba"]; ok {
+		h.rejectExchange(gc, agent, http.StatusBadRequest, reasonSubjectActionBound,
+			"invalid_grant", "An action-bound token cannot be exchanged")
+		return
+	}
+	if _, ok := subjectClaims["authorization_details"]; ok {
+		h.rejectExchange(gc, agent, http.StatusBadRequest, reasonSubjectActionBound,
+			"invalid_grant", "An action-bound token cannot be exchanged")
+		return
+	}
+
 	subject, _ := subjectClaims["sub"].(string)
 	if subject == "" {
 		h.rejectExchange(gc, agent, http.StatusBadRequest, reasonSubjectMissing,
@@ -343,6 +358,7 @@ const (
 	reasonScopeEmpty          = "scope_empty_after_attenuation"
 	reasonChainTooDeep        = "delegation_chain_too_deep"
 	reasonMintFailed          = "token_issuance_failed"
+	reasonSubjectActionBound  = "subject_token_action_bound"
 )
 
 // rejectExchange writes a token-exchange refusal AND records it.

@@ -16,7 +16,7 @@ func TestValidBindingMessage(t *testing.T) {
 	assert.True(t, validBindingMessage(strings.Repeat("é", 64)), "64 characters, not bytes")
 	assert.False(t, validBindingMessage(""))
 	assert.False(t, validBindingMessage(strings.Repeat("a", 65)))
-	for _, bad := range []string{"a\u202eb", "a\u200bb", "a\nb", "a\x00b", "\xff"} {
+	for _, bad := range []string{"a\u202eb", "a\u200bb", "a\nb", "a\x00b", "\xff", "a\u2028b", "a\u2029b"} {
 		assert.False(t, validBindingMessage(bad), "%q", bad)
 	}
 }
@@ -65,10 +65,12 @@ func TestDisplayAuthorizationDetails(t *testing.T) {
 
 func TestIsUnderAuthorizerURL(t *testing.T) {
 	base := "https://auth.example.com"
-	for _, r := range []string{"https://auth.example.com", "https://auth.example.com/", "https://auth.example.com/mcp", "https://AUTH.example.com/x"} {
+	for _, r := range []string{"https://auth.example.com", "https://auth.example.com/", "https://auth.example.com/mcp", "https://AUTH.example.com/x",
+		// Scheme, port and a trailing dot do not make it a different server.
+		"https://auth.example.com:443/graphql", "https://auth.example.com./graphql", "http://auth.example.com/graphql", "https://auth.example.com:8443/"} {
 		assert.True(t, isUnderAuthorizerURL(r, base), r)
 	}
-	for _, r := range []string{"https://api.example.com", "http://auth.example.com/mcp", "https://auth.example.com:8443/"} {
+	for _, r := range []string{"https://api.example.com", "https://auth.example.com.evil.example/"} {
 		assert.False(t, isUnderAuthorizerURL(r, base), r)
 	}
 	pathBase := "https://example.com/auth"
