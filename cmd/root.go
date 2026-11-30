@@ -1009,17 +1009,6 @@ func validateCIBAConfig(cfg *config.Config) error {
 	case cfg.CIBAStepUpMaxAge < 1:
 		return fmt.Errorf("--ciba-step-up-max-age must be at least 1 second")
 	}
-	// Without Redis the memory store is the database. On DynamoDB and
-	// Cassandra/ScyllaDB its SetCacheNX is an upsert, not a claim, so "first
-	// decision wins" and single redemption would not hold: two concurrent
-	// polls could both mint tokens for one approval.
-	if strings.TrimSpace(cfg.RedisURL) == "" {
-		switch cfg.DatabaseType {
-		case constants.DbTypeDynamoDB, constants.DbTypeCassandraDB, constants.DbTypeScyllaDB:
-			return fmt.Errorf("--enable-ciba with --database-type=%s requires --redis-url: this database's "+
-				"memory store cannot claim a key atomically, which CIBA's single redemption depends on", cfg.DatabaseType)
-		}
-	}
 	for _, t := range cfg.CIBAAuthorizationDetailsTypes {
 		if strings.TrimSpace(t) == "" {
 			return fmt.Errorf("--ciba-authorization-details-types must not contain an empty type")
