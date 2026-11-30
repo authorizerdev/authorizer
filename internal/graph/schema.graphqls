@@ -427,6 +427,10 @@ type Client {
   description: String
   allowed_scopes: [String!]!
   is_active: Boolean!
+  # backchannel_token_delivery_mode is the client's registered CIBA token
+  # delivery mode (OpenID CIBA Core 1.0 §4): "poll" when the client may use
+  # CIBA, null otherwise. Only "poll" is supported.
+  backchannel_token_delivery_mode: String
   created_at: Int64
   updated_at: Int64
   # client_secret is NEVER returned here. It is returned exactly once in
@@ -1080,6 +1084,9 @@ input CreateClientRequest {
   description: String
   # allowed_scopes MUST contain at least one non-empty scope after trimming.
   allowed_scopes: [String!]!
+  # backchannel_token_delivery_mode "poll" lets this client use CIBA (it is
+  # also gated server-wide by --enable-ciba). Omit or "" to leave it off.
+  backchannel_token_delivery_mode: String
 }
 
 input UpdateClientRequest {
@@ -1088,6 +1095,9 @@ input UpdateClientRequest {
   description: String
   allowed_scopes: [String!]
   is_active: Boolean
+  # backchannel_token_delivery_mode: "poll" enables CIBA for this client, ""
+  # disables it, null leaves it unchanged.
+  backchannel_token_delivery_mode: String
 }
 
 input ClientRequest {

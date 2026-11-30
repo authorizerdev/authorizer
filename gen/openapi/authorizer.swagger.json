@@ -4218,6 +4218,10 @@
         "client_id": {
           "type": "string",
           "description": "client_id is the public OAuth identifier presented at the authorize/token\nendpoints, distinct from id (internal surrogate key)."
+        },
+        "backchannel_token_delivery_mode": {
+          "type": "string",
+          "description": "backchannel_token_delivery_mode is the client's registered CIBA token\ndelivery mode (OpenID CIBA Core 1.0 §4): \"poll\" when the client may use\nCIBA, empty otherwise."
         }
       },
       "description": "Client mirrors model.Client field-for-field. The client\nsecret is deliberately ABSENT (matching the GraphQL type): it is surfaced\nexactly once, only via CreateClientResponse.client_secret, and is\nnever returned by any get/list/update path."
@@ -4259,6 +4263,10 @@
           "items": {
             "type": "string"
           }
+        },
+        "backchannel_token_delivery_mode": {
+          "type": "string",
+          "description": "\"poll\" lets this client use CIBA (also gated by --enable-ciba); unset or\n\"\" leaves it off."
         }
       },
       "description": "CreateClientRequest mirrors model.CreateClientRequest.\ndescription is optional; allowed_scopes must be non-empty (an empty scope set\nis DENY-ALL and is rejected by the service layer)."
@@ -6319,6 +6327,10 @@
         },
         "is_active": {
           "type": "boolean"
+        },
+        "backchannel_token_delivery_mode": {
+          "type": "string",
+          "description": "\"poll\" enables CIBA for this client, \"\" disables it, unset leaves it as is."
         }
       },
       "description": "UpdateClientRequest mirrors model.UpdateClientRequest.\nNullable GraphQL inputs use proto3 `optional`. allowed_scopes, when non-empty,\nreplaces the scope set; the service rejects a set that normalizes to empty."

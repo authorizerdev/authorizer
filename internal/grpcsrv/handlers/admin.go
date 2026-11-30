@@ -460,9 +460,10 @@ func (h *AdminHandler) FgaReset(ctx context.Context, _ *authorizerv1.FgaResetReq
 // admin message that carries a secret). Requires super-admin auth.
 func (h *AdminHandler) CreateClient(ctx context.Context, req *authorizerv1.CreateClientRequest) (*authorizerv1.CreateClientResponse, error) {
 	res, _, err := h.Service.CreateClient(ctx, transport.MetaFromGRPC(ctx), &model.CreateClientRequest{
-		Name:          req.GetName(),
-		Description:   req.Description,
-		AllowedScopes: req.GetAllowedScopes(),
+		Name:                         req.GetName(),
+		Description:                  req.Description,
+		AllowedScopes:                req.GetAllowedScopes(),
+		BackchannelTokenDeliveryMode: req.BackchannelTokenDeliveryMode,
 	})
 	if err != nil {
 		return nil, err
@@ -478,11 +479,12 @@ func (h *AdminHandler) CreateClient(ctx context.Context, req *authorizerv1.Creat
 // touched. Requires super-admin auth.
 func (h *AdminHandler) UpdateClient(ctx context.Context, req *authorizerv1.UpdateClientRequest) (*authorizerv1.UpdateClientResponse, error) {
 	res, _, err := h.Service.UpdateClient(ctx, transport.MetaFromGRPC(ctx), &model.UpdateClientRequest{
-		ID:            req.GetId(),
-		Name:          req.Name,
-		Description:   req.Description,
-		AllowedScopes: req.GetAllowedScopes(),
-		IsActive:      req.IsActive,
+		ID:                           req.GetId(),
+		Name:                         req.Name,
+		Description:                  req.Description,
+		AllowedScopes:                req.GetAllowedScopes(),
+		IsActive:                     req.IsActive,
+		BackchannelTokenDeliveryMode: req.BackchannelTokenDeliveryMode,
 	})
 	if err != nil {
 		return nil, err

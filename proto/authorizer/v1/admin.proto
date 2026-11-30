@@ -1240,6 +1240,10 @@ message Client {
   // client_id is the public OAuth identifier presented at the authorize/token
   // endpoints, distinct from id (internal surrogate key).
   string client_id = 8;
+  // backchannel_token_delivery_mode is the client's registered CIBA token
+  // delivery mode (OpenID CIBA Core 1.0 §4): "poll" when the client may use
+  // CIBA, empty otherwise.
+  string backchannel_token_delivery_mode = 9;
 }
 
 // CreateClientRequest mirrors model.CreateClientRequest.
@@ -1249,6 +1253,9 @@ message CreateClientRequest {
   string name = 1 [(buf.validate.field).string.min_len = 1];
   optional string description = 2;
   repeated string allowed_scopes = 3 [(buf.validate.field).repeated.min_items = 1];
+  // "poll" lets this client use CIBA (also gated by --enable-ciba); unset or
+  // "" leaves it off.
+  optional string backchannel_token_delivery_mode = 4;
 }
 
 // CreateClientResponse carries the created service account plus the
@@ -1268,6 +1275,8 @@ message UpdateClientRequest {
   optional string description = 3;
   repeated string allowed_scopes = 4;
   optional bool is_active = 5;
+  // "poll" enables CIBA for this client, "" disables it, unset leaves it as is.
+  optional string backchannel_token_delivery_mode = 6;
 }
 message UpdateClientResponse {
   Client client = 1;

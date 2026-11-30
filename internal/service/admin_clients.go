@@ -12,6 +12,7 @@ import (
 	"github.com/authorizerdev/authorizer/internal/audit"
 	"github.com/authorizerdev/authorizer/internal/constants"
 	"github.com/authorizerdev/authorizer/internal/graph/model"
+	"github.com/authorizerdev/authorizer/internal/refs"
 	"github.com/authorizerdev/authorizer/internal/storage"
 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
 	"github.com/authorizerdev/authorizer/internal/utils"
@@ -59,6 +60,18 @@ func normalizeScopes(scopes []string) string {
 	return strings.Join(out, ",")
 }
 
+// backchannelDeliveryMode validates a requested CIBA token delivery mode
+// (OpenID CIBA Core 1.0 §4). Only "poll" is supported; nil or "" means off.
+func backchannelDeliveryMode(mode *string) (string, error) {
+	m := strings.TrimSpace(refs.StringValue(mode))
+	switch m {
+	case "", constants.BackchannelTokenDeliveryModePoll:
+		return m, nil
+	default:
+		return "", InvalidArgument(`backchannel_token_delivery_mode must be "poll" or empty`)
+	}
+}
+
 // CreateClient provisions a new machine/workload identity. It generates
 // a random client secret, stores only its bcrypt hash (cost 12), and returns
 // the plaintext exactly once. Requires super-admin auth.
@@ -79,6 +92,11 @@ func (p *provider) CreateClient(ctx context.Context, meta RequestMetadata, param
 		return nil, nil, InvalidArgument("at least one allowed scope is required")
 	}
 
+	deliveryMode, err := backchannelDeliveryMode(params.BackchannelTokenDeliveryMode)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	secret, err := generateClientSecret()
 	if err != nil {
 		log.Debug().Err(err).Msg("failed to generate client secret")
@@ -90,7 +108,7 @@ func (p *provider) CreateClient(ctx context.Context, meta RequestMetadata, param
 		return nil, nil, err
 	}
 
-	sa, err := p.StorageProvider.AddClient(ctx, &schemas.Client{
+	sa := &schemas.Client{
 		Name:        strings.TrimSpace(params.Name),
 		Description: params.Description,
 		// Kind is immutable and defaults to service_account in this rename step;
@@ -102,7 +120,9 @@ func (p *provider) CreateClient(ctx context.Context, meta RequestMetadata, param
 		// default (a future pre-disabled create path would silently come back
 		// active). There is no create-as-disabled feature in Phase 1.
 		IsActive: true,
-	})
+	}
+	sa.SetBackchannelTokenDeliveryMode(deliveryMode)
+	sa, err = p.StorageProvider.AddClient(ctx, sa)
 	if err != nil {
 		log.Debug().Err(err).Msg("failed to add service account")
 		return nil, nil, err
@@ -156,6 +176,13 @@ func (p *provider) UpdateClient(ctx context.Context, meta RequestMetadata, param
 			return nil, nil, InvalidArgument("at least one allowed scope is required")
 		}
 		sa.AllowedScopes = scopes
+	}
+	if params.BackchannelTokenDeliveryMode != nil {
+		mode, err := backchannelDeliveryMode(params.BackchannelTokenDeliveryMode)
+		if err != nil {
+			return nil, nil, err
+		}
+		sa.SetBackchannelTokenDeliveryMode(mode)
 	}
 	deactivating := params.IsActive != nil && !*params.IsActive && sa.IsActive
 	if params.IsActive != nil {
