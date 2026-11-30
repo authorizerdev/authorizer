@@ -2,11 +2,13 @@ package dynamodb
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/expression"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/google/uuid"
 
 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
@@ -357,4 +359,30 @@ func (p *provider) GetAllOAuthStates(ctx context.Context) ([]*schemas.OAuthState
 		result = append(result, &s)
 	}
 	return result, nil
+}
+
+// ClaimSessionToken inserts token only if no item with its ID exists. A plain
+// PutItem (AddSessionToken) overwrites, so two concurrent claims would both
+// succeed; the conditional write lets DynamoDB decide the race atomically.
+func (p *provider) ClaimSessionToken(ctx context.Context, token *schemas.SessionToken) (bool, error) {
+	if token.ID == "" {
+		token.ID = uuid.New().String()
+	}
+	token.Key = token.ID
+	if token.CreatedAt == 0 {
+		token.CreatedAt = time.Now().Unix()
+	}
+	if token.UpdatedAt == 0 {
+		token.UpdatedAt = time.Now().Unix()
+	}
+	err := p.putItemIfAbsent(ctx, schemas.Collections.SessionToken, "id", token)
+	var lost *types.ConditionalCheckFailedException
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.As(err, &lost):
+		return false, nil
+	default:
+		return false, err
+	}
 }
