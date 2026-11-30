@@ -483,6 +483,14 @@ export const auditActionCategories: Record<string, string[]> = {
 	],
 	Tokens: ['token.issued', 'token.refreshed', 'token.revoked'],
 	Sessions: ['session.created', 'session.terminated'],
+	'Human approval (CIBA)': [
+		'ciba.requested',
+		'ciba.approved',
+		'ciba.denied',
+		'ciba.blocked',
+		'ciba.expired',
+		'ciba.token_issued',
+	],
 };
 
 export const auditResourceTypes = [
@@ -491,4 +499,5 @@ export const auditResourceTypes = [
 	'email_template',
 	'session',
 	'token',
+	'service_account',
 ];
