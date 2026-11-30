@@ -13,6 +13,7 @@ import (
 	"github.com/authorizerdev/authorizer/internal/constants"
 	"github.com/authorizerdev/authorizer/internal/graph/model"
 	"github.com/authorizerdev/authorizer/internal/refs"
+	"github.com/authorizerdev/authorizer/internal/storage/schemas"
 )
 
 // TestClientBackchannelDeliveryMode covers the per-client CIBA opt-in on the
@@ -94,6 +95,33 @@ func TestClientBackchannelDeliveryMode(t *testing.T) {
 		stored, err = ts.StorageProvider.GetClientByID(ctx, c.ID)
 		require.NoError(t, err)
 		assert.Equal(t, constants.GrantTypeClientCredentials, stored.GrantTypes)
+	})
+
+	t.Run("CIBA needs openid in allowed_scopes", func(t *testing.T) {
+		_, err := ts.GraphQLProvider.CreateClient(ctx, &model.CreateClientRequest{
+			Name:                         "ciba-" + uuid.NewString(),
+			AllowedScopes:                []string{"payments:write"},
+			BackchannelTokenDeliveryMode: refs.NewStringRef("poll"),
+		})
+		require.Error(t, err)
+
+		c := create(t, refs.NewStringRef("poll"))
+		_, err = ts.GraphQLProvider.UpdateClient(ctx, &model.UpdateClientRequest{
+			ID: c.ID, AllowedScopes: []string{"payments:write"},
+		})
+		require.Error(t, err, "removing openid from a CIBA client is refused")
+	})
+
+	t.Run("only service accounts can use CIBA", func(t *testing.T) {
+		dyn, err := ts.StorageProvider.AddClient(ctx, &schemas.Client{
+			Name: "dyn-" + uuid.NewString(), Kind: constants.ClientKindDynamic,
+			AllowedScopes: "openid", IsActive: true,
+		})
+		require.NoError(t, err)
+		_, err = ts.GraphQLProvider.UpdateClient(ctx, &model.UpdateClientRequest{
+			ID: dyn.ID, BackchannelTokenDeliveryMode: refs.NewStringRef("poll"),
+		})
+		require.Error(t, err)
 	})
 
 	t.Run("unsupported modes are refused", func(t *testing.T) {
