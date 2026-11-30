@@ -147,6 +147,21 @@ func (e *cibaEnv) approvalURL(t *testing.T, sentBefore int) string {
 	return ""
 }
 
+// waitForEmails waits until at least n emails have been recorded and returns
+// the count.
+func (e *cibaEnv) waitForEmails(t *testing.T, n int) int {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if got := e.emailsSent(); got >= n {
+			return got
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("expected %d emails, got %d", n, e.emailsSent())
+	return 0
+}
+
 func (e *cibaEnv) emailsSent() int {
 	e.ts.SentEmails.mu.Lock()
 	defer e.ts.SentEmails.mu.Unlock()
@@ -461,11 +476,14 @@ func TestCIBAUnknownUsersLookLikeRealOnes(t *testing.T) {
 
 func TestCIBACaps(t *testing.T) {
 	e := newCIBAEnv(t)
+	base := e.emailsSent()
 	for i := 0; i < 3; i++ {
 		status, _ := e.request(t, nil)
 		require.Equal(t, http.StatusOK, status)
 	}
-	sent := e.emailsSent()
+	// Emails are sent in the background: wait for all three before taking the
+	// count, or a late third email looks like a fourth.
+	sent := e.waitForEmails(t, base+3)
 	status, body := e.request(t, nil)
 	require.Equal(t, http.StatusOK, status, "over the cap still answers normally")
 	require.NotEmpty(t, body["auth_req_id"])
