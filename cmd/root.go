@@ -171,7 +171,7 @@ func init() {
 	f.Int64Var(&rootArgs.config.CIBARequestTTL, "ciba-request-ttl", 300,
 		"Lifetime of a CIBA request in seconds (1-600). requested_expiry may shorten it")
 	f.Int64Var(&rootArgs.config.CIBAPollInterval, "ciba-poll-interval", 5,
-		"Minimum seconds between CIBA token polls (1-60)")
+		"Minimum seconds between CIBA token polls (2-60)")
 	f.Int64Var(&rootArgs.config.CIBAMaxRequestsPerUser, "ciba-max-requests-per-user", 3,
 		"CIBA requests one client may make for one user per request-TTL window")
 	f.Int64Var(&rootArgs.config.CIBAMaxRequestsPerUserTotal, "ciba-max-requests-per-user-total", 10,
@@ -999,8 +999,11 @@ func validateCIBAConfig(cfg *config.Config) error {
 	switch {
 	case cfg.CIBARequestTTL < 1 || cfg.CIBARequestTTL > 600:
 		return fmt.Errorf("--ciba-request-ttl must be between 1 and 600 seconds")
-	case cfg.CIBAPollInterval < 1 || cfg.CIBAPollInterval > 60:
-		return fmt.Errorf("--ciba-poll-interval must be between 1 and 60 seconds")
+	case cfg.CIBAPollInterval < 2 || cfg.CIBAPollInterval > 60:
+		// 1 is refused: the poll marker lives interval-1 seconds, floored at 1,
+		// and the in-memory store keeps an entry live through its expiry
+		// second, so a client polling exactly every second would get slow_down.
+		return fmt.Errorf("--ciba-poll-interval must be between 2 and 60 seconds")
 	case cfg.CIBAMaxRequestsPerUser < 1 || cfg.CIBAMaxRequestsPerUserTotal < 1:
 		return fmt.Errorf("--ciba-max-requests-per-user and --ciba-max-requests-per-user-total must be at least 1")
 	case cfg.CIBAStepUpMaxAge < 1:

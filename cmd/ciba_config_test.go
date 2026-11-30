@@ -42,6 +42,7 @@ func TestValidateCIBAConfig(t *testing.T) {
 		"ttl too long":      func(c *config.Config) { c.CIBARequestTTL = 601 },
 		"ttl zero":          func(c *config.Config) { c.CIBARequestTTL = 0 },
 		"interval zero":     func(c *config.Config) { c.CIBAPollInterval = 0 },
+		"interval one":      func(c *config.Config) { c.CIBAPollInterval = 1 },
 		"cap zero":          func(c *config.Config) { c.CIBAMaxRequestsPerUser = 0 },
 		"step-up zero":      func(c *config.Config) { c.CIBAStepUpMaxAge = 0 },
 		"empty detail type": func(c *config.Config) { c.CIBAAuthorizationDetailsTypes = []string{" "} },

@@ -298,6 +298,10 @@ func (h *httpProvider) cibaUserCanBeAsked(gc *gin.Context, client *schemas.Clien
 	if err != nil {
 		return nil, err
 	}
+	strongBlocked, err := h.MemoryStoreProvider.GetCache(cibaStrongBlockKey(client.ClientID, userHash))
+	if err != nil {
+		return nil, err
+	}
 	ttl := h.Config.CIBARequestTTL
 	window := time.Now().Unix() / ttl
 	perClient, err := h.MemoryStoreProvider.IncrementCache(cibaCapKey(client.ClientID, userHash, window), 2*ttl)
@@ -323,23 +327,22 @@ func (h *httpProvider) cibaUserCanBeAsked(gc *gin.Context, client *schemas.Clien
 		}
 	}
 	deliverable := userErr == nil && inOrg && user.RevokedTimestamp == nil &&
-		blocked == "" && perClient <= h.Config.CIBAMaxRequestsPerUser
+		blocked == "" && strongBlocked == "" && perClient <= h.Config.CIBAMaxRequestsPerUser
 	// The cross-client total counts only requests that would reach the user,
 	// so one client (blocked, out of org, or over its own cap) cannot use up
 	// the user's budget and silence every other agent. Non-deliverable
-	// requests read the counter instead, so both paths make one round trip.
-	totalKey := cibaCapTotalKey(userHash, window)
-	if !deliverable {
-		if _, err := h.MemoryStoreProvider.GetCache(totalKey); err != nil {
-			return nil, err
-		}
-		return nil, nil
+	// requests increment a shadow counter instead: the same operation on every
+	// store (on the database store IncrementCache is several statements, so a
+	// cheaper call here would make real users measurably slower).
+	counterKey := cibaCapShadowKey(userHash, window)
+	if deliverable {
+		counterKey = cibaCapTotalKey(userHash, window)
 	}
-	total, err := h.MemoryStoreProvider.IncrementCache(totalKey, 2*ttl)
+	total, err := h.MemoryStoreProvider.IncrementCache(counterKey, 2*ttl)
 	if err != nil {
 		return nil, err
 	}
-	if total > h.Config.CIBAMaxRequestsPerUserTotal {
+	if !deliverable || total > h.Config.CIBAMaxRequestsPerUserTotal {
 		return nil, nil
 	}
 	return user, nil

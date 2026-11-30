@@ -104,11 +104,23 @@ func cibaSlowdownsKey(reqHash string) string { return cibaKeyPrefix + "slowdowns
 func cibaBlockKey(clientID, userHash string) string {
 	return cibaKeyPrefix + "block:" + clientID + ":" + userHash
 }
+
+// cibaStrongBlockKey holds the 24-hour "deny and block". It is separate from
+// the 1-hour block so a later plain deny can never shorten it.
+func cibaStrongBlockKey(clientID, userHash string) string {
+	return cibaKeyPrefix + "block24:" + clientID + ":" + userHash
+}
 func cibaCapKey(clientID, userHash string, window int64) string {
 	return fmt.Sprintf("%scap:%s:%s:%d", cibaKeyPrefix, clientID, userHash, window)
 }
 func cibaCapTotalKey(userHash string, window int64) string {
 	return fmt.Sprintf("%scaptotal:%s:%d", cibaKeyPrefix, userHash, window)
+}
+
+// cibaCapShadowKey is incremented by requests that will not be delivered, in
+// place of cibaCapTotalKey, so both paths perform the same storage operation.
+func cibaCapShadowKey(userHash string, window int64) string {
+	return fmt.Sprintf("%scapshadow:%s:%d", cibaKeyPrefix, userHash, window)
 }
 
 // cibaRateKey includes the minute, so IncrementCache refreshing the TTL can
@@ -325,11 +337,20 @@ func isUnderAuthorizerURL(resource, base string) bool {
 	if err != nil {
 		return true
 	}
-	// Compare hosts only: scheme and port are ignored, and a trailing dot or
-	// letter case does not make the same host different. Over-refusing a
-	// same-host resource is safe; under-refusing is the bug.
+	// Same server = same host and port. Letter case and a trailing dot do not
+	// make a host different, and the default ports 80 and 443 count as one
+	// (a TLS-terminating proxy commonly serves both), so http/https and an
+	// explicit :443 cannot dodge the check. A different explicit port is a
+	// different server — which is how local development runs an API next to
+	// Authorizer on localhost.
 	host := func(u *url.URL) string { return strings.TrimSuffix(strings.ToLower(u.Hostname()), ".") }
-	if host(r) != host(b) {
+	port := func(u *url.URL) string {
+		if p := u.Port(); p != "" && p != "80" && p != "443" {
+			return p
+		}
+		return "default"
+	}
+	if host(r) != host(b) || port(r) != port(b) {
 		return false
 	}
 	basePath := strings.TrimRight(b.Path, "/")

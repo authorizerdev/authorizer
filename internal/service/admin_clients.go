@@ -72,6 +72,25 @@ func backchannelDeliveryMode(mode *string) (string, error) {
 	}
 }
 
+// validateCIBAClient refuses a CIBA registration that could never work: CIBA
+// is for service accounts only (the backchannel endpoint rejects any other
+// kind), and every CIBA request must include openid, which the client's
+// allowed scopes must therefore contain.
+func validateCIBAClient(sa *schemas.Client) error {
+	if sa.BackchannelTokenDeliveryMode() == "" {
+		return nil
+	}
+	if sa.Kind != constants.ClientKindServiceAccount {
+		return InvalidArgument("backchannel_token_delivery_mode is only available for service accounts")
+	}
+	for _, s := range sa.ParsedAllowedScopes() {
+		if s == "openid" {
+			return nil
+		}
+	}
+	return InvalidArgument(`backchannel_token_delivery_mode requires "openid" in allowed_scopes`)
+}
+
 // CreateClient provisions a new machine/workload identity. It generates
 // a random client secret, stores only its bcrypt hash (cost 12), and returns
 // the plaintext exactly once. Requires super-admin auth.
@@ -122,6 +141,9 @@ func (p *provider) CreateClient(ctx context.Context, meta RequestMetadata, param
 		IsActive: true,
 	}
 	sa.SetBackchannelTokenDeliveryMode(deliveryMode)
+	if err := validateCIBAClient(sa); err != nil {
+		return nil, nil, err
+	}
 	sa, err = p.StorageProvider.AddClient(ctx, sa)
 	if err != nil {
 		log.Debug().Err(err).Msg("failed to add service account")
@@ -183,6 +205,9 @@ func (p *provider) UpdateClient(ctx context.Context, meta RequestMetadata, param
 			return nil, nil, err
 		}
 		sa.SetBackchannelTokenDeliveryMode(mode)
+	}
+	if err := validateCIBAClient(sa); err != nil {
+		return nil, nil, err
 	}
 	deactivating := params.IsActive != nil && !*params.IsActive && sa.IsActive
 	if params.IsActive != nil {
