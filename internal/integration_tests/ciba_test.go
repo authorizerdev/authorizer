@@ -17,6 +17,9 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -24,6 +27,7 @@ import (
 	"github.com/authorizerdev/authorizer/internal/asyncutil"
 	"github.com/authorizerdev/authorizer/internal/constants"
 	"github.com/authorizerdev/authorizer/internal/graph/model"
+	"github.com/authorizerdev/authorizer/internal/metrics"
 	"github.com/authorizerdev/authorizer/internal/refs"
 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
 	"github.com/authorizerdev/authorizer/internal/token"
@@ -886,4 +890,78 @@ func TestCIBARevokedUserLooksLikeAnyOther(t *testing.T) {
 	assert.Equal(t, up, rp)
 	drainBackground()
 	assert.Equal(t, sent, e.emailsSent(), "a revoked user is never asked")
+}
+
+// TestCIBAExpiryIsRecordedOnce: the first poll that finds an undecided request
+// expired writes ciba.expired and counts it. Later polls record nothing more,
+// and a request that could never reach a user records nothing at all.
+func TestCIBAExpiryIsRecordedOnce(t *testing.T) {
+	e := newCIBAEnv(t)
+	expired := func() float64 {
+		return testutil.ToFloat64(metrics.CIBAOutcomesTotal.WithLabelValues(e.clientID, metrics.CIBAOutcomeExpired))
+	}
+	start := expired()
+	_, real := e.request(t, map[string]string{"requested_expiry": "1"})
+	_, decoy := e.request(t, map[string]string{"requested_expiry": "1", "login_hint": uuid.NewString()})
+	time.Sleep(2100 * time.Millisecond)
+	for i := 0; i < 2; i++ {
+		_, p := e.poll(t, real["auth_req_id"].(string))
+		assert.Equal(t, "expired_token", p["error"])
+		_, p = e.poll(t, decoy["auth_req_id"].(string))
+		assert.Equal(t, "expired_token", p["error"])
+	}
+	drainBackground()
+
+	logs, _, err := e.ts.StorageProvider.ListAuditLogs(t.Context(), &model.Pagination{Limit: 100, Page: 1},
+		map[string]interface{}{"action": constants.AuditCIBAExpiredEvent})
+	require.NoError(t, err)
+	var mine []*schemas.AuditLog
+	for _, l := range logs {
+		if l.ResourceID == e.user.ID {
+			mine = append(mine, l)
+		}
+	}
+	require.Len(t, mine, 1, "one ciba.expired per request, however often it is polled")
+	assert.Equal(t, constants.AuditActorTypeServiceAccount, mine[0].ActorType)
+	assert.Contains(t, mine[0].Metadata, sha256Hex(real["auth_req_id"].(string)))
+	agentEntries := 0
+	for _, l := range logs {
+		if l.ActorID == mine[0].ActorID {
+			agentEntries++
+		}
+	}
+	assert.Equal(t, 1, agentEntries, "a request that could never reach a user is not recorded")
+	assert.Equal(t, start+1, expired())
+}
+
+// TestCIBADecisionMetrics: each decision is counted per client and its time
+// to decision observed.
+func TestCIBADecisionMetrics(t *testing.T) {
+	e := newCIBAEnv(t)
+	outcomes := func(outcome string) float64 {
+		return testutil.ToFloat64(metrics.CIBAOutcomesTotal.WithLabelValues(e.clientID, outcome))
+	}
+	observed := func(outcome string) uint64 {
+		var m dto.Metric
+		require.NoError(t, metrics.CIBATimeToDecision.WithLabelValues(outcome).(prometheus.Metric).Write(&m))
+		return m.GetHistogram().GetSampleCount()
+	}
+	approved, denied := observed(metrics.CIBAOutcomeApproved), observed(metrics.CIBAOutcomeDenied)
+	session := e.session(t, e.user, constants.AuthRecipeMethodBasicAuth, 0)
+
+	// Approve first: a deny blocks this agent from asking again.
+	for _, decision := range []string{"approve", "deny"} {
+		before := e.emailsSent()
+		status, _ := e.request(t, nil)
+		require.Equal(t, http.StatusOK, status)
+		_, formToken := e.approvalPage(t, before, session)
+		status, page := e.decide(t, formToken, decision, session, e.srv.URL)
+		require.Equal(t, http.StatusOK, status, page)
+	}
+
+	assert.Equal(t, 1.0, outcomes(metrics.CIBAOutcomeApproved))
+	assert.Equal(t, 1.0, outcomes(metrics.CIBAOutcomeDenied))
+	assert.Equal(t, 0.0, outcomes(metrics.CIBAOutcomeExpired))
+	assert.Equal(t, approved+1, observed(metrics.CIBAOutcomeApproved))
+	assert.Equal(t, denied+1, observed(metrics.CIBAOutcomeDenied))
 }

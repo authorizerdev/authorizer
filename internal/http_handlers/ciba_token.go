@@ -61,6 +61,7 @@ func (h *httpProvider) handleCIBAGrant(gc *gin.Context, client *schemas.Client, 
 	now := time.Now().Unix()
 	if decision == nil {
 		if now > req.ExpiresAt {
+			h.recordCIBAExpiry(gc, client, req, reqHash, now)
 			fail(http.StatusBadRequest, "expired_token", "The request has expired")
 			return
 		}
@@ -198,6 +199,32 @@ func (h *httpProvider) handleCIBAGrant(gc *gin.Context, client *schemas.Client, 
 		resp["authorization_details"] = details
 	}
 	gc.JSON(http.StatusOK, resp)
+}
+
+// recordCIBAExpiry writes the ciba.expired audit event and metric the first
+// time a poll finds an undecided request expired. Every expired request makes
+// the same store call, so a request that could never reach a user (UserID
+// empty) cannot be told apart by timing; only real ones are recorded.
+func (h *httpProvider) recordCIBAExpiry(gc *gin.Context, client *schemas.Client, req *cibaRequest, reqHash string, now int64) {
+	first, err := h.MemoryStoreProvider.SetCacheNX(cibaExpiredKey(reqHash), "1", cibaRemainingTTL(req, now))
+	if err != nil {
+		h.Log.Debug().Err(err).Msg("could not record CIBA expiry")
+		return
+	}
+	if !first || req.UserID == "" {
+		return
+	}
+	h.AuditProvider.LogEvent(audit.Event{
+		Action:       constants.AuditCIBAExpiredEvent,
+		ActorID:      client.ID,
+		ActorType:    constants.AuditActorTypeServiceAccount,
+		ResourceType: constants.AuditResourceTypeUser,
+		ResourceID:   req.UserID,
+		Metadata:     cibaAuditMetadata(reqHash, req.Resource, req.BindingMessage),
+		IPAddress:    utils.GetIP(gc.Request),
+		UserAgent:    utils.GetUserAgent(gc.Request),
+	})
+	metrics.RecordCIBAOutcome(client.ClientID, metrics.CIBAOutcomeExpired, -1)
 }
 
 // cibaRemainingTTL is how long state tied to req must live: until its record

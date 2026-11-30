@@ -243,6 +243,7 @@ func (h *httpProvider) BackchannelAuthenticationHandler() gin.HandlerFunc {
 			AuthorizationDetails: detailsJSON,
 			Interval:             h.Config.CIBAPollInterval,
 			ExpiresAt:            now + ttl,
+			CreatedAt:            now,
 		}
 		var user *schemas.User
 		if approvable != nil {

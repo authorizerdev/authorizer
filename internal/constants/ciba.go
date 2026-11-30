@@ -25,4 +25,9 @@ const (
 	// AuditCIBATokenIssuedEvent records the tokens issued for an approved
 	// CIBA request.
 	AuditCIBATokenIssuedEvent = "ciba.token_issued"
+	// AuditCIBAExpiredEvent records a request that expired undecided. It is
+	// written the first time the agent's poll finds it expired: the memory
+	// store cannot be scanned on every backend, so there is no sweep, and a
+	// request the agent never polls again leaves only ciba.requested.
+	AuditCIBAExpiredEvent = "ciba.expired"
 )

@@ -71,6 +71,8 @@ type cibaRequest struct {
 	AuthorizationDetails json.RawMessage `json:"authorization_details,omitempty"`
 	Interval             int64           `json:"interval"`
 	ExpiresAt            int64           `json:"expires_at"`
+	// CreatedAt is when the request was made, for the time-to-decision metric.
+	CreatedAt int64 `json:"created_at"`
 }
 
 // cibaDecision is the user's decision on a request, written once.
@@ -101,6 +103,7 @@ func cibaDecisionKey(reqHash string) string  { return cibaKeyPrefix + "decision:
 func cibaRedeemedKey(reqHash string) string  { return cibaKeyPrefix + "redeemed:" + reqHash }
 func cibaPollKey(reqHash string) string      { return cibaKeyPrefix + "poll:" + reqHash }
 func cibaSlowdownsKey(reqHash string) string { return cibaKeyPrefix + "slowdowns:" + reqHash }
+func cibaExpiredKey(reqHash string) string   { return cibaKeyPrefix + "expired:" + reqHash }
 func cibaBlockKey(clientID, userHash string) string {
 	return cibaKeyPrefix + "block:" + clientID + ":" + userHash
 }

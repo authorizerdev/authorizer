@@ -273,6 +273,14 @@ func (h *httpProvider) cibaDecide(gc *gin.Context) {
 		UserAgent:    utils.GetUserAgent(gc.Request),
 	})
 	metrics.RecordSecurityEvent("ciba_decision", action)
+	outcome := metrics.CIBAOutcomeApproved
+	switch action {
+	case "deny":
+		outcome = metrics.CIBAOutcomeDenied
+	case "deny_block":
+		outcome = metrics.CIBAOutcomeBlocked
+	}
+	metrics.RecordCIBAOutcome(req.ClientID, outcome, now-req.CreatedAt)
 
 	switch action {
 	case "approve":
