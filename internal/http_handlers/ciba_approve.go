@@ -67,8 +67,26 @@ func (h *httpProvider) cibaNotFound(gc *gin.Context) {
 // cibaLoginURL sends the user through the login UI and back to the approval
 // page, the same detour the SAML IdP continuation uses (bounceSAMLIDPToLogin).
 func cibaLoginURL(hostname, approvalID string) string {
+	return cibaLoginURLWith(hostname, approvalID, nil)
+}
+
+// cibaMFAParams are the MFA-gate parameters a social or SSO login appends to
+// its redirect_uri when it withholds the session pending MFA
+// (EvaluateMFAGateForOAuth). The login UI reads them from its own URL.
+var cibaMFAParams = []string{"mfa_required", "mfa_methods", "mfa_gate"}
+
+// cibaLoginURLWith is cibaLoginURL carrying the MFA-gate parameters from the
+// current request, so a social login that stopped for MFA continues to the MFA
+// screen instead of starting the login over (which would loop).
+func cibaLoginURLWith(hostname, approvalID string, current url.Values) string {
 	back := hostname + "/oauth/bc-approve?id=" + url.QueryEscape(approvalID)
-	return "/app?redirect_uri=" + url.QueryEscape(back)
+	q := url.Values{"redirect_uri": {back}}
+	for _, k := range cibaMFAParams {
+		if v := current.Get(k); v != "" {
+			q.Set(k, v)
+		}
+	}
+	return "/app?" + q.Encode()
 }
 
 // cibaSession returns the caller's live browser session, or nil.
@@ -115,7 +133,7 @@ func (h *httpProvider) cibaShowApproval(gc *gin.Context) {
 
 	sd, sessionToken := h.cibaSession(gc)
 	if sd == nil {
-		gc.Redirect(http.StatusFound, cibaLoginURL(hostname, approvalID))
+		gc.Redirect(http.StatusFound, cibaLoginURLWith(hostname, approvalID, gc.Request.URL.Query()))
 		return
 	}
 	if sd.Subject != req.UserID {
@@ -232,14 +250,16 @@ func (h *httpProvider) cibaDecide(gc *gin.Context) {
 
 	auditAction := constants.AuditCIBAApprovedEvent
 	if !decision.Approved {
-		blockFor := int64(cibaDenyBlockSeconds)
+		blockKey, blockFor := cibaBlockKey(req.ClientID, cibaHash(req.UserID)), int64(cibaDenyBlockSeconds)
 		auditAction = constants.AuditCIBADeniedEvent
 		if action == "deny_block" {
-			blockFor = cibaDenyAndBlockSeconds
+			// Its own key, so a later plain deny cannot shorten it.
+			blockKey, blockFor = cibaStrongBlockKey(req.ClientID, cibaHash(req.UserID)), cibaDenyAndBlockSeconds
 			auditAction = constants.AuditCIBABlockedEvent
 		}
-		if err := h.MemoryStoreProvider.SetCache(cibaBlockKey(req.ClientID, cibaHash(req.UserID)), "1", blockFor); err != nil {
-			h.Log.Debug().Err(err).Msg("could not record CIBA block")
+		if err := h.MemoryStoreProvider.SetCache(blockKey, "1", blockFor); err != nil {
+			// The denial itself is recorded; only the follow-up block is lost.
+			h.Log.Warn().Err(err).Msg("could not record CIBA block after a deny")
 		}
 	}
 	h.AuditProvider.LogEvent(audit.Event{

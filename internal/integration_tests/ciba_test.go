@@ -10,15 +10,18 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/google/uuid"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/authorizerdev/authorizer/internal/asyncutil"
 	"github.com/authorizerdev/authorizer/internal/constants"
 	"github.com/authorizerdev/authorizer/internal/graph/model"
 	"github.com/authorizerdev/authorizer/internal/refs"
@@ -39,6 +42,13 @@ type cibaEnv struct {
 
 func newCIBAEnv(t *testing.T) *cibaEnv {
 	t.Helper()
+	return newCIBAEnvWith(t, false)
+}
+
+// newCIBAEnvWith builds the environment, optionally on the database memory
+// store (the default for deployments without Redis).
+func newCIBAEnvWith(t *testing.T, dbMemoryStore bool) *cibaEnv {
+	t.Helper()
 	cfg := getTestConfig()
 	cfg.EnableCIBA = true
 	cfg.CIBARequestTTL = 300
@@ -48,7 +58,12 @@ func newCIBAEnv(t *testing.T) *cibaEnv {
 	cfg.CIBAStepUpMaxAge = 300
 	cfg.CIBAAuthorizationDetailsTypes = []string{"payment_initiation"}
 	cfg.IsEmailServiceEnabled = true // the test email provider records instead of sending
-	ts := initTestSetup(t, cfg)
+	var ts *testSetup
+	if dbMemoryStore {
+		ts = withDBMemoryStore(t, func() *testSetup { return initTestSetup(t, cfg) })
+	} else {
+		ts = initTestSetup(t, cfg)
+	}
 	_, ctx := createContext(ts)
 	setAdminCookie(t, ts)
 
@@ -145,6 +160,33 @@ func (e *cibaEnv) approvalURL(t *testing.T, sentBefore int) string {
 	}
 	t.Fatal("no CIBA approval email was sent")
 	return ""
+}
+
+// drainBackground waits for every background send and audit write, so a
+// "nothing was sent" assertion cannot pass just because a send was slow.
+func drainBackground() { asyncutil.Wait(zerolog.Nop()) }
+
+// userAccessToken signs the environment's user in and returns their access
+// token.
+func (e *cibaEnv) userAccessToken(t *testing.T) string {
+	t.Helper()
+	_, ctx := createContext(e.ts)
+	res, err := e.ts.GraphQLProvider.Login(ctx, &model.LoginRequest{Email: e.user.Email, Password: "Password@123"})
+	require.NoError(t, err)
+	require.NotNil(t, res.AccessToken)
+	return *res.AccessToken
+}
+
+// approvalPage opens a fresh approval page for the latest approval email
+// sent after `before` and returns the URL and its form token.
+func (e *cibaEnv) approvalPage(t *testing.T, before int, sessionToken string) (string, string) {
+	t.Helper()
+	link := e.approvalURL(t, before)
+	resp, page := e.open(t, link, sessionToken)
+	require.Equal(t, http.StatusOK, resp.StatusCode, page)
+	m := cibaFormTokenRe.FindStringSubmatch(page)
+	require.Len(t, m, 2)
+	return link, m[1]
 }
 
 // waitForEmails waits until at least n emails have been recorded and returns
@@ -281,7 +323,8 @@ func TestCIBAPollFlow(t *testing.T) {
 	t.Run("a bearer token cannot approve", func(t *testing.T) {
 		u, _ := url.Parse(approvalURL)
 		req, _ := http.NewRequest(http.MethodGet, e.srv.URL+u.RequestURI(), nil)
-		req.Header.Set("Authorization", "Bearer "+testAccessToken(t, e.ts))
+		// The request's OWN user's access token: still not an approval.
+		req.Header.Set("Authorization", "Bearer "+e.userAccessToken(t))
 		client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 		resp, err := client.Do(req)
 		require.NoError(t, err)
@@ -449,7 +492,7 @@ func TestCIBADenyAndBlock(t *testing.T) {
 	status, body = e.request(t, nil)
 	require.Equal(t, http.StatusOK, status)
 	require.NotEmpty(t, body["auth_req_id"])
-	time.Sleep(300 * time.Millisecond)
+	drainBackground()
 	assert.Equal(t, sent, e.emailsSent(), "a blocked agent cannot reach the user")
 }
 
@@ -487,7 +530,7 @@ func TestCIBACaps(t *testing.T) {
 	status, body := e.request(t, nil)
 	require.Equal(t, http.StatusOK, status, "over the cap still answers normally")
 	require.NotEmpty(t, body["auth_req_id"])
-	time.Sleep(300 * time.Millisecond)
+	drainBackground()
 	assert.Equal(t, sent, e.emailsSent(), "but the user is not asked a fourth time")
 }
 
@@ -641,7 +684,7 @@ func TestCIBAOrgBoundary(t *testing.T) {
 	status, body := e.request(t, nil)
 	require.Equal(t, http.StatusOK, status)
 	require.NotEmpty(t, body["auth_req_id"])
-	time.Sleep(300 * time.Millisecond)
+	drainBackground()
 	assert.Equal(t, sent, e.emailsSent(), "a non-member is never asked")
 
 	_, err = e.ts.StorageProvider.AddOrgMembership(ctx, &schemas.OrgMembership{OrgID: org.ID, UserID: e.user.ID})
@@ -691,4 +734,156 @@ func TestCIBATimingProbe(t *testing.T) {
 	}
 	t.Logf("median known=%s unknown=%s", mk, mu)
 	assert.Less(t, diff, 5*time.Millisecond, "known and unknown users must answer in the same time")
+}
+
+// TestCIBAOnDatabaseMemoryStore runs the core flow on the database memory
+// store, the default without Redis: single-use form token, first decision
+// wins, single redemption, slow_down.
+func TestCIBAOnDatabaseMemoryStore(t *testing.T) {
+	e := newCIBAEnvWith(t, true)
+	before := e.emailsSent()
+	status, body := e.request(t, nil)
+	require.Equal(t, http.StatusOK, status, body)
+	authReqID := body["auth_req_id"].(string)
+
+	_, poll := e.poll(t, authReqID)
+	assert.Equal(t, "authorization_pending", poll["error"])
+	_, poll = e.poll(t, authReqID)
+	assert.Equal(t, "slow_down", poll["error"])
+
+	session := e.session(t, e.user, constants.AuthRecipeMethodBasicAuth, 0)
+	link, formToken := e.approvalPage(t, before, session)
+	status, _ = e.decide(t, formToken, "approve", session, e.srv.URL)
+	require.Equal(t, http.StatusOK, status)
+	status, _ = e.decide(t, formToken, "deny", session, e.srv.URL)
+	assert.Equal(t, http.StatusBadRequest, status, "form token is single use")
+
+	_, second := e.open(t, link, session)
+	assert.Contains(t, second, "Already answered")
+
+	status, tokens := e.poll(t, authReqID)
+	require.Equal(t, http.StatusOK, status, tokens)
+	_, again := e.poll(t, authReqID)
+	assert.Equal(t, "invalid_grant", again["error"])
+}
+
+// TestCIBAApproveDenyRace: two approval pages for one request, submitted at
+// once with opposite decisions. Exactly one wins and the token endpoint
+// agrees with it.
+func TestCIBAApproveDenyRace(t *testing.T) {
+	for _, db := range []bool{false, true} {
+		e := newCIBAEnvWith(t, db)
+		before := e.emailsSent()
+		_, body := e.request(t, nil)
+		authReqID := body["auth_req_id"].(string)
+		session := e.session(t, e.user, constants.AuthRecipeMethodBasicAuth, 0)
+		_, tokenA := e.approvalPage(t, before, session)
+		_, tokenB := e.approvalPage(t, before, session)
+
+		var wg sync.WaitGroup
+		results := make([]int, 2)
+		pages := make([]string, 2)
+		for i, d := range []struct{ token, decision string }{{tokenA, "approve"}, {tokenB, "deny"}} {
+			wg.Add(1)
+			go func(i int, token, decision string) {
+				defer wg.Done()
+				results[i], pages[i] = e.decide(t, token, decision, session, e.srv.URL)
+			}(i, d.token, d.decision)
+		}
+		wg.Wait()
+		ok, conflict := 0, 0
+		approved := false
+		for i, code := range results {
+			switch code {
+			case http.StatusOK:
+				ok++
+				approved = i == 0
+			case http.StatusConflict:
+				conflict++
+			}
+		}
+		require.Equal(t, 1, ok, "exactly one decision wins (db=%v): %v", db, results)
+		require.Equal(t, 1, conflict, "the other is told it was already answered (db=%v)", db)
+		status, res := e.poll(t, authReqID)
+		if approved {
+			assert.Equal(t, http.StatusOK, status, res)
+		} else {
+			assert.Equal(t, "access_denied", res["error"])
+		}
+	}
+}
+
+// TestCIBAApproveAfterExpiry: a page opened in time but submitted after the
+// request expired approves nothing.
+func TestCIBAApproveAfterExpiry(t *testing.T) {
+	e := newCIBAEnv(t)
+	before := e.emailsSent()
+	_, body := e.request(t, map[string]string{"requested_expiry": "1"})
+	session := e.session(t, e.user, constants.AuthRecipeMethodBasicAuth, 0)
+	_, formToken := e.approvalPage(t, before, session)
+	time.Sleep(2100 * time.Millisecond)
+	status, page := e.decide(t, formToken, "approve", session, e.srv.URL)
+	assert.Equal(t, http.StatusGone, status, page)
+	_, poll := e.poll(t, body["auth_req_id"].(string))
+	assert.Equal(t, "expired_token", poll["error"])
+}
+
+// TestCIBADenyBlocks: a plain deny blocks the agent for this user, and a
+// later plain deny cannot shorten an earlier "deny and block".
+func TestCIBADenyBlocks(t *testing.T) {
+	e := newCIBAEnv(t)
+	session := e.session(t, e.user, constants.AuthRecipeMethodBasicAuth, 0)
+	b1 := e.emailsSent()
+	_, r1 := e.request(t, nil)
+	_, token1 := e.approvalPage(t, b1, session)
+	b2 := e.emailsSent()
+	_, r2 := e.request(t, nil)
+	_, token2 := e.approvalPage(t, b2, session)
+
+	status, _ := e.decide(t, token1, "deny_block", session, e.srv.URL)
+	require.Equal(t, http.StatusOK, status)
+	status, _ = e.decide(t, token2, "deny", session, e.srv.URL)
+	require.Equal(t, http.StatusOK, status)
+	for _, r := range []map[string]interface{}{r1, r2} {
+		_, poll := e.poll(t, r["auth_req_id"].(string))
+		assert.Equal(t, "access_denied", poll["error"])
+	}
+
+	userHash := sha256Hex(e.user.ID)
+	strong, err := e.ts.MemoryStoreProvider.GetCache("ciba:block24:" + e.clientID + ":" + userHash)
+	require.NoError(t, err)
+	assert.Equal(t, "1", strong, "the 24h block is still recorded after the plain deny")
+	plain, err := e.ts.MemoryStoreProvider.GetCache("ciba:block:" + e.clientID + ":" + userHash)
+	require.NoError(t, err)
+	assert.Equal(t, "1", plain)
+
+	drainBackground()
+	sent := e.emailsSent()
+	status, _ = e.request(t, nil)
+	require.Equal(t, http.StatusOK, status)
+	drainBackground()
+	assert.Equal(t, sent, e.emailsSent(), "a blocked agent cannot reach the user")
+}
+
+// TestCIBARevokedUserLooksLikeAnyOther: a revoked user's request answers and
+// polls exactly like an unknown user's.
+func TestCIBARevokedUserLooksLikeAnyOther(t *testing.T) {
+	e := newCIBAEnv(t)
+	_, ctx := createContext(e.ts)
+	now := time.Now().Unix()
+	e.user.RevokedTimestamp = &now
+	_, err := e.ts.StorageProvider.UpdateUser(ctx, e.user)
+	require.NoError(t, err)
+
+	sent := e.emailsSent()
+	rs, rb := e.request(t, nil)
+	us, ub := e.request(t, map[string]string{"login_hint": uuid.NewString()})
+	require.Equal(t, http.StatusOK, rs)
+	assert.Equal(t, rs, us)
+	assert.Equal(t, rb["expires_in"], ub["expires_in"])
+	_, rp := e.poll(t, rb["auth_req_id"].(string))
+	_, up := e.poll(t, ub["auth_req_id"].(string))
+	assert.Equal(t, up, rp)
+	drainBackground()
+	assert.Equal(t, sent, e.emailsSent(), "a revoked user is never asked")
 }

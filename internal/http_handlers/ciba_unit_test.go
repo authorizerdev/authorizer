@@ -67,12 +67,17 @@ func TestIsUnderAuthorizerURL(t *testing.T) {
 	base := "https://auth.example.com"
 	for _, r := range []string{"https://auth.example.com", "https://auth.example.com/", "https://auth.example.com/mcp", "https://AUTH.example.com/x",
 		// Scheme, port and a trailing dot do not make it a different server.
-		"https://auth.example.com:443/graphql", "https://auth.example.com./graphql", "http://auth.example.com/graphql", "https://auth.example.com:8443/"} {
+		"https://auth.example.com:443/graphql", "https://auth.example.com./graphql", "http://auth.example.com/graphql", "http://auth.example.com:80/x"} {
 		assert.True(t, isUnderAuthorizerURL(r, base), r)
 	}
-	for _, r := range []string{"https://api.example.com", "https://auth.example.com.evil.example/"} {
+	// A different explicit port is a different server.
+	for _, r := range []string{"https://api.example.com", "https://auth.example.com.evil.example/", "https://auth.example.com:8443/"} {
 		assert.False(t, isUnderAuthorizerURL(r, base), r)
 	}
+	// Local development: an API next to Authorizer on localhost.
+	assert.False(t, isUnderAuthorizerURL("http://localhost:4002/payments", "http://localhost:8080"))
+	assert.True(t, isUnderAuthorizerURL("http://localhost:8080/graphql", "http://localhost:8080"))
+	assert.True(t, isUnderAuthorizerURL("http://LOCALHOST.:8080/x", "http://localhost:8080"))
 	pathBase := "https://example.com/auth"
 	assert.True(t, isUnderAuthorizerURL("https://example.com/auth/mcp", pathBase))
 	assert.False(t, isUnderAuthorizerURL("https://example.com/authz", pathBase))
