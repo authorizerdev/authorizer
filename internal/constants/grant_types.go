@@ -17,6 +17,16 @@ const (
 	// GrantTypeTokenExchange enables on-behalf-of delegation and workload-to-user
 	// token exchange (RFC 8693).
 	GrantTypeTokenExchange = "urn:ietf:params:oauth:grant-type:token-exchange"
+
+	// GrantTypeCIBA is the OpenID CIBA grant (CIBA Core 1.0 §10.1): a client
+	// polls the token endpoint with the auth_req_id it got from the backchannel
+	// authentication endpoint until the user has approved or denied.
+	GrantTypeCIBA = "urn:openid:params:grant-type:ciba"
+
+	// BackchannelTokenDeliveryModePoll is the only CIBA token delivery mode
+	// supported (CIBA Core 1.0 §4, §5). Registering it is what enables CIBA for
+	// a client; it is stored as GrantTypeCIBA in the client's grant_types.
+	BackchannelTokenDeliveryModePoll = "poll"
 )
 
 // OAuth2 client assertion type URNs (RFC 7521 / RFC 7523).

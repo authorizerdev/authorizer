@@ -87,14 +87,15 @@ type ComplexityRoot struct {
 	}
 
 	Client struct {
-		AllowedScopes func(childComplexity int) int
-		ClientID      func(childComplexity int) int
-		CreatedAt     func(childComplexity int) int
-		Description   func(childComplexity int) int
-		ID            func(childComplexity int) int
-		IsActive      func(childComplexity int) int
-		Name          func(childComplexity int) int
-		UpdatedAt     func(childComplexity int) int
+		AllowedScopes                func(childComplexity int) int
+		BackchannelTokenDeliveryMode func(childComplexity int) int
+		ClientID                     func(childComplexity int) int
+		CreatedAt                    func(childComplexity int) int
+		Description                  func(childComplexity int) int
+		ID                           func(childComplexity int) int
+		IsActive                     func(childComplexity int) int
+		Name                         func(childComplexity int) int
+		UpdatedAt                    func(childComplexity int) int
 	}
 
 	Clients struct {
@@ -1065,6 +1066,12 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
 		}
 
 		return e.ComplexityRoot.Client.AllowedScopes(childComplexity), true
+	case "Client.backchannel_token_delivery_mode":
+		if e.ComplexityRoot.Client.BackchannelTokenDeliveryMode == nil {
+			break
+		}
+
+		return e.ComplexityRoot.Client.BackchannelTokenDeliveryMode(childComplexity), true
 	case "Client.client_id":
 		if e.ComplexityRoot.Client.ClientID == nil {
 			break
@@ -4886,6 +4893,10 @@ type Client {
   description: String
   allowed_scopes: [String!]!
   is_active: Boolean!
+  # backchannel_token_delivery_mode is the client's registered CIBA token
+  # delivery mode (OpenID CIBA Core 1.0 §4): "poll" when the client may use
+  # CIBA, null otherwise. Only "poll" is supported.
+  backchannel_token_delivery_mode: String
   created_at: Int64
   updated_at: Int64
   # client_secret is NEVER returned here. It is returned exactly once in
@@ -5539,6 +5550,9 @@ input CreateClientRequest {
   description: String
   # allowed_scopes MUST contain at least one non-empty scope after trimming.
   allowed_scopes: [String!]!
+  # backchannel_token_delivery_mode "poll" lets this client use CIBA (it is
+  # also gated server-wide by --enable-ciba). Omit or "" to leave it off.
+  backchannel_token_delivery_mode: String
 }
 
 input UpdateClientRequest {
@@ -5547,6 +5561,9 @@ input UpdateClientRequest {
   description: String
   allowed_scopes: [String!]
   is_active: Boolean
+  # backchannel_token_delivery_mode: "poll" enables CIBA for this client, ""
+  # disables it, null leaves it unchanged.
+  backchannel_token_delivery_mode: String
 }
 
 input ClientRequest {
@@ -6326,6 +6343,8 @@ func (ec *executionContext) childFields_Client(ctx context.Context, field graphq
 		return ec.fieldContext_Client_allowed_scopes(ctx, field)
 	case "is_active":
 		return ec.fieldContext_Client_is_active(ctx, field)
+	case "backchannel_token_delivery_mode":
+		return ec.fieldContext_Client_backchannel_token_delivery_mode(ctx, field)
 	case "created_at":
 		return ec.fieldContext_Client_created_at(ctx, field)
 	case "updated_at":
@@ -9929,6 +9948,29 @@ func (ec *executionContext) _Client_is_active(ctx context.Context, field graphql
 }
 func (ec *executionContext) fieldContext_Client_is_active(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
 	return graphql.NewScalarFieldContext("Client", field, false, false, "Boolean")
+}
+
+func (ec *executionContext) _Client_backchannel_token_delivery_mode(ctx context.Context, field graphql.CollectedField, obj *model.Client) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return ec.fieldContext_Client_backchannel_token_delivery_mode(ctx, field)
+		},
+		func(ctx context.Context) (any, error) {
+			return obj.BackchannelTokenDeliveryMode, nil
+		},
+		nil,
+		func(ctx context.Context, selections ast.SelectionSet, v *string) graphql.Marshaler {
+			return ec.marshalOString2ᚖstring(ctx, selections, v)
+		},
+		true,
+		false,
+	)
+}
+func (ec *executionContext) fieldContext_Client_backchannel_token_delivery_mode(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	return graphql.NewScalarFieldContext("Client", field, false, false, "String")
 }
 
 func (ec *executionContext) _Client_created_at(ctx context.Context, field graphql.CollectedField, obj *model.Client) (ret graphql.Marshaler) {
@@ -24206,7 +24248,7 @@ func (ec *executionContext) unmarshalInputCreateClientRequest(ctx context.Contex
 		asMap[k] = v
 	}
 
-	fieldsInOrder := [...]string{"name", "description", "allowed_scopes"}
+	fieldsInOrder := [...]string{"name", "description", "allowed_scopes", "backchannel_token_delivery_mode"}
 	for _, k := range fieldsInOrder {
 		v, ok := asMap[k]
 		if !ok {
@@ -24234,6 +24276,13 @@ func (ec *executionContext) unmarshalInputCreateClientRequest(ctx context.Contex
 				return it, err
 			}
 			it.AllowedScopes = data
+		case "backchannel_token_delivery_mode":
+			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("backchannel_token_delivery_mode"))
+			data, err := ec.unmarshalOString2ᚖstring(ctx, v)
+			if err != nil {
+				return it, err
+			}
+			it.BackchannelTokenDeliveryMode = data
 		}
 	}
 	return it, nil
@@ -27601,7 +27650,7 @@ func (ec *executionContext) unmarshalInputUpdateClientRequest(ctx context.Contex
 		asMap[k] = v
 	}
 
-	fieldsInOrder := [...]string{"id", "name", "description", "allowed_scopes", "is_active"}
+	fieldsInOrder := [...]string{"id", "name", "description", "allowed_scopes", "is_active", "backchannel_token_delivery_mode"}
 	for _, k := range fieldsInOrder {
 		v, ok := asMap[k]
 		if !ok {
@@ -27643,6 +27692,13 @@ func (ec *executionContext) unmarshalInputUpdateClientRequest(ctx context.Contex
 				return it, err
 			}
 			it.IsActive = data
+		case "backchannel_token_delivery_mode":
+			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("backchannel_token_delivery_mode"))
+			data, err := ec.unmarshalOString2ᚖstring(ctx, v)
+			if err != nil {
+				return it, err
+			}
+			it.BackchannelTokenDeliveryMode = data
 		}
 	}
 	return it, nil
@@ -29870,6 +29926,11 @@ func (ec *executionContext) _Client(ctx context.Context, sel ast.SelectionSet, o
 		case "is_active":
 			out.Values[i] = ec._Client_is_active(ctx, field, obj)
 			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "backchannel_token_delivery_mode":
+			out.Values[i] = ec._Client_backchannel_token_delivery_mode(ctx, field, obj)
+			if out.Values[i] == graphql.RequiredNull {
 				out.Invalids++
 			}
 		case "created_at":

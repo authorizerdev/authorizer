@@ -3,6 +3,7 @@ package schemas
 import (
 	"strings"
 
+	"github.com/authorizerdev/authorizer/internal/constants"
 	"github.com/authorizerdev/authorizer/internal/graph/model"
 	"github.com/authorizerdev/authorizer/internal/refs"
 )
@@ -135,6 +136,60 @@ func (s *Client) ParsedAllowedScopes() []string {
 	return scopes
 }
 
+// ParsedGrantTypes returns GrantTypes as a slice: comma-separated, whitespace
+// trimmed, empty segments dropped.
+func (s *Client) ParsedGrantTypes() []string {
+	grants := []string{}
+	for _, g := range strings.Split(s.GrantTypes, ",") {
+		if g = strings.TrimSpace(g); g != "" {
+			grants = append(grants, g)
+		}
+	}
+	return grants
+}
+
+// HasGrantType reports whether grant is listed in GrantTypes, by exact match.
+func (s *Client) HasGrantType(grant string) bool {
+	for _, g := range s.ParsedGrantTypes() {
+		if g == grant {
+			return true
+		}
+	}
+	return false
+}
+
+// BackchannelTokenDeliveryMode is the client's registered CIBA delivery mode
+// (CIBA Core 1.0 §4): "poll" when the CIBA grant is enabled, "" otherwise.
+func (s *Client) BackchannelTokenDeliveryMode() string {
+	if s.HasGrantType(constants.GrantTypeCIBA) {
+		return constants.BackchannelTokenDeliveryModePoll
+	}
+	return ""
+}
+
+// SetBackchannelTokenDeliveryMode registers ("poll") or removes ("") the CIBA
+// grant, leaving every other grant type as it was.
+func (s *Client) SetBackchannelTokenDeliveryMode(mode string) {
+	grants := []string{}
+	for _, g := range s.ParsedGrantTypes() {
+		if g != constants.GrantTypeCIBA {
+			grants = append(grants, g)
+		}
+	}
+	if mode == constants.BackchannelTokenDeliveryModePoll {
+		grants = append(grants, constants.GrantTypeCIBA)
+	}
+	s.GrantTypes = strings.Join(grants, ",")
+}
+
+// optionalString returns nil for "", so an unset value is null in the API.
+func optionalString(v string) *string {
+	if v == "" {
+		return nil
+	}
+	return &v
+}
+
 // ParsedRedirectURIs returns RedirectURIs as a slice: comma-separated,
 // whitespace trimmed, empty segments dropped. An empty result means this
 // client has no registered redirect URIs — callers must not treat that as
@@ -174,7 +229,9 @@ func (s *Client) AsAPIClient() *model.Client {
 		Description:   s.Description,
 		AllowedScopes: s.ParsedAllowedScopes(),
 		IsActive:      s.IsActive,
-		CreatedAt:     refs.NewInt64Ref(s.CreatedAt),
-		UpdatedAt:     refs.NewInt64Ref(s.UpdatedAt),
+		// Null when CIBA is off, so nothing changes for an existing client.
+		BackchannelTokenDeliveryMode: optionalString(s.BackchannelTokenDeliveryMode()),
+		CreatedAt:                    refs.NewInt64Ref(s.CreatedAt),
+		UpdatedAt:                    refs.NewInt64Ref(s.UpdatedAt),
 	}
 }
