@@ -247,6 +247,7 @@ export const webhookEventNames = {
 	'Group created': 'group.created',
 	'Group updated': 'group.updated',
 	'Group deleted': 'group.deleted',
+	'User approval requested (CIBA)': 'user.approval_requested',
 };
 
 export const emailTemplateEventNames = {
@@ -256,6 +257,7 @@ export const emailTemplateEventNames = {
 	'Forgot Password': 'forgot_password',
 	'Verify Otp': 'verify_otp',
 	'Invite member': 'invite_member',
+	'CIBA approval request': 'ciba_approval',
 };
 
 export enum webhookVerifiedStatus {
@@ -349,7 +351,46 @@ export const emailTemplateVariables = {
 		description: `OTP sent during login with Multi factor authentication`,
 		value: '{.otp}}',
 	},
+	agent_name: {
+		description: `CIBA approval: name of the agent asking for approval`,
+		value: '{.agent_name}}',
+	},
+	binding_message: {
+		description: `CIBA approval: the agent's own message (not verified)`,
+		value: '{.binding_message}}',
+	},
+	approval_url: {
+		description: `CIBA approval: link to the approval page`,
+		value: '{.approval_url}}',
+	},
+	expires_in_minutes: {
+		description: `CIBA approval: minutes until the request expires`,
+		value: '{.expires_in_minutes}}',
+	},
+	resource: {
+		description: `CIBA approval: the API the agent will call`,
+		value: '{.resource}}',
+	},
+	scopes: {
+		description: `CIBA approval: requested scopes, a list (use {{range .scopes}}{{.}}{{end}})`,
+		value: '{.scopes}}',
+	},
+	details: {
+		description: `CIBA approval: the action as key/value rows (use {{range .details}}{{.key}}: {{.value}}{{end}})`,
+		value: '{.details}}',
+	},
 };
+
+// cibaEmailTemplateVariables are only rendered for the CIBA approval email.
+export const cibaEmailTemplateVariables = [
+	'agent_name',
+	'binding_message',
+	'approval_url',
+	'expires_in_minutes',
+	'resource',
+	'scopes',
+	'details',
+];
 
 export const webhookPayloadExample: string = `{
 	"event_name":"user.login",
@@ -442,6 +483,14 @@ export const auditActionCategories: Record<string, string[]> = {
 	],
 	Tokens: ['token.issued', 'token.refreshed', 'token.revoked'],
 	Sessions: ['session.created', 'session.terminated'],
+	'Human approval (CIBA)': [
+		'ciba.requested',
+		'ciba.approved',
+		'ciba.denied',
+		'ciba.blocked',
+		'ciba.expired',
+		'ciba.token_issued',
+	],
 };
 
 export const auditResourceTypes = [
@@ -450,4 +499,5 @@ export const auditResourceTypes = [
 	'email_template',
 	'session',
 	'token',
+	'service_account',
 ];
