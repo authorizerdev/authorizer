@@ -36,9 +36,11 @@ func (h *httpProvider) LogoutHandler() gin.HandlerFunc {
 		// on a page they control and the victim's browser will silently
 		// terminate their session via the cookie. Defence-in-depth:
 		//
-		//   - GET with id_token_hint  → proceed (the ID token proves the
-		//     request originates from a real authenticated session — an
-		//     <img> tag cannot forge an ID token)
+		//   - GET with an id_token_hint issued to the SIGNED-IN user →
+		//     proceed. A valid signature alone is not enough: anyone can
+		//     obtain a genuine ID token for their own account and embed it
+		//     in <img src="/logout?id_token_hint=..."> to sign out every
+		//     visitor, so the hint's sub must match the session's.
 		//   - GET without id_token_hint → render an HTML confirmation
 		//     page; only the POST that follows actually deletes the
 		//     session
@@ -46,7 +48,7 @@ func (h *httpProvider) LogoutHandler() gin.HandlerFunc {
 		//     middleware enforces Origin/Referer for all POSTs)
 		if gc.Request.Method == http.MethodGet {
 			idTokenHint := strings.TrimSpace(gc.Query("id_token_hint"))
-			if idTokenHint == "" || !h.isValidIDTokenHint(idTokenHint) {
+			if idTokenHint == "" || !h.idTokenHintMatchesSession(gc, idTokenHint) {
 				log.Debug().Bool("had_hint", idTokenHint != "").Msg("serving logout confirmation page")
 				gc.Header("Cache-Control", "no-store")
 				gc.HTML(http.StatusOK, logoutConfirmTemplate, gin.H{
@@ -173,6 +175,33 @@ func (h *httpProvider) LogoutHandler() gin.HandlerFunc {
 			})
 		}
 	}
+}
+
+// idTokenHintMatchesSession reports whether a logout id_token_hint is a valid
+// ID token for the user signed in on this browser. Without the subject match a
+// hint only proves that SOME account exists, which any visitor can arrange.
+func (h *httpProvider) idTokenHintMatchesSession(gc *gin.Context, idTokenHint string) bool {
+	if !h.isValidIDTokenHint(idTokenHint) {
+		return false
+	}
+	claims, err := h.TokenProvider.ParseJWTToken(idTokenHint)
+	if err != nil {
+		return false
+	}
+	hintSub, _ := claims["sub"].(string)
+	sessionCookie, err := cookie.GetSession(gc)
+	if err != nil || hintSub == "" {
+		return false
+	}
+	decrypted, err := crypto.DecryptAES(h.ClientSecret, sessionCookie)
+	if err != nil {
+		return false
+	}
+	var sd token.SessionData
+	if err := json.Unmarshal([]byte(decrypted), &sd); err != nil {
+		return false
+	}
+	return sd.Subject == hintSub
 }
 
 // isValidIDTokenHint verifies a logout id_token_hint by parsing the JWT
