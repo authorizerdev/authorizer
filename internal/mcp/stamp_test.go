@@ -11,8 +11,7 @@ import (
 )
 
 // TestStampAuth: with no Authorization header nothing is stamped. There is no
-// process-wide fallback credential (the stdio transport that had one was
-// removed in 2.5.0).
+// process-wide fallback credential.
 func TestStampAuth(t *testing.T) {
 	s := &Server{}
 	for _, h := range []http.Header{nil, {}} {
