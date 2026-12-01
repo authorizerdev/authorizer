@@ -15,7 +15,6 @@
 package e2e
 
 import (
-	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -64,7 +63,7 @@ const (
 // surface.
 //
 //  1. Build the binary and boot it (sqlite storage; FGA auto-derives onto the
-//     same sqlite file so the MCP subprocess can share it later).
+//     same sqlite file).
 //  2. Seed via GraphQL: admin login, FGA model + tuple, user signup.
 //  3. Assert the same check_permissions / list_permissions decision on
 //     GraphQL, REST, and gRPC, plus REST fail-closed and validation paths.
@@ -75,8 +74,8 @@ const (
 //     the token endpoint could all break without a single failure.
 //  5. Provision a user over inbound SCIM 2.0, the one surface authenticated by
 //     a per-org bearer token rather than a session or the admin secret.
-//  6. Stop the server and drive the `authorizer mcp` stdio subcommand through
-//     a real MCP handshake with the minted bearer token.
+//  6. MCP over HTTP (--mcp-enabled): discovery, the audience boundary, and the
+//     tool surface under a delegated token.
 func TestReleaseSmoke(t *testing.T) {
 	bin := buildBinary(t)
 	dbPath := filepath.Join(t.TempDir(), "smoke.db")
@@ -102,7 +101,7 @@ func TestReleaseSmoke(t *testing.T) {
 		"--mcp-enabled",
 		"--url=" + baseURL,
 	}
-	stopServer := startServer(t, bin, serverArgs, baseURL)
+	startServer(t, bin, serverArgs, baseURL)
 
 	gql := newGraphQLClient(t, baseURL)
 
@@ -599,67 +598,47 @@ func TestReleaseSmoke(t *testing.T) {
 		assert.False(t, perms.Results[0].Allowed,
 			"CONFUSED DEPUTY: the agent holds no grant, so it must be denied even "+
 				"though the delegating user is a viewer of document:readme")
-	})
 
-	// --- Surface 5: MCP (stdio subprocess, deprecated) --------------------
-	// The MCP subcommand is a separate process sharing the sqlite store, so
-	// stop the server first to avoid two writers on one sqlite file.
-	stopServer()
-
-	t.Run("mcp stdio", func(t *testing.T) {
-		mcpArgs := []string{"mcp",
-			"--database-type=sqlite", "--database-url=" + dbPath,
-			"--jwt-type=HS256", "--jwt-secret=" + smokeJWTSecret,
-			"--admin-secret=" + smokeAdminSecret,
-			"--client-id=" + smokeClientID, "--client-secret=" + smokeClientSecret,
-			// Replaces --mcp-authorizer-url, inert as of 2.4.0. This is what the
-			// bearer's iss claim is validated against.
-			"--url=" + baseURL,
-			"--mcp-bearer=" + token,
+		// The tool surface, and an identity-bearing tool answering for the user
+		// the agent acts for (the stdio subtest covered these until stdio was
+		// removed in 2.5.0).
+		listResp := mcpCall(delegated, `{"jsonrpc":"2.0","id":8,"method":"tools/list"}`)
+		defer func() { _ = listResp.Body.Close() }()
+		var list struct {
+			Result struct {
+				Tools []struct {
+					Name string `json:"name"`
+				} `json:"tools"`
+			} `json:"result"`
 		}
-		mcp := startMCP(t, bin, mcpArgs)
-
-		init := mcp.call(t, "initialize", map[string]any{
-			"protocolVersion": "2025-06-18",
-			"capabilities":    map[string]any{},
-			"clientInfo":      map[string]any{"name": "release-smoke", "version": "1.0"},
-		})
-		require.Equal(t, "authorizer", init["serverInfo"].(map[string]any)["name"])
-		mcp.notify(t, "notifications/initialized")
-
-		tools := mcp.call(t, "tools/list", nil)
+		require.NoError(t, json.NewDecoder(listResp.Body).Decode(&list))
 		names := map[string]bool{}
-		for _, tool := range tools["tools"].([]any) {
-			names[tool.(map[string]any)["name"].(string)] = true
+		for _, tool := range list.Result.Tools {
+			names[tool.Name] = true
 		}
 		for _, want := range []string{"meta", "profile", "check_permissions", "list_permissions"} {
 			assert.True(t, names[want], "tool %q must be exposed", want)
 		}
 		assert.False(t, names["permissions"], "legacy permissions tool must be gone")
 
-		check := mcp.toolCall(t, "check_permissions", map[string]any{
-			"checks": []any{
-				map[string]any{"relation": "viewer", "object": "document:readme"},
-				map[string]any{"relation": "viewer", "object": "document:secret"},
-			}})
-		var checkOut struct {
-			Results []struct {
-				Allowed bool `json:"allowed"`
-			} `json:"results"`
-		}
-		require.NoError(t, json.Unmarshal([]byte(check), &checkOut))
-		require.Len(t, checkOut.Results, 2)
-		assert.True(t, checkOut.Results[0].Allowed)
-		assert.False(t, checkOut.Results[1].Allowed)
-
-		profile := mcp.toolCall(t, "profile", map[string]any{})
-		// Profile returns the flat User object (no wrapper), matching the
-		// GraphQL `profile` response.
+		profResp := mcpCall(delegated, `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"profile","arguments":{}}}`)
+		defer func() { _ = profResp.Body.Close() }()
 		var profOut struct {
+			Result struct {
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+				IsError bool `json:"isError"`
+			} `json:"result"`
+		}
+		require.NoError(t, json.NewDecoder(profResp.Body).Decode(&profOut))
+		require.False(t, profOut.Result.IsError, "profile: %+v", profOut.Result.Content)
+		require.NotEmpty(t, profOut.Result.Content)
+		var prof struct {
 			Email string `json:"email"`
 		}
-		require.NoError(t, json.Unmarshal([]byte(profile), &profOut))
-		assert.Equal(t, smokeUserEmail, profOut.Email)
+		require.NoError(t, json.Unmarshal([]byte(profOut.Result.Content[0].Text), &prof))
+		assert.Equal(t, smokeUserEmail, prof.Email)
 	})
 }
 
@@ -882,70 +861,4 @@ func adminREST(t *testing.T, baseURL, method, path, adminSecret, body string, ou
 	defer resp.Body.Close()
 	require.NoError(t, json.NewDecoder(resp.Body).Decode(out))
 	return resp.StatusCode
-}
-
-// mcpProc drives an `authorizer mcp` subprocess over stdio JSON-RPC, the same
-// transport an MCP host (Claude Code) uses.
-type mcpProc struct {
-	cmd    *exec.Cmd
-	stdin  *json.Encoder
-	stdout *bufio.Scanner
-	nextID int
-}
-
-func startMCP(t *testing.T, bin string, args []string) *mcpProc {
-	t.Helper()
-	cmd := exec.Command(bin, args...)
-	cmd.Dir = repoRoot(t)
-	stdin, err := cmd.StdinPipe()
-	require.NoError(t, err)
-	stdout, err := cmd.StdoutPipe()
-	require.NoError(t, err)
-	cmd.Stderr = os.Stderr
-	require.NoError(t, cmd.Start())
-	t.Cleanup(func() {
-		_ = cmd.Process.Kill()
-		_, _ = cmd.Process.Wait()
-	})
-	scanner := bufio.NewScanner(stdout)
-	scanner.Buffer(make([]byte, 1<<20), 1<<20)
-	return &mcpProc{cmd: cmd, stdin: json.NewEncoder(stdin), stdout: scanner}
-}
-
-// call sends one JSON-RPC request and returns the `result` object.
-func (m *mcpProc) call(t *testing.T, method string, params any) map[string]any {
-	t.Helper()
-	m.nextID++
-	req := map[string]any{"jsonrpc": "2.0", "id": m.nextID, "method": method}
-	if params != nil {
-		req["params"] = params
-	}
-	require.NoError(t, m.stdin.Encode(req))
-	require.True(t, m.stdout.Scan(), "mcp server closed stdout (scan err: %v)", m.stdout.Err())
-	var resp struct {
-		Result map[string]any `json:"result"`
-		Error  any            `json:"error"`
-	}
-	require.NoError(t, json.Unmarshal(m.stdout.Bytes(), &resp))
-	require.Nil(t, resp.Error, "jsonrpc error for %s", method)
-	return resp.Result
-}
-
-// notify sends a JSON-RPC notification (no response expected).
-func (m *mcpProc) notify(t *testing.T, method string) {
-	t.Helper()
-	require.NoError(t, m.stdin.Encode(map[string]any{"jsonrpc": "2.0", "method": method}))
-}
-
-// toolCall invokes tools/call, asserts isError=false, and returns the text
-// payload of the first content block.
-func (m *mcpProc) toolCall(t *testing.T, name string, args map[string]any) string {
-	t.Helper()
-	res := m.call(t, "tools/call", map[string]any{"name": name, "arguments": args})
-	isErr, _ := res["isError"].(bool)
-	content := res["content"].([]any)
-	require.NotEmpty(t, content)
-	text := content[0].(map[string]any)["text"].(string)
-	require.False(t, isErr, "tool %s returned error: %s", name, text)
-	return text
 }

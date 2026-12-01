@@ -10,36 +10,15 @@ import (
 	"google.golang.org/grpc/metadata"
 )
 
-// TestStampAuth covers the per-dispatch metadata bridge. The stdio cases below
-// pass a nil header (there is no HTTP request), so the process-wide bearer and
-// authorizer URL are what surface; TestStampAuthPerRequest covers the HTTP case,
-// where the caller's own Authorization header must win and nothing else may
-// cross.
+// TestStampAuth: with no Authorization header nothing is stamped. There is no
+// process-wide fallback credential (the stdio transport that had one was
+// removed in 2.5.0).
 func TestStampAuth(t *testing.T) {
-	t.Run("no bearer, no url is a no-op", func(t *testing.T) {
-		s := &Server{}
-		ctx := s.stampAuth(context.Background(), nil)
-		_, ok := metadata.FromOutgoingContext(ctx)
+	s := &Server{}
+	for _, h := range []http.Header{nil, {}} {
+		_, ok := metadata.FromOutgoingContext(s.stampAuth(context.Background(), h))
 		assert.False(t, ok)
-	})
-
-	t.Run("bearer and url are both stamped", func(t *testing.T) {
-		s := &Server{bearer: "tok-123", authorizerURL: "https://auth.example.com"}
-		ctx := s.stampAuth(context.Background(), nil)
-		md, ok := metadata.FromOutgoingContext(ctx)
-		require.True(t, ok)
-		assert.Equal(t, []string{"Bearer tok-123"}, md.Get("authorization"))
-		assert.Equal(t, []string{"https://auth.example.com"}, md.Get("x-authorizer-url"))
-	})
-
-	t.Run("bearer without url stamps only authorization", func(t *testing.T) {
-		s := &Server{bearer: "tok-123"}
-		ctx := s.stampAuth(context.Background(), nil)
-		md, ok := metadata.FromOutgoingContext(ctx)
-		require.True(t, ok)
-		assert.Equal(t, []string{"Bearer tok-123"}, md.Get("authorization"))
-		assert.Empty(t, md.Get("x-authorizer-url"))
-	})
+	}
 }
 
 // TestStampAuthPerRequest pins the property that makes one HTTP MCP server able
@@ -51,15 +30,15 @@ func TestStampAuth(t *testing.T) {
 // caller-chosen host. The interceptor refuses those anyway, but the bridge must
 // not offer them.
 func TestStampAuthPerRequest(t *testing.T) {
-	t.Run("the request's Authorization wins over the static bearer", func(t *testing.T) {
-		s := &Server{bearer: "process-wide", authorizerURL: "https://auth.example.com"}
+	t.Run("the request's Authorization is forwarded", func(t *testing.T) {
+		s := &Server{}
 		h := http.Header{}
 		h.Set("Authorization", "Bearer caller-token")
 
 		md, ok := metadata.FromOutgoingContext(s.stampAuth(context.Background(), h))
 		require.True(t, ok)
 		assert.Equal(t, []string{"Bearer caller-token"}, md.Get("authorization"),
-			"an HTTP caller must be attributed to themselves, never to whoever started the process")
+			"an HTTP caller must be attributed to themselves")
 		assert.Empty(t, md.Get("x-authorizer-url"),
 			"--url is mandatory for HTTP MCP, so a host hint is at best redundant and at worst caller-controlled")
 	})
@@ -79,12 +58,5 @@ func TestStampAuthPerRequest(t *testing.T) {
 		assert.Empty(t, md.Get("x-authorizer-url"))
 		assert.Empty(t, md.Get("x-authorizer-admin-secret"))
 		assert.Len(t, md, 1, "exactly one header crosses the bridge")
-	})
-
-	t.Run("an empty Authorization falls back to the stdio bearer", func(t *testing.T) {
-		s := &Server{bearer: "process-wide"}
-		md, ok := metadata.FromOutgoingContext(s.stampAuth(context.Background(), http.Header{}))
-		require.True(t, ok)
-		assert.Equal(t, []string{"Bearer process-wide"}, md.Get("authorization"))
 	})
 }
