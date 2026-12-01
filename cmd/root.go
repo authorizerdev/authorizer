@@ -809,9 +809,8 @@ func runRoot(c *cobra.Command, args []string) {
 	// server accepts. Two objects, so a token minted for one surface cannot
 	// authenticate the other by construction rather than by a conditional.
 	//
-	// Every provider is shared with the main server. (The stdio `authorizer mcp`
-	// subcommand, removed in 2.5.0, built a second copy of the entire stack,
-	// which is what made it undeployable.)
+	// Every provider is shared with the main server: MCP is an endpoint of this
+	// process, never a second copy of the stack.
 	var mcpHandler http.Handler
 	if rootArgs.config.MCPEnabled {
 		mcpResource := rootArgs.config.MCPResource()

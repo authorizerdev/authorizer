@@ -33,10 +33,8 @@ const bufSize = 1 << 20
 // cookies, no admin secret, no admin service. The route wrapper rejects a bad
 // credential with a 401 so clients can start discovery or refresh.
 //
-// A stdio transport (the `authorizer mcp` subcommand, identity from a
-// process-wide --mcp-bearer, one user per process) was removed in 2.5.0: it
-// could not be deployed, and that process-wide credential was the only ambient
-// authority this bridge ever had.
+// Never add a second transport or a process-wide credential: identity always
+// comes from the request (see AGENTS.md, "MCP").
 type Server struct {
 	log     *zerolog.Logger
 	mcpSrv  *mcp.Server

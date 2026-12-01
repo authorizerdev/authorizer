@@ -113,8 +113,7 @@ func NewProviderWithOptions(
 		},
 		AllowGlobalUpdate: false,
 		// Use zerolog so GORM diagnostics are structured JSON on the app logger,
-		// never on os.Stdout. The MCP stdio server uses stdout as its JSON-RPC
-		// transport; any plain-text GORM line there corrupts the stream.
+		// never plain text on os.Stdout.
 		Logger: newZerologGORMLogger(deps.Log),
 	}
 
@@ -236,10 +235,10 @@ func (p *provider) Close() error {
 // nothing to drop.
 func clearLegacyColumnUniqueness(db *gorm.DB, dbType string, log *zerolog.Logger) {
 	// Run through a discarding GORM logger. The information_schema probe below
-	// intentionally errors on databases without that catalog (sqlite); GORM's
-	// default logger writes such errors to os.Stdout, which corrupts the MCP
-	// server's stdio JSON-RPC stream. We already surface anything actionable via
-	// the zerolog `log` (stderr), so GORM's own logging here is redundant.
+	// intentionally errors on databases without that catalog (sqlite), and
+	// GORM's default logger would print those expected errors to os.Stdout. We
+	// already surface anything actionable via the zerolog `log`, so GORM's own
+	// logging here is redundant.
 	db = db.Session(&gorm.Session{Logger: logger.Discard})
 
 	targets := map[string]bool{"email": true, "phone_number": true}

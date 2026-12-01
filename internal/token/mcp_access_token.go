@@ -57,7 +57,7 @@ import (
 // This is what lets an agent holding "agent X acting for user Y" authority ask
 // Authorizer about that authority through the MCP tools it was granted. Without
 // it, check_permissions was unreachable with the very token that proves the
-// delegation, and agent-delegation over MCP was a stdio-only story.
+// delegation.
 //
 // Three properties make the fallback safe rather than a hole:
 //

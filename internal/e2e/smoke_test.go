@@ -287,8 +287,7 @@ func TestReleaseSmoke(t *testing.T) {
 		// Its OWN user and cookie jar, deliberately. /authorize rolls the
 		// session over on success, which invalidates the token minted at signup
 		// — so running this against the shared user would silently break every
-		// later subtest that still holds that token. It did exactly that to the
-		// MCP stdio case before this was split out.
+		// later subtest that still holds that token.
 		oauthGQL := newGraphQLClient(t, baseURL)
 		const oauthEmail = "smoke-oauth@test.dev"
 		oauthSignup := oauthGQL.mutate(t, `mutation { signup(params:{email:"`+oauthEmail+`", password:"`+smokeUserPassword+`", confirm_password:"`+smokeUserPassword+`"}) { user { id } } }`)
@@ -600,8 +599,7 @@ func TestReleaseSmoke(t *testing.T) {
 				"though the delegating user is a viewer of document:readme")
 
 		// The tool surface, and an identity-bearing tool answering for the user
-		// the agent acts for (the stdio subtest covered these until stdio was
-		// removed in 2.5.0).
+		// the agent acts for.
 		listResp := mcpCall(delegated, `{"jsonrpc":"2.0","id":8,"method":"tools/list"}`)
 		defer func() { _ = listResp.Body.Close() }()
 		var list struct {

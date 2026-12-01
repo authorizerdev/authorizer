@@ -161,8 +161,8 @@ func TestZerologGORMLogger_LogMode(t *testing.T) {
 }
 
 // TestZerologGORMLogger_StdoutSafety verifies that no bytes land on os.Stdout
-// when the logger emits errors or slow-query warnings — the invariant that
-// protects the MCP stdio JSON-RPC stream from corruption.
+// when the logger emits errors or slow-query warnings: every diagnostic goes
+// through the structured app logger.
 func TestZerologGORMLogger_StdoutSafety(t *testing.T) {
 	ctx := context.Background()
 
