@@ -461,3 +461,13 @@ func (p *provider) GetAllOAuthStates(ctx context.Context) ([]*schemas.OAuthState
 	}
 	return states, nil
 }
+
+// ClaimSessionToken inserts token only if no row with its ID exists.
+// AddSessionToken is already exclusive here (Insert (not Upsert) rejects an existing document key), so a lost race
+// surfaces as its error.
+func (p *provider) ClaimSessionToken(ctx context.Context, token *schemas.SessionToken) (bool, error) {
+	if err := p.AddSessionToken(ctx, token); err != nil {
+		return false, err
+	}
+	return true, nil
+}

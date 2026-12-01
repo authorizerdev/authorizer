@@ -426,6 +426,10 @@ func (p *provider) addSessionToken(ctx context.Context, token *schemas.SessionTo
 	return p.storageProvider.AddSessionToken(ctx, token)
 }
 
+func (p *provider) claimSessionToken(ctx context.Context, token *schemas.SessionToken) (bool, error) {
+	return p.storageProvider.ClaimSessionToken(ctx, token)
+}
+
 func (p *provider) getSessionTokenByUserIDAndKey(ctx context.Context, userId, key string) (*schemas.SessionToken, error) {
 	return p.storageProvider.GetSessionTokenByUserIDAndKey(ctx, userId, key)
 }

@@ -438,3 +438,28 @@ func (p *provider) sessionTokenIDsMatching(ctx context.Context, match func(store
 	}
 	return ids, nil
 }
+
+// ClaimSessionToken inserts token only if no row with its ID exists. A plain
+// INSERT (AddSessionToken) is an upsert, so two concurrent claims would both
+// succeed; INSERT ... IF NOT EXISTS is a lightweight transaction that decides
+// the race and reports it in [applied]. Only the claim pays the Paxos round
+// trip; AddSessionToken keeps the plain insert for the login path.
+func (p *provider) ClaimSessionToken(ctx context.Context, token *schemas.SessionToken) (bool, error) {
+	if token.ID == "" {
+		token.ID = uuid.New().String()
+	}
+	if token.CreatedAt == 0 {
+		token.CreatedAt = time.Now().Unix()
+	}
+	if token.UpdatedAt == 0 {
+		token.UpdatedAt = time.Now().Unix()
+	}
+	query := fmt.Sprintf(`INSERT INTO %s (id, user_id, key_name, token_value, expires_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) IF NOT EXISTS`,
+		KeySpace+"."+schemas.Collections.SessionToken)
+	applied, err := p.db.Query(query, token.ID, token.UserID, token.KeyName, token.Token, token.ExpiresAt, token.CreatedAt, token.UpdatedAt).
+		WithContext(ctx).MapScanCAS(map[string]interface{}{})
+	if err != nil {
+		return false, err
+	}
+	return applied, nil
+}
