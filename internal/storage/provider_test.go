@@ -3,10 +3,12 @@ package storage
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -211,6 +213,10 @@ func TestStorageProvider(t *testing.T) {
 
 			t.Run("Session Token Operations", func(t *testing.T) {
 				testSessionTokenOperations(t, ctx, provider)
+			})
+
+			t.Run("ClaimSessionToken is first-writer-wins", func(t *testing.T) {
+				testClaimSessionToken(t, ctx, provider)
 			})
 
 			t.Run("MFA Session Operations", func(t *testing.T) {
@@ -1290,6 +1296,55 @@ func testAuthenticatorOperations(t *testing.T, ctx context.Context, provider Pro
 		assert.NoError(t, provider.UpdateAuthenticatorSecretAndVerifiedAt(ctx, uuid.New().String(), "ghost", verifiedAt),
 			"a missing row must be a silent no-op")
 	})
+}
+
+// testClaimSessionToken: concurrent claims of one ID insert exactly one row,
+// and a claim of a different ID is unaffected. DynamoDB and Cassandra/ScyllaDB
+// need a conditional write for this (their plain insert is an upsert); this is
+// what the memory store's SetCacheNX relies on for replay defence and CIBA.
+func testClaimSessionToken(t *testing.T, ctx context.Context, provider Provider) {
+	id := uuid.New().String()
+	userID := "cache:" + uuid.New().String()
+	const claimants = 20
+	var wg sync.WaitGroup
+	wins := make(chan string, claimants)
+	for i := 0; i < claimants; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			ok, _ := provider.ClaimSessionToken(ctx, &schemas.SessionToken{
+				ID:        id,
+				UserID:    userID,
+				KeyName:   "claim",
+				Token:     fmt.Sprintf("claimant-%d", i),
+				ExpiresAt: time.Now().Add(time.Minute).Unix(),
+			})
+			if ok {
+				wins <- fmt.Sprintf("claimant-%d", i)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(wins)
+	var winners []string
+	for w := range wins {
+		winners = append(winners, w)
+	}
+	require.Len(t, winners, 1, "exactly one concurrent claim must win")
+
+	stored, err := provider.GetSessionTokenByUserIDAndKey(ctx, userID, "claim")
+	require.NoError(t, err)
+	assert.Equal(t, winners[0], stored.Token, "the stored row is the winner's, not overwritten")
+
+	again, _ := provider.ClaimSessionToken(ctx, &schemas.SessionToken{ID: id, UserID: userID, KeyName: "claim", Token: "late", ExpiresAt: time.Now().Add(time.Minute).Unix()})
+	assert.False(t, again, "a later claim of the same ID loses")
+
+	other, err := provider.ClaimSessionToken(ctx, &schemas.SessionToken{ID: uuid.New().String(), UserID: userID, KeyName: "other", Token: "x", ExpiresAt: time.Now().Add(time.Minute).Unix()})
+	require.NoError(t, err)
+	assert.True(t, other, "a different ID is claimed normally")
+
+	_, _ = provider.DeleteSessionTokenByUserIDAndKey(ctx, userID, "claim")
+	_, _ = provider.DeleteSessionTokenByUserIDAndKey(ctx, userID, "other")
 }
 
 func testSessionTokenOperations(t *testing.T, ctx context.Context, provider Provider) {

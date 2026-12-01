@@ -247,6 +247,11 @@ func (p *errorBoundary) AddSessionToken(ctx context.Context, token *schemas.Sess
 	return wrapErr(p.next.AddSessionToken(ctx, token))
 }
 
+func (p *errorBoundary) ClaimSessionToken(ctx context.Context, token *schemas.SessionToken) (bool, error) {
+	claimed, err := p.next.ClaimSessionToken(ctx, token)
+	return claimed, wrapErr(err)
+}
+
 func (p *errorBoundary) GetSessionTokenByUserIDAndKey(ctx context.Context, userId string, key string) (*schemas.SessionToken, error) {
 	r0, err := p.next.GetSessionTokenByUserIDAndKey(ctx, userId, key)
 	return r0, wrapErr(err)

@@ -135,22 +135,11 @@ func newCacheRow(key, value string, now, ttlSeconds int64) *schemas.SessionToken
 // "not claimed", so a database problem rejects the assertion rather than
 // waving through a possible replay.
 //
-// ponytail: atomic on backends whose insert REJECTS a duplicate primary key
-// (SQL, MongoDB, ArangoDB, Couchbase). DynamoDB PutItem and Cassandra/ScyllaDB
-// INSERT are upserts by default, so there a concurrent second claim is not
-// rejected and both callers can win — unchanged from the previous
-// read-then-write behaviour, not a regression.
-//
-// Closing that gap is cheaper than it looks: both backends support a
-// conditional write, and this repo already uses one — see
-// storage/db/cassandradb/authenticator.go, which issues
-// `INSERT ... IF NOT EXISTS`. The DynamoDB equivalent is PutItem with
-// ConditionExpression attribute_not_exists(id). Doing it properly means adding
-// a conditional-insert method to storage.Provider and implementing it in all
-// six backends, which is why it is tracked rather than done inline here.
-//
-// Deployments needing an exact guarantee today should configure REDIS_URL,
-// whose SET NX is atomic everywhere.
+// Atomic on every backend: storage.ClaimSessionToken inserts only when no
+// row with the key's deterministic ID exists. SQL, MongoDB, ArangoDB,
+// Couchbase and SurrealDB inserts reject a duplicate ID natively; DynamoDB
+// uses a conditional PutItem (attribute_not_exists(id)) and Cassandra/ScyllaDB
+// INSERT ... IF NOT EXISTS, because their plain inserts are upserts.
 func (p *provider) SetCacheNX(key string, value string, ttlSeconds int64) (bool, error) {
 	ctx := context.Background()
 	now := time.Now().Unix()
@@ -179,10 +168,11 @@ func (p *provider) SetCacheNX(key string, value string, ttlSeconds int64) (bool,
 		}
 	}
 
-	if err := p.addSessionToken(ctx, newCacheRow(key, value, now, ttlSeconds)); err != nil {
-		// Duplicate primary key (already claimed) or a storage fault — both
-		// mean "this caller did not take the key". Debug, not Warn: a losing
-		// claim is the EXPECTED outcome on every replay attempt.
+	claimed, err := p.claimSessionToken(ctx, newCacheRow(key, value, now, ttlSeconds))
+	if err != nil || !claimed {
+		// Already claimed, or a storage fault — both mean "this caller did not
+		// take the key". Debug, not Warn: a losing claim is the EXPECTED
+		// outcome on every replay attempt.
 		p.dependencies.Log.Debug().Err(err).Str("cache_key", key).
 			Msg("cache key not claimed (already held or storage fault)")
 		return false, nil

@@ -205,6 +205,8 @@ export interface Client {
 	description?: string | null;
 	allowed_scopes: string[];
 	is_active: boolean;
+	// "poll" when the client may use CIBA (human approval), null otherwise.
+	backchannel_token_delivery_mode?: string | null;
 	created_at?: number | null;
 	updated_at?: number | null;
 }

@@ -31,6 +31,8 @@ interface ClientFormData {
 	// Raw comma/space separated scopes input; parsed on save.
 	allowedScopes: string;
 	isActive: boolean;
+	// CIBA (human approval for agent actions), registered as poll mode.
+	ciba: boolean;
 }
 
 const initFormData: ClientFormData = {
@@ -38,6 +40,7 @@ const initFormData: ClientFormData = {
 	description: '',
 	allowedScopes: '',
 	isActive: true,
+	ciba: false,
 };
 
 const parseScopes = (value: string): string[] =>
@@ -65,6 +68,7 @@ const UpdateClientModal = ({
 				description: selectedClient.description || '',
 				allowedScopes: selectedClient.allowed_scopes.join(' '),
 				isActive: selectedClient.is_active,
+				ciba: selectedClient.backchannel_token_delivery_mode === 'poll',
 			});
 		}
 	}, [open]);
@@ -86,6 +90,7 @@ const UpdateClientModal = ({
 						description: formData.description,
 						allowed_scopes: parseScopes(formData.allowedScopes),
 						is_active: formData.isActive,
+						backchannel_token_delivery_mode: formData.ciba ? 'poll' : '',
 					},
 				})
 				.toPromise();
@@ -106,6 +111,9 @@ const UpdateClientModal = ({
 						name: formData.name.trim(),
 						description: formData.description,
 						allowed_scopes: parseScopes(formData.allowedScopes),
+						...(formData.ciba
+							? { backchannel_token_delivery_mode: 'poll' }
+							: {}),
 					},
 				})
 				.toPromise();
@@ -197,6 +205,29 @@ const UpdateClientModal = ({
 									})
 								}
 							/>
+						</div>
+
+						<div className="flex items-start gap-4">
+							<label className="w-32 text-sm font-medium shrink-0 pt-1">
+								Human approval (CIBA)
+							</label>
+							<div className="space-y-1">
+								<div className="flex items-center gap-2">
+									<span className="text-sm font-medium">Off</span>
+									<Switch
+										checked={formData.ciba}
+										onCheckedChange={(checked: boolean) =>
+											setFormData({ ...formData, ciba: checked })
+										}
+									/>
+									<span className="text-sm font-medium">On</span>
+								</div>
+								<p className="text-xs text-gray-500">
+									Lets this client ask a user to approve an action (OpenID CIBA,
+									poll mode). Also requires --enable-ciba on the server, and
+									openid in the allowed scopes.
+								</p>
+							</div>
 						</div>
 
 						{view === UpdateModalViews.Edit && (

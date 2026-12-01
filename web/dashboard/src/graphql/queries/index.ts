@@ -202,6 +202,7 @@ export const ClientsQuery = `
         description
         allowed_scopes
         is_active
+        backchannel_token_delivery_mode
         created_at
         updated_at
       }
