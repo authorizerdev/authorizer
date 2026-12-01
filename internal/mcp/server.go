@@ -1,6 +1,6 @@
 // Package mcp serves a curated subset of Authorizer's gRPC methods to LLM
 // clients via the Model Context Protocol, over Streamable HTTP (the deployable
-// transport) or stdio (development only). See the design note on Server.
+// transport). See the design note on Server.
 package mcp
 
 import (
@@ -26,46 +26,23 @@ const bufSize = 1 << 20
 
 // Server wraps an MCP server that bridges to an in-process gRPC server.
 //
-// Two transports, with very different security models.
-//
-// Handler() serves Streamable HTTP and is the deployable one. It carries no
-// ambient authority: every tool call is authenticated by the caller's own bearer
-// token, whose audience must name this MCP server (token.ValidateMCPAccessToken),
-// and it runs on a gRPC server whose auth interceptor accepts nothing else — no
+// Handler() serves Streamable HTTP, the only transport. It carries no ambient
+// authority: every tool call is authenticated by the caller's own bearer token,
+// whose audience must name this MCP server (token.ValidateMCPAccessToken), and
+// it runs on a gRPC server whose auth interceptor accepts nothing else — no
 // cookies, no admin secret, no admin service. The route wrapper rejects a bad
 // credential with a 401 so clients can start discovery or refresh.
 //
-// RunStdio has no auth of its own and relies entirely on the OS-level trust
-// boundary of the subprocess: an MCP host spawns `authorizer mcp` as a child, and
-// only that process can write to its stdin. Identity is the process-wide
-// --mcp-bearer, so one process serves exactly one user. That is why it is a
-// development transport and is deprecated for removal in 2.5.0.
-//
-// The earlier "stdio is the ONLY supported transport" constraint, and the
-// TestServer_StdioOnly guard that enforced it, named their own exit condition:
-// implement an auth interceptor for MCP first, then allow a network transport.
-// That is what interceptors.MCPTokenResolver and the sole-authority guard are.
+// A stdio transport (the `authorizer mcp` subcommand, identity from a
+// process-wide --mcp-bearer, one user per process) was removed in 2.5.0: it
+// could not be deployed, and that process-wide credential was the only ambient
+// authority this bridge ever had.
 type Server struct {
 	log     *zerolog.Logger
 	mcpSrv  *mcp.Server
 	gwConn  *grpc.ClientConn
 	lis     *bufconn.Listener
 	grpcSrv *grpc.Server
-
-	// bearer is the value of the Authorization header stamped on every
-	// outgoing gRPC call. Set via Options.Bearer at construction time
-	// (the cmd/mcp.go subcommand exposes --mcp-bearer). When empty, calls
-	// flow without auth — fine for public methods like Meta, but anything
-	// requiring identity (Profile, CheckPermissions, ...) will see an empty
-	// caller and return whatever its handler does in that case.
-	bearer string
-	// authorizerURL is stamped as `x-authorizer-url` metadata on every
-	// outgoing gRPC call. JWT issuer validation compares a token's `iss`
-	// against the resolved host; the in-process bufconn call would resolve
-	// to "http://bufconn", so without this every bearer token minted by the
-	// real server would be rejected. Set it to the public URL of the
-	// Authorizer instance that issued the bearer token.
-	authorizerURL string
 }
 
 // Options configures the MCP server.
@@ -74,16 +51,6 @@ type Options struct {
 	Name string
 	// Version is the MCP server's reported implementation version.
 	Version string
-	// Bearer, when set, is propagated as `Authorization: Bearer <value>`
-	// metadata on every gRPC dispatch. This is how MCP-side identity
-	// reaches the gRPC handlers (security audit H1). The bearer should be
-	// a token issued for the user the MCP host is acting on behalf of.
-	Bearer string
-	// AuthorizerURL, when set, is propagated as `x-authorizer-url` metadata
-	// on every gRPC dispatch so JWT issuer validation resolves the host the
-	// bearer token was minted by (not the in-process "bufconn" authority).
-	// Required for identity-bearing tools when Bearer is set.
-	AuthorizerURL string
 }
 
 // New builds an MCP server that exposes every gRPC method on `grpcSrv`
@@ -98,7 +65,6 @@ func New(log *zerolog.Logger, grpcSrv *grpc.Server, opts Options) (*Server, erro
 	}
 	log.Info().
 		Int("tools", len(bindings)).
-		Bool("authenticated", opts.Bearer != "").
 		Msg("MCP: discovered tools from proto annotations")
 
 	// Same bufconn dance as the REST gateway.
@@ -120,13 +86,11 @@ func New(log *zerolog.Logger, grpcSrv *grpc.Server, opts Options) (*Server, erro
 	}, nil)
 
 	s := &Server{
-		log:           log,
-		mcpSrv:        mcpSrv,
-		gwConn:        conn,
-		lis:           lis,
-		grpcSrv:       grpcSrv,
-		bearer:        opts.Bearer,
-		authorizerURL: opts.AuthorizerURL,
+		log:     log,
+		mcpSrv:  mcpSrv,
+		gwConn:  conn,
+		lis:     lis,
+		grpcSrv: grpcSrv,
 	}
 	for _, b := range bindings {
 		s.registerTool(b)
@@ -138,29 +102,13 @@ func New(log *zerolog.Logger, grpcSrv *grpc.Server, opts Options) (*Server, erro
 // server with an in-memory transport pair.
 func (s *Server) MCPServer() *mcp.Server { return s.mcpSrv }
 
-// RunStdio serves MCP over stdio (the default Claude Code transport). Blocks
-// until ctx is cancelled or the client disconnects.
-//
-// This is the only `Run*` method on the Server. See the type comment for why
-// adding a non-stdio transport is intentionally a code-level non-feature.
-func (s *Server) RunStdio(ctx context.Context) error {
-	defer s.cleanup()
-	return s.mcpSrv.Run(ctx, &mcp.StdioTransport{})
-}
-
-func (s *Server) cleanup() {
-	_ = s.gwConn.Close()
-	_ = s.lis.Close()
-}
-
 // stampAuth attaches the caller's credential to the outgoing in-process gRPC
 // call. This is the bridge that lets gRPC handlers see "who is calling".
 //
-// Over HTTP the credential is per REQUEST: reqHeader carries the Authorization
-// header of the HTTP request that produced this tool call, so one server serves
-// every caller under their own identity. Over stdio there is no HTTP request, so
-// it falls back to the process-wide --mcp-bearer — one process, one user, which
-// is exactly the limitation that makes stdio a development-only transport.
+// The credential is per REQUEST: reqHeader carries the Authorization header of
+// the HTTP request that produced this tool call, so one server serves every
+// caller under their own identity. With no Authorization header nothing is
+// stamped and the call runs unauthenticated.
 //
 // ONLY the Authorization header crosses. Nothing else from the HTTP request is
 // forwarded, and that is deliberate: transport.MetaFromGRPC reconstructs cookies
@@ -177,12 +125,6 @@ func (s *Server) cleanup() {
 func (s *Server) stampAuth(ctx context.Context, reqHeader http.Header) context.Context {
 	if auth := reqHeader.Get("Authorization"); auth != "" {
 		return metadata.AppendToOutgoingContext(ctx, "authorization", auth)
-	}
-	if s.bearer != "" {
-		ctx = metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+s.bearer)
-	}
-	if s.authorizerURL != "" {
-		ctx = metadata.AppendToOutgoingContext(ctx, "x-authorizer-url", s.authorizerURL)
 	}
 	return ctx
 }
@@ -212,7 +154,8 @@ func (s *Server) Handler() http.Handler {
 // registerTool wires one ToolBinding into the MCP server. The handler:
 //  1. Constructs a fresh proto.Message of the right type via dynamicpb
 //  2. Unmarshals JSON args into it
-//  3. Invokes the gRPC method via grpc.ClientConn.Invoke (with bearer)
+//  3. Invokes the gRPC method via grpc.ClientConn.Invoke (with the caller's
+//     Authorization header)
 //  4. Marshals the response back to JSON for the MCP client
 func (s *Server) registerTool(b ToolBinding) {
 	schema := schemaForMessage(b.InputDescriptor)
@@ -237,8 +180,8 @@ func (s *Server) registerTool(b ToolBinding) {
 			}
 		}
 
-		// Extra is nil on transports that carry no HTTP request (stdio), where
-		// stampAuth falls back to the process-wide bearer.
+		// Extra is nil on transports that carry no HTTP request (the in-memory
+		// transport tests use); such calls run unauthenticated.
 		var reqHeader http.Header
 		if req.Extra != nil {
 			reqHeader = req.Extra.Header

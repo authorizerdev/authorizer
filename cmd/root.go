@@ -82,7 +82,7 @@ var (
 	RootCmd = cobra.Command{
 		Use: "authorizer",
 		// Derive runtime config (service availability, MFA defaults) before any
-		// subcommand runs so `authorizer` and `authorizer mcp` stay consistent.
+		// subcommand runs.
 		PersistentPreRunE: func(_ *cobra.Command, _ []string) error {
 			rootArgs.config.Finalize()
 			// Fail closed rather than silently encrypting TOTP seeds with a
@@ -103,9 +103,9 @@ var (
 )
 
 func init() {
-	// Persistent so subcommands (`authorizer mcp`) inherit the full server
-	// flag surface (--database-type, --client-id, --fga-store, ...) and
-	// share the same rootArgs storage.
+	// Persistent so subcommands inherit the full server flag surface
+	// (--database-type, --client-id, --fga-store, ...) and share the same
+	// rootArgs storage.
 	f := RootCmd.PersistentFlags()
 
 	// Server flags
@@ -809,9 +809,9 @@ func runRoot(c *cobra.Command, args []string) {
 	// server accepts. Two objects, so a token minted for one surface cannot
 	// authenticate the other by construction rather than by a conditional.
 	//
-	// Every provider is shared with the main server. The `authorizer mcp`
-	// subcommand builds a second copy of the entire stack — storage, memory
-	// store, FGA engine and all — which is precisely what made it undeployable.
+	// Every provider is shared with the main server. (The stdio `authorizer mcp`
+	// subcommand, removed in 2.5.0, built a second copy of the entire stack,
+	// which is what made it undeployable.)
 	var mcpHandler http.Handler
 	if rootArgs.config.MCPEnabled {
 		mcpResource := rootArgs.config.MCPResource()

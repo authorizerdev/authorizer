@@ -149,6 +149,35 @@ func TestMCPHTTPSurface(t *testing.T) {
 			"an identity-bearing tool must be exposed, or nothing proves the caller's token reached a handler")
 	})
 
+	// A gRPC error must reach the MCP host as a tool-level error
+	// (result.isError with the status message as text), not as a JSON-RPC
+	// protocol error, so the model can read it and react. check_permissions
+	// with no FGA engine configured fails closed, under the caller's identity.
+	t.Run("a handler error surfaces as a tool-level error", func(t *testing.T) {
+		bearer := mintStatefulAccessToken(t, ts, user, resource)
+		require.Equal(t, http.StatusOK, mcpPost(t, router, bearer, initializeRPC).Code)
+
+		w := mcpPost(t, router, bearer, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{`+
+			`"name":"check_permissions","arguments":{"checks":[{"relation":"can_view","object":"document:1"}]}}}`)
+		require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
+
+		var resp struct {
+			Error  json.RawMessage `json:"error"`
+			Result struct {
+				IsError bool `json:"isError"`
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"result"`
+		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		require.Empty(t, resp.Error, "tool execution errors must NOT surface as protocol errors")
+		require.True(t, resp.Result.IsError)
+		require.NotEmpty(t, resp.Result.Content)
+		assert.Contains(t, resp.Result.Content[0].Text, "fine-grained authorization is not enabled",
+			"the fail-closed FGA message must reach the MCP host, which proves the caller's identity got past auth")
+	})
+
 	t.Run("GET is refused once authenticated", func(t *testing.T) {
 		w := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, "/mcp", nil)
