@@ -229,6 +229,33 @@ var (
 		[]string{"operation", "result"},
 	)
 
+	// CIBAOutcomesTotal counts how CIBA requests that could reach a user ended,
+	// per client, so a deny rate can be alerted on per agent:
+	//   sum by (client_id) (rate(authorizer_ciba_outcomes_total{outcome=~"denied|blocked"}[1h]))
+	//   / sum by (client_id) (rate(authorizer_ciba_outcomes_total[1h]))
+	// client_id is bounded: only admin-registered service accounts can use
+	// CIBA. Requests that could never reach a user (unknown, blocked or capped
+	// users) are not counted. outcome=approved|denied|blocked|expired; expired
+	// is counted when the agent's poll first finds the request expired.
+	CIBAOutcomesTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "authorizer_ciba_outcomes_total",
+			Help: "CIBA requests by how they ended. outcome=approved|denied|blocked|expired",
+		},
+		[]string{"client_id", "outcome"},
+	)
+
+	// CIBATimeToDecision is how long users take to approve or deny a CIBA
+	// request, from the request to the decision. outcome=approved|denied|blocked.
+	CIBATimeToDecision = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Name:    "authorizer_ciba_time_to_decision_seconds",
+			Help:    "Seconds from a CIBA request to the user's decision. outcome=approved|denied|blocked",
+			Buckets: []float64{5, 10, 20, 30, 60, 120, 180, 300, 450, 600},
+		},
+		[]string{"outcome"},
+	)
+
 	// PanicsRecoveredTotal counts panics recovered from fire-and-forget
 	// background goroutines (internal/asyncutil.Go). Any nonzero rate means a
 	// background side-effect (email/SMS send, webhook, audit log) hit a bug
@@ -328,6 +355,8 @@ func Init() {
 		prometheus.MustRegister(FgaCheckDuration)
 		prometheus.MustRegister(FgaOperationsTotal)
 		prometheus.MustRegister(PanicsRecoveredTotal)
+		prometheus.MustRegister(CIBAOutcomesTotal)
+		prometheus.MustRegister(CIBATimeToDecision)
 	})
 }
 
@@ -494,4 +523,22 @@ func RecordFgaOperation(operation, result string) {
 // background goroutine.
 func RecordPanicRecovered() {
 	PanicsRecoveredTotal.Inc()
+}
+
+// CIBA outcome labels for RecordCIBAOutcome.
+const (
+	CIBAOutcomeApproved = "approved"
+	CIBAOutcomeDenied   = "denied"
+	CIBAOutcomeBlocked  = "blocked"
+	CIBAOutcomeExpired  = "expired"
+)
+
+// RecordCIBAOutcome counts how a CIBA request ended. A decision (not expired)
+// also records the seconds the user took; pass a negative value to skip it.
+// clientID must be the authenticated client's id, never request input.
+func RecordCIBAOutcome(clientID, outcome string, secondsToDecision int64) {
+	CIBAOutcomesTotal.WithLabelValues(clientID, outcome).Inc()
+	if outcome != CIBAOutcomeExpired && secondsToDecision >= 0 {
+		CIBATimeToDecision.WithLabelValues(outcome).Observe(float64(secondsToDecision))
+	}
 }

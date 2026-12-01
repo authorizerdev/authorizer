@@ -1,5 +1,6 @@
 #!/bin/sh
-# Generates a CA and a leaf certificate for the CIMD mock host.
+# Generates a CA and a leaf certificate for the CIMD mock host and the CIBA
+# instance's TLS front.
 #
 # Idempotent: compose may start this more than once across a run, and
 # regenerating would invalidate the bundle a running server already loaded.
@@ -21,7 +22,8 @@ openssl req -x509 -newkey rsa:2048 -sha256 -days 3650 -nodes \
 openssl req -newkey rsa:2048 -sha256 -nodes \
   -keyout "$OUT/server.key" -out "$OUT/server.csr" \
   -subj "/CN=cimd-client" >/dev/null 2>&1
-printf "subjectAltName=DNS:cimd-client,DNS:localhost\nextendedKeyUsage=serverAuth\n" > "$OUT/san.cnf"
+# authorizer-ciba is the TLS front of the CIBA instance (mocks/ciba-tls).
+printf "subjectAltName=DNS:cimd-client,DNS:authorizer-ciba,DNS:localhost\nextendedKeyUsage=serverAuth\n" > "$OUT/san.cnf"
 openssl x509 -req -in "$OUT/server.csr" -CA "$OUT/ca.crt" -CAkey "$OUT/ca.key" \
   -CAcreateserial -out "$OUT/server.crt" -days 3650 -sha256 \
   -extfile "$OUT/san.cnf" >/dev/null 2>&1
