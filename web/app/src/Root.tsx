@@ -20,6 +20,27 @@ const Settings = lazy(() => import('./pages/settings'));
 const SignUp = lazy(() => import('./pages/signup'));
 
 /**
+ * isCibaApproveURL reports whether url is this server's CIBA approval page
+ * (`/oauth/bc-approve?id=...`), the other server page that sends users here to
+ * sign in and expects them back. Same exact-shape rule as
+ * isSamlIdpContinueURL: same origin, that path only, an id parameter.
+ */
+function isCibaApproveURL(url: string): boolean {
+	if (!hasWindow() || !url) return false;
+	let parsed: URL;
+	try {
+		parsed = new URL(url, window.location.origin);
+	} catch {
+		return false;
+	}
+	return (
+		parsed.origin === window.location.origin &&
+		parsed.pathname === '/oauth/bc-approve' &&
+		parsed.searchParams.has('id')
+	);
+}
+
+/**
  * True only for the exact shape `bounceSAMLIDPToLogin` (saml_idp.go) produces:
  * same-origin, path `/saml/idp/{slug}/sso`, carrying `saml_continue`. This is
  * deliberately narrow — `redirect_uri` is a client-controllable query param on
@@ -188,7 +209,10 @@ export default function Root({
 		// /authorize resumption above, we navigate to the literal redirect_uri
 		// - but only when it matches that exact shape, never for an arbitrary
 		// client-supplied redirect_uri.
-		if (isSamlIdpContinueURL(rawRedirectURL)) {
+		if (
+			isSamlIdpContinueURL(rawRedirectURL) ||
+			isCibaApproveURL(rawRedirectURL)
+		) {
 			window.location.replace(rawRedirectURL);
 		}
 	}, [token, isAuthorizeContext, rawRedirectURL, state]);

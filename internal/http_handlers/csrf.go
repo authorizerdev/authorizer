@@ -96,6 +96,17 @@ func (h *httpProvider) CSRFMiddleware() gin.HandlerFunc {
 			return
 		}
 
+		// Exempt the CIBA endpoints. /oauth/bc-authorize is a client-
+		// authenticated machine endpoint, like /oauth/token. The approval form
+		// POST carries a synchronizer token in the same way as the consent form
+		// (a single-use id that exists only inside a page this server rendered,
+		// bound to the session it was rendered for) and CIBAApproveHandler also
+		// requires a same-origin Origin header.
+		if c.Request.URL.Path == "/oauth/bc-authorize" || c.Request.URL.Path == "/oauth/bc-approve" {
+			c.Next()
+			return
+		}
+
 		// Exempt the MCP surface. Same rationale, and it holds structurally
 		// rather than by convention: MCPAuthMiddleware authenticates only a
 		// bearer token whose audience names this MCP server, the interceptor

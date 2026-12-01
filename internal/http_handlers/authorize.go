@@ -601,17 +601,7 @@ func (h *httpProvider) AuthorizeHandler() gin.HandlerFunc {
 		// Revoke the session for real (memory store + cookie) so the login
 		// UI genuinely sees a logged-out user and forces fresh credentials.
 		if forceReauth && err == nil && sessionToken != "" {
-			if decryptedFingerPrint, decErr := crypto.DecryptAES(h.ClientSecret, sessionToken); decErr == nil {
-				var sd token.SessionData
-				if jsonErr := json.Unmarshal([]byte(decryptedFingerPrint), &sd); jsonErr == nil {
-					revokeKey := sd.Subject
-					if sd.LoginMethod != "" {
-						revokeKey = sd.LoginMethod + ":" + sd.Subject
-					}
-					_ = h.MemoryStoreProvider.DeleteUserSession(revokeKey, sd.Nonce)
-				}
-			}
-			cookie.DeleteSession(gc, h.Config.AppCookieSecure, cookie.ParseSameSite(h.Config.AppCookieSameSite))
+			h.revokeBrowserSession(gc, sessionToken)
 		}
 		if forceReauth {
 			err = errors.New("force reauth")
@@ -1545,4 +1535,23 @@ func handleResponse(gc *gin.Context, responseMode, authURI, redirectURI string, 
 		})
 		return
 	}
+}
+
+// revokeBrowserSession ends the browser session behind sessionToken: its
+// memory-store entry and the cookie. Used wherever the user must actually sign
+// in again (prompt=login, an exceeded max_age, CIBA step-up), because the login
+// UI's own session check would otherwise see the still-valid cookie and bounce
+// straight back without asking for credentials.
+func (h *httpProvider) revokeBrowserSession(gc *gin.Context, sessionToken string) {
+	if decryptedFingerPrint, decErr := crypto.DecryptAES(h.ClientSecret, sessionToken); decErr == nil {
+		var sd token.SessionData
+		if jsonErr := json.Unmarshal([]byte(decryptedFingerPrint), &sd); jsonErr == nil {
+			revokeKey := sd.Subject
+			if sd.LoginMethod != "" {
+				revokeKey = sd.LoginMethod + ":" + sd.Subject
+			}
+			_ = h.MemoryStoreProvider.DeleteUserSession(revokeKey, sd.Nonce)
+		}
+	}
+	cookie.DeleteSession(gc, h.Config.AppCookieSecure, cookie.ParseSameSite(h.Config.AppCookieSameSite))
 }

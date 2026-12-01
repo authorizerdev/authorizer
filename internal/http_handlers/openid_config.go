@@ -3,6 +3,7 @@ package http_handlers
 import (
 	"github.com/gin-gonic/gin"
 
+	"github.com/authorizerdev/authorizer/internal/constants"
 	"github.com/authorizerdev/authorizer/internal/parsers"
 )
 
@@ -151,6 +152,18 @@ func (h *httpProvider) OpenIDConfigurationHandler() gin.HandlerFunc {
 		// "not supported".
 		if h.Config.EnableDynamicClientRegistration {
 			resp["registration_endpoint"] = issuer + "/oauth/register"
+		}
+
+		// OpenID CIBA Core 1.0 §4, poll mode only. user_code is not supported.
+		if h.Config.EnableCIBA {
+			resp["backchannel_authentication_endpoint"] = issuer + "/oauth/bc-authorize"
+			resp["backchannel_token_delivery_modes_supported"] = []string{constants.BackchannelTokenDeliveryModePoll}
+			resp["backchannel_user_code_parameter_supported"] = false
+			resp["grant_types_supported"] = append(grantTypes, constants.GrantTypeCIBA)
+			// RFC 9396 §10: the authorization details types this server accepts.
+			if len(h.Config.CIBAAuthorizationDetailsTypes) > 0 {
+				resp["authorization_details_types_supported"] = h.Config.CIBAAuthorizationDetailsTypes
+			}
 		}
 
 		// Discovery metadata changes infrequently; allow caching.

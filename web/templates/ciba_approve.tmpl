@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width,initial-scale=1" />
+		<title>{{if .notice}}{{.title}}{{else}}Approve a request from {{.agent_name}}{{end}} · {{.organization_name}}</title>
+		{{template "au_styles" .}}
+	</head>
+	<body>
+		<div class="app-shell">
+			{{template "au_brand" .}}
+
+			<main class="container">
+				{{if .notice}}
+				<h2 class="au-page-title">{{.title}}</h2>
+				<p class="au-center au-muted au-lead">{{.message}}</p>
+				{{if .action_url}}
+				<div class="actions">
+					<a class="btn btn-primary" href="{{.action_url}}">{{.action_label}}</a>
+				</div>
+				{{end}}
+				{{else}}
+				<h2 class="au-page-title">{{.agent_name}} is asking for your approval</h2>
+				<p class="au-center au-muted au-lead">
+					Nothing happens unless you approve. Approving lets
+					<strong>{{.agent_name}}</strong> do this one thing, once.
+				</p>
+
+				<dl class="facts">
+					{{if .details}}
+					<dt>Action, as described by {{.agent_name}} (not verified)</dt>
+					<dd>
+						<ul class="scopes">
+							{{range .details}}
+							<li>{{.Key}}: {{.Value}}</li>
+							{{end}}
+						</ul>
+					</dd>
+					{{end}}
+
+					<dt>At</dt>
+					<dd><span class="host">{{.resource}}</span></dd>
+
+					<dt>With permission to</dt>
+					<dd>
+						<ul class="scopes">
+							{{range .scopes}}
+							<li>{{.}}</li>
+							{{end}}
+						</ul>
+					</dd>
+
+					<dt>Requested by</dt>
+					<dd class="client-id">{{.agent_id}}</dd>
+				</dl>
+
+				<div class="warn" role="note">
+					<strong>Message from {{.agent_name}} (not verified by {{.organization_name}}):</strong>
+					{{.binding_message}}
+				</div>
+
+				<p class="au-muted unverified">This request expires in about {{.expires_in}} minute(s).</p>
+
+				<form method="POST" action="/oauth/bc-approve" class="actions">
+					<input type="hidden" name="form_token" value="{{.form_token}}" />
+					<button class="btn btn-primary" type="submit" name="decision" value="approve">Approve</button>
+					<button class="btn btn-secondary" type="submit" name="decision" value="deny">Deny</button>
+					<button class="btn btn-secondary" type="submit" name="decision" value="deny_block">Deny and block this agent</button>
+				</form>
+				{{end}}
+			</main>
+		</div>
+	</body>
+</html>

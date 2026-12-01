@@ -214,6 +214,18 @@ func restAccessToken(t *testing.T, baseURL string) string {
 	return signup.AccessToken
 }
 
+// testUseDBMemoryStore makes initTestSetup use the database-backed memory
+// store instead of the in-memory one. Set it only through withDBMemoryStore.
+var testUseDBMemoryStore bool
+
+// withDBMemoryStore runs setup with the database memory store selected.
+func withDBMemoryStore(t *testing.T, setup func() *testSetup) *testSetup {
+	t.Helper()
+	testUseDBMemoryStore = true
+	defer func() { testUseDBMemoryStore = false }()
+	return setup()
+}
+
 // getTestConfig returns config for integration tests using SQLite.
 // Integration tests validate business logic, not storage compatibility.
 func getTestConfig() *config.Config {
@@ -315,10 +327,14 @@ func initTestSetup(t *testing.T, cfg *config.Config) *testSetup {
 	})
 	require.NoError(t, err)
 
-	// Initialize other providers
-	memoryStoreProvider, err := memory_store.New(cfg, &memory_store.Dependencies{
-		Log: &logger,
-	})
+	// Initialize other providers. The in-memory store by default; a test that
+	// sets testUseDBMemoryStore gets the database store, which is what a
+	// deployment without --redis-url runs.
+	memoryStoreDeps := &memory_store.Dependencies{Log: &logger}
+	if testUseDBMemoryStore {
+		memoryStoreDeps.StorageProvider = storageProvider
+	}
+	memoryStoreProvider, err := memory_store.New(cfg, memoryStoreDeps)
 	require.NoError(t, err)
 
 	authProvider, err := authenticators.New(cfg, &authenticators.Dependencies{

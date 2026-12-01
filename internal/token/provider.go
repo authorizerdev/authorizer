@@ -3,6 +3,7 @@ package token
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v4"
@@ -84,6 +85,11 @@ type Provider interface {
 	AdminAuthMode(gc *gin.Context) string
 	// ParseJWTToken parses jwt token
 	ParseJWTToken(token string) (jwt.MapClaims, error)
+	// ParseIDTokenHint verifies an id_token_hint: signature (primary, then
+	// secondary key), token_type id_token, and an exp no more than maxExpired
+	// in the past. Unlike ParseJWTToken it accepts an expired token, as CIBA
+	// Core 1.0 §14 recommends for hints.
+	ParseIDTokenHint(token string, maxExpired time.Duration) (jwt.MapClaims, error)
 	// SignJWTToken signs jwt token
 	SignJWTToken(jwtclaims jwt.MapClaims) (string, error)
 	// ValidateAccessToken validates access token

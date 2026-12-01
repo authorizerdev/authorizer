@@ -167,6 +167,15 @@ func (s *server) NewRouter() *gin.Engine {
 	router.POST("/oauth/revoke", s.Dependencies.HTTPProvider.RevokeRefreshTokenHandler())
 	router.POST("/oauth/introspect", s.Dependencies.HTTPProvider.IntrospectHandler())
 
+	// OpenID CIBA (poll mode). Mounted only when enabled, like DCR: an
+	// unconfigured deployment must not have the endpoints reachable, and
+	// discovery advertises them under the same condition.
+	if s.Dependencies.AppConfig != nil && s.Dependencies.AppConfig.EnableCIBA {
+		router.POST("/oauth/bc-authorize", s.Dependencies.HTTPProvider.BackchannelAuthenticationHandler())
+		router.GET("/oauth/bc-approve", s.Dependencies.HTTPProvider.CIBAApproveHandler())
+		router.POST("/oauth/bc-approve", s.Dependencies.HTTPProvider.CIBAApproveHandler())
+	}
+
 	// RFC 7591 dynamic client registration. Mounted ONLY when enabled, which
 	// matters more here than for a read-only endpoint: this one writes to the
 	// registry without authenticating the caller, so an unconfigured deployment

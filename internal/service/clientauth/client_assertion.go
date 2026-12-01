@@ -240,7 +240,23 @@ func (p *provider) resolveViaClientAssertion(ctx context.Context, params Resolve
 	// aud MUST contain the issuer's ExpectedAud exactly — which the admin sets to
 	// this Authorizer's token endpoint, so a token minted for another audience
 	// cannot be replayed here.
-	if strings.TrimSpace(issuer.ExpectedAud) == "" || !audienceContains(claims["aud"], issuer.ExpectedAud) {
+	//
+	// One widening, requested by the caller through EquivalentAudiences: when
+	// ExpectedAud is itself one of those values (all of them URLs that identify
+	// THIS server), any of them is accepted. CIBA Core 1.0 §7.1 requires the
+	// backchannel endpoint to accept the issuer, token endpoint or backchannel
+	// endpoint URL as the audience. An ExpectedAud set to anything else is still
+	// matched exactly.
+	acceptedAud := issuer.ExpectedAud
+	if !audienceContains(claims["aud"], acceptedAud) && containsString(params.EquivalentAudiences, issuer.ExpectedAud) {
+		for _, a := range params.EquivalentAudiences {
+			if audienceContains(claims["aud"], a) {
+				acceptedAud = a
+				break
+			}
+		}
+	}
+	if strings.TrimSpace(issuer.ExpectedAud) == "" || !audienceContains(claims["aud"], acceptedAud) {
 		log.Debug().Msg("client_assertion aud does not match the issuer's expected_aud")
 		return nil, ErrInvalidClient
 	}
@@ -304,7 +320,7 @@ func (p *provider) resolveViaClientAssertion(ctx context.Context, params Resolve
 			log.Debug().Msg("enable_token_review is set but kubernetes_api_server_url is empty")
 			return nil, ErrInvalidClient
 		}
-		if err := p.performTokenReview(ctx, apiServerURL, params.ClientAssertion, issuer.ExpectedAud); err != nil {
+		if err := p.performTokenReview(ctx, apiServerURL, params.ClientAssertion, acceptedAud); err != nil {
 			log.Debug().Err(err).Msg("kubernetes TokenReview rejected the client_assertion")
 			return nil, ErrInvalidClient
 		}
@@ -719,6 +735,16 @@ func claimInt64(claims jwt.MapClaims, key string) (int64, bool) {
 func contains(list []string, want string) bool {
 	for _, s := range list {
 		if s == want {
+			return true
+		}
+	}
+	return false
+}
+
+// containsString reports whether list contains v exactly.
+func containsString(list []string, v string) bool {
+	for _, s := range list {
+		if s == v {
 			return true
 		}
 	}
