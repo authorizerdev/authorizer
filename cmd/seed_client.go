@@ -41,6 +41,11 @@ func seedReservedClient(ctx context.Context, storageProvider storage.Provider, c
 		return
 	}
 
+	if strings.TrimSpace(cfg.ClientSecret) == "" {
+		log.Warn().Msg("Config.ClientSecret is empty; skipping reserved client seed")
+		return
+	}
+
 	if existing, err := storageProvider.GetClientByClientID(ctx, clientID); err == nil && existing != nil {
 		log.Debug().Msg("reserved client already present; seed is a no-op")
 		return
