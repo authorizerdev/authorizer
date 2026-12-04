@@ -41,11 +41,13 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/crewjam/saml"
 	"github.com/gin-gonic/gin"
 	"github.com/rs/zerolog"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/authorizerdev/authorizer/internal/audit"
 	"github.com/authorizerdev/authorizer/internal/constants"
@@ -756,9 +758,31 @@ func (h *httpProvider) buildIdentityProvider(c *gin.Context, orgID, slug string)
 	}, nil
 }
 
+// samlFirstKeyGroup collapses concurrent first-key creation for one org into a
+// single key generation. The metadata endpoint is unauthenticated, so without
+// it a burst of requests for a key-less org would each generate (and store) an
+// RSA key, an easy way to spend the server's CPU.
+var samlFirstKeyGroup singleflight.Group
+
 // getOrCreateCurrentSAMLKey returns the org's current signing key, lazily
 // generating the first keypair when none exists yet.
 func (h *httpProvider) getOrCreateCurrentSAMLKey(ctx context.Context, orgID, slug string) (*schemas.SAMLIDPKey, error) {
+	if current, err := h.currentSAMLKey(ctx, orgID); err != nil || current != nil {
+		return current, err
+	}
+	// The generation is shared by every waiting request, so it must not be
+	// cancelled because the request that started it went away.
+	v, err, _ := samlFirstKeyGroup.Do(orgID, func() (interface{}, error) {
+		return h.createFirstSAMLKey(context.WithoutCancel(ctx), orgID, slug)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return v.(*schemas.SAMLIDPKey), nil
+}
+
+// currentSAMLKey returns the org's current signing key, or nil when it has none.
+func (h *httpProvider) currentSAMLKey(ctx context.Context, orgID string) (*schemas.SAMLIDPKey, error) {
 	keys, err := h.StorageProvider.ListSAMLIDPKeys(ctx, orgID)
 	if err != nil {
 		return nil, err
@@ -772,13 +796,20 @@ func (h *httpProvider) getOrCreateCurrentSAMLKey(ctx context.Context, orgID, slu
 			current = k
 		}
 	}
-	if current != nil {
-		return current, nil
+	return current, nil
+}
+
+// createFirstSAMLKey generates and stores an org's first signing key, unless a
+// request that finished just before this one already did.
+func (h *httpProvider) createFirstSAMLKey(ctx context.Context, orgID, slug string) (*schemas.SAMLIDPKey, error) {
+	if current, err := h.currentSAMLKey(ctx, orgID); err != nil || current != nil {
+		return current, err
 	}
-	// ponytail: two concurrent first-hits on a key-less org could both insert a
-	// "current" key (no cross-DB unique index). Harmless — both are legitimate
-	// org certs and the selection above is deterministic. Add a partial unique
-	// index on (org_id) where status='current' if this ever matters.
+	// samlFirstKeyGroup is per process: replicas behind a load balancer can
+	// still each insert a "current" key (no cross-DB unique index). Harmless —
+	// both are legitimate org certs and currentSAMLKey's selection is
+	// deterministic. Add a partial unique index on (org_id) where
+	// status='current' if this ever matters.
 	priv, certPEM, err := crypto.NewSAMLSigningKeypair("Authorizer SAML IdP " + slug)
 	if err != nil {
 		return nil, err
@@ -810,7 +841,26 @@ func (h *httpProvider) parseSigningKey(k *schemas.SAMLIDPKey) (*rsa.PrivateKey, 
 	if err != nil {
 		return nil, nil, err
 	}
+	if bits := priv.N.BitLen(); shouldWarnWeakSAMLKey(k.ID, bits) {
+		h.Log.Warn().Str("org_id", k.OrgID).Str("key_id", k.ID).Int("bits", bits).
+			Msg("SAML IdP signing key is below 3072 bits, the RSA minimum in NSA's CNSA suite. It keeps working. " +
+				"To replace it, call _rotate_saml_idp_cert for this org, have each service provider re-import the IdP metadata, " +
+				"then retire the old key with _retire_saml_idp_key.")
+	}
 	return priv, cert, nil
+}
+
+// weakSAMLKeyWarned holds the IDs of signing keys already warned about, so
+// each key below crypto.SAMLSigningKeyBits is logged once per process rather
+// than on every assertion. Bounded by the number of stored keys.
+var weakSAMLKeyWarned sync.Map
+
+func shouldWarnWeakSAMLKey(keyID string, bits int) bool {
+	if bits >= crypto.SAMLSigningKeyBits {
+		return false
+	}
+	_, seen := weakSAMLKeyWarned.LoadOrStore(keyID, struct{}{})
+	return !seen
 }
 
 // resolveSAMLIDPOrg looks up an enabled org by slug and returns its ID.
