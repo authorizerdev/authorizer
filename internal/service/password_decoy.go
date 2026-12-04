@@ -11,24 +11,24 @@ import (
 // Decoy bcrypt hashes, one per cost, built on first use rather than at package
 // load: a hash at crypto.PasswordHashCost takes about 200ms to build, and every
 // binary and test that imports this package would otherwise pay it at start-up.
+// Each cost has its own sync.Once, so building one decoy never makes a request
+// that needs another wait.
 var (
-	decoyHashesMu sync.Mutex
-	decoyHashes   = map[int][]byte{}
+	decoyOnce   [crypto.PasswordHashCost + 1]sync.Once
+	decoyHashes [crypto.PasswordHashCost + 1][]byte
 )
 
 // compareHashAndPassword is bcrypt.CompareHashAndPassword, held in a variable
 // so tests can see which costs a password check spends.
 var compareHashAndPassword = bcrypt.CompareHashAndPassword
 
+// decoyHash returns the decoy hash at cost, for bcrypt.MinCost <= cost <=
+// crypto.PasswordHashCost.
 func decoyHash(cost int) []byte {
-	decoyHashesMu.Lock()
-	defer decoyHashesMu.Unlock()
-	if h, ok := decoyHashes[cost]; ok {
-		return h
-	}
-	h, _ := bcrypt.GenerateFromPassword([]byte("dummy-password-for-timing"), cost)
-	decoyHashes[cost] = h
-	return h
+	decoyOnce[cost].Do(func() {
+		decoyHashes[cost], _ = bcrypt.GenerateFromPassword([]byte("dummy-password-for-timing"), cost)
+	})
+	return decoyHashes[cost]
 }
 
 // performDecoyPasswordCheck spends the same bcrypt work as checking a password
