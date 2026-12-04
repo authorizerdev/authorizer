@@ -37,9 +37,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
+	"fmt"
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -764,6 +766,11 @@ func (h *httpProvider) buildIdentityProvider(c *gin.Context, orgID, slug string)
 // RSA key, an easy way to spend the server's CPU.
 var samlFirstKeyGroup singleflight.Group
 
+// samlFirstKeyTimeout bounds a shared first-key creation. It runs without the
+// request's cancellation, so a hung store would otherwise hold the org's
+// creation slot, and every request that joins it, forever.
+var samlFirstKeyTimeout = 30 * time.Second
+
 // getOrCreateCurrentSAMLKey returns the org's current signing key, lazily
 // generating the first keypair when none exists yet.
 func (h *httpProvider) getOrCreateCurrentSAMLKey(ctx context.Context, orgID, slug string) (*schemas.SAMLIDPKey, error) {
@@ -773,8 +780,19 @@ func (h *httpProvider) getOrCreateCurrentSAMLKey(ctx context.Context, orgID, slu
 	// The generation is shared by every waiting request, so it must not be
 	// cancelled because the request that started it went away; each waiter
 	// still gives up when its own request is cancelled.
-	ch := samlFirstKeyGroup.DoChan(orgID, func() (interface{}, error) {
-		return h.createFirstSAMLKey(context.WithoutCancel(ctx), orgID, slug)
+	ch := samlFirstKeyGroup.DoChan(orgID, func() (key interface{}, err error) {
+		// singleflight re-raises a panic in this function in a new goroutine
+		// whenever a DoChan caller is waiting, where no recover (gin's
+		// included) can catch it and the process dies. Return it as an error.
+		defer func() {
+			if r := recover(); r != nil {
+				h.Log.Error().Str("org_id", orgID).Interface("panic", r).Msg("panic while creating the first SAML IdP key")
+				key, err = nil, fmt.Errorf("creating the first SAML IdP key: panic: %v", r)
+			}
+		}()
+		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), samlFirstKeyTimeout)
+		defer cancel()
+		return h.createFirstSAMLKey(sctx, orgID, slug)
 	})
 	select {
 	case <-ctx.Done():
@@ -798,11 +816,21 @@ func (h *httpProvider) currentSAMLKey(ctx context.Context, orgID string) (*schem
 	// two current keys behind.
 	var current *schemas.SAMLIDPKey
 	for _, k := range keys {
-		if k.Status == schemas.SAMLIDPKeyStatusCurrent && (current == nil || k.CreatedAt > current.CreatedAt) {
+		if k.Status == schemas.SAMLIDPKeyStatusCurrent && (current == nil || newerSAMLKey(k, current)) {
 			current = k
 		}
 	}
 	return current, nil
+}
+
+// newerSAMLKey orders keys newest first. CreatedAt is in seconds, so keys
+// created at the same moment (two replicas racing) tie; the ID breaks the tie
+// the same way on every call and every backend.
+func newerSAMLKey(a, b *schemas.SAMLIDPKey) bool {
+	if a.CreatedAt != b.CreatedAt {
+		return a.CreatedAt > b.CreatedAt
+	}
+	return a.ID > b.ID
 }
 
 // createFirstSAMLKey generates and stores an org's first signing key, unless a
@@ -948,13 +976,18 @@ func pemCertB64(certPEM string) string {
 func publishedSAMLKeys(keys []*schemas.SAMLIDPKey) []*schemas.SAMLIDPKey {
 	// The signing ("current") cert is listed first: service providers that
 	// take only one certificate from metadata usually take the first, and not
-	// every storage backend returns keys newest-first.
+	// every storage backend returns keys newest-first. Current keys are in
+	// currentSAMLKey's order, so with two the signing one is still first.
 	out := make([]*schemas.SAMLIDPKey, 0, len(keys))
 	for _, status := range []string{schemas.SAMLIDPKeyStatusCurrent, schemas.SAMLIDPKeyStatusActive} {
+		start := len(out)
 		for _, k := range keys {
 			if k.Status == status {
 				out = append(out, k)
 			}
+		}
+		if status == schemas.SAMLIDPKeyStatusCurrent {
+			sort.SliceStable(out[start:], func(i, j int) bool { return newerSAMLKey(out[start+i], out[start+j]) })
 		}
 	}
 	return out
