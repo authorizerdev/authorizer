@@ -5,6 +5,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -32,4 +33,15 @@ func TestWeakJWSKey(t *testing.T) {
 	assert.Equal(t, "", WeakJWSKey(ecKey(elliptic.P521())))
 	assert.Equal(t, "", WeakJWSKey(nil))
 	assert.Equal(t, "", WeakJWSKey([]byte("hmac-secret")))
+	// Malformed keys never come out of a verified JWKS, but must not panic.
+	assert.Equal(t, "", WeakJWSKey((*rsa.PublicKey)(nil)))
+	assert.Equal(t, "", WeakJWSKey(&rsa.PublicKey{}))
+	assert.Equal(t, "", WeakJWSKey((*ecdsa.PublicKey)(nil)))
+	assert.Equal(t, "", WeakJWSKey(&ecdsa.PublicKey{}))
+}
+
+func TestTruncateForLog(t *testing.T) {
+	assert.Equal(t, "short", TruncateForLog("short"))
+	long := strings.Repeat("k", 1<<16)
+	assert.Equal(t, strings.Repeat("k", 64)+"...", TruncateForLog(long))
 }

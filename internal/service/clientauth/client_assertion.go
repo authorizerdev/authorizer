@@ -34,6 +34,7 @@ import (
 
 	"github.com/go-jose/go-jose/v4"
 	"github.com/golang-jwt/jwt/v4"
+	"github.com/rs/zerolog"
 
 	"github.com/authorizerdev/authorizer/internal/constants"
 	"github.com/authorizerdev/authorizer/internal/crypto"
@@ -211,15 +212,8 @@ func (p *provider) resolveViaClientAssertion(ctx context.Context, params Resolve
 		log.Debug().Err(err).Msg("client_assertion signature validation failed")
 		return nil, ErrInvalidClient
 	}
-	if weak := crypto.WeakJWSKey(verifyingKey); weak != "" {
-		alg := verified.Method.Alg()
-		metrics.RecordWeakSignatureVerification("client_assertion", alg)
-		kid, _ := verified.Header["kid"].(string)
-		if _, seen := weakAssertionKeyWarned.LoadOrStore(issuer.ID+"|"+kid, struct{}{}); !seen {
-			log.Warn().Str("issuer_id", issuer.ID).Str("issuer", issuer.IssuerURL).Str("kid", kid).Str("alg", alg).Str("key", weak).
-				Msg("trusted issuer signs client assertions with a key below current guidance (RSA-3072 or P-384 in NSA's CNSA suite). It is still accepted. Ask the issuer to rotate to a stronger key.")
-		}
-	}
+	// Classified now, recorded only if the assertion is accepted (below).
+	weakKey := crypto.WeakJWSKey(verifyingKey)
 
 	// 6. Claim checks: exp/iat present, not expired, nbf honoured, exp−iat ≤ ceiling.
 	now := time.Now()
@@ -379,14 +373,31 @@ func (p *provider) resolveViaClientAssertion(ctx context.Context, params Resolve
 		log.Debug().Msg("client is inactive")
 		return client, ErrInvalidClient
 	}
+	if weakKey != "" {
+		noteWeakAssertionKey(&log, issuer, verified, weakKey)
+	}
 	return client, nil
 }
 
-// weakAssertionKeyWarned holds issuer-row|kid pairs already warned about, so a
-// weak issuer key is logged once per process rather than on every assertion.
-// Only keys that verified a signature are added, so it is bounded by the
-// issuers' real keys.
+// weakAssertionKeyWarned holds the issuer-row|key-class pairs already warned
+// about (e.g. "row-id|RSA-2048"), so a weak issuer key is logged once per
+// process rather than on every assertion. Keyed by the trust row and the key's
+// class, never by the token's kid, so it is bounded by the number of trusted
+// issuers whatever the issuer puts in its headers.
 var weakAssertionKeyWarned sync.Map
+
+// noteWeakAssertionKey counts an accepted client assertion signed with a weak
+// key, and logs it once per issuer and key class.
+func noteWeakAssertionKey(log *zerolog.Logger, issuer *schemas.TrustedIssuer, verified *jwt.Token, weakKey string) {
+	alg := verified.Method.Alg()
+	metrics.RecordWeakSignatureVerification("client_assertion", alg)
+	if _, seen := weakAssertionKeyWarned.LoadOrStore(issuer.ID+"|"+weakKey, struct{}{}); seen {
+		return
+	}
+	kid, _ := verified.Header["kid"].(string)
+	log.Warn().Str("issuer_id", issuer.ID).Str("issuer", issuer.IssuerURL).Str("kid", crypto.TruncateForLog(kid)).Str("alg", alg).Str("key", weakKey).
+		Msg("trusted issuer signs client assertions with a key below current guidance (RSA-3072 or P-384 in NSA's CNSA 1.0 suite). It is still accepted. Ask the issuer to rotate to a stronger key.")
+}
 
 // assertionKeyfunc returns a golang-jwt keyfunc backed by the issuer's JWKS.
 // The JWKS is served from the shared cache (keyed by the trust row id) and

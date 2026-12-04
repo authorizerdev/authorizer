@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/go-jose/go-jose/v4"
 	"github.com/golang-jwt/jwt/v4"
@@ -70,6 +71,31 @@ func TestWeakIssuerKeysAcceptedCountedAndLoggedOnce(t *testing.T) {
 	require.NoError(t, err, "an RSA-2048 assertion must still authenticate")
 	assert.Equal(t, before+1, count("RS256"))
 	assert.Contains(t, buf.String(), `"key":"RSA-2048"`)
+
+	// A weak-key assertion that is then rejected (expired, or replayed) is
+	// neither counted nor logged: the metric and the warning mean "accepted".
+	// (buildResolver reuses one issuer row, already warned about for
+	// RSA-2048 above; start this section with an empty warn-once set.)
+	weakAssertionKeyWarned = sync.Map{}
+	ex, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	r = buildResolver(t, jwksBytes(t, &ex.PublicKey, "expired-kid"), testSubject)
+	buf = withLog(r)
+	before = count("RS256")
+	expired := validClaims()
+	expired["iat"] = time.Now().Add(-time.Hour).Unix()
+	expired["exp"] = time.Now().Add(-30 * time.Minute).Unix()
+	_, err = r.ResolveClient(context.Background(), assertionParams(signRS256(t, ex, "expired-kid", expired)))
+	require.Error(t, err)
+	replayed := signRS256(t, ex, "expired-kid", validClaims())
+	_, err = r.ResolveClient(context.Background(), assertionParams(replayed))
+	require.NoError(t, err)
+	for i := 0; i < 3; i++ {
+		_, err = r.ResolveClient(context.Background(), assertionParams(replayed))
+		require.Error(t, err, "replay is rejected")
+	}
+	assert.Equal(t, before+1, count("RS256"), "only the one accepted assertion is counted")
+	assert.Equal(t, 1, strings.Count(buf.String(), `"key":"RSA-2048"`))
 
 	// RSA-3072: not weak.
 	strong, err := rsa.GenerateKey(rand.Reader, 3072)

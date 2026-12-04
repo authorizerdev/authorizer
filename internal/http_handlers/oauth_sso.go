@@ -429,10 +429,12 @@ type ssoVerifiedKey struct {
 	key      interface{}
 }
 
-// weakSSOKeyWarned holds connection|kid pairs already warned about, so a weak
-// upstream key is logged once per process rather than on every login. Only
-// keys that verified a signature are added, so it is bounded by the
-// connections' real keys.
+// weakSSOKeyWarned holds the connection|key-class pairs already warned about
+// (e.g. "conn-id|RSA-2048"), so a weak upstream key is logged once per process
+// rather than on every login. Keyed by the connection and the key's class,
+// never by the token's kid: an org admin controls the connection's identity
+// provider, and keying by kid would let it grow this set (and the log) on
+// every login.
 var weakSSOKeyWarned sync.Map
 
 // noteWeakSSOKey counts an ID token verified with a key below current guidance
@@ -444,9 +446,9 @@ func noteWeakSSOKey(log *zerolog.Logger, conn *schemas.TrustedIssuer, vk ssoVeri
 		return
 	}
 	metrics.RecordWeakSignatureVerification("sso_id_token", vk.alg)
-	if _, seen := weakSSOKeyWarned.LoadOrStore(conn.ID+"|"+vk.kid, struct{}{}); !seen {
-		log.Warn().Str("connection_id", conn.ID).Str("issuer", conn.IssuerURL).Str("kid", vk.kid).Str("alg", vk.alg).Str("key", weak).
-			Msg("SSO connection's identity provider signs ID tokens with a key below current guidance (RSA-3072 or P-384 in NSA's CNSA suite). It is still accepted. Ask the provider to rotate to a stronger key.")
+	if _, seen := weakSSOKeyWarned.LoadOrStore(conn.ID+"|"+weak, struct{}{}); !seen {
+		log.Warn().Str("connection_id", conn.ID).Str("issuer", conn.IssuerURL).Str("kid", crypto.TruncateForLog(vk.kid)).Str("alg", vk.alg).Str("key", weak).
+			Msg("SSO connection's identity provider signs ID tokens with a key below current guidance (RSA-3072 or P-384 in NSA's CNSA 1.0 suite). It is still accepted. Ask the provider to rotate to a stronger key.")
 	}
 }
 
