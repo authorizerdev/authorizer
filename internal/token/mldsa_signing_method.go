@@ -3,6 +3,7 @@ package token
 import (
 	"crypto/mldsa"
 	"crypto/rand"
+	"encoding/base64"
 	"errors"
 	"fmt"
 
@@ -41,7 +42,7 @@ func (m *signingMethodMLDSA) Verify(signingString, sig string, key interface{}) 
 	if !ok || pk == nil || pk.Parameters() != m.params {
 		return errMLDSAKeyType
 	}
-	raw, err := jwt.DecodeSegment(sig)
+	raw, err := base64.RawURLEncoding.DecodeString(sig)
 	if err != nil {
 		return err
 	}
@@ -69,5 +70,5 @@ func (m *signingMethodMLDSA) Sign(signingString string, key interface{}) (string
 	if err != nil {
 		return "", err
 	}
-	return jwt.EncodeSegment(sig), nil
+	return base64.RawURLEncoding.EncodeToString(sig), nil
 }
