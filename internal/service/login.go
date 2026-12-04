@@ -500,7 +500,7 @@ func (p *provider) Login(ctx context.Context, meta RequestMetadata, params *mode
 		loginPerformDummyPasswordCheck(params.Password)
 		err = bcrypt.ErrMismatchedHashAndPassword
 	} else {
-		err = bcrypt.CompareHashAndPassword([]byte(*user.Password), []byte(params.Password))
+		err = compareHashAndPassword([]byte(*user.Password), []byte(params.Password))
 		padPasswordCheck([]byte(*user.Password), params.Password)
 	}
 	if err != nil {

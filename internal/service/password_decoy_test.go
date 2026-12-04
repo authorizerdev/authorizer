@@ -1,13 +1,21 @@
 package service
 
 import (
+	"context"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/bcrypt"
 
+	"github.com/authorizerdev/authorizer/internal/constants"
 	"github.com/authorizerdev/authorizer/internal/crypto"
+	"github.com/authorizerdev/authorizer/internal/graph/model"
+	"github.com/authorizerdev/authorizer/internal/memory_store"
+	"github.com/authorizerdev/authorizer/internal/refs"
+	"github.com/authorizerdev/authorizer/internal/storage/schemas"
 )
 
 // recordCompareCosts replaces the decoy comparison with one that only records
@@ -20,7 +28,7 @@ func recordCompareCosts(t *testing.T) *[]int {
 		c, err := bcrypt.Cost(hash)
 		require.NoError(t, err)
 		costs = append(costs, c)
-		return nil
+		return bcrypt.ErrMismatchedHashAndPassword // as for a wrong password
 	}
 	t.Cleanup(func() { compareHashAndPassword = orig })
 	return &costs
@@ -79,4 +87,91 @@ func TestPasswordCheckPaddingIgnoresNonBcrypt(t *testing.T) {
 	costs := recordCompareCosts(t)
 	padPasswordCheck([]byte("not-a-bcrypt-hash"), "pw")
 	assert.Empty(t, *costs)
+}
+
+// hashCostStorage holds verified users by email and phone number.
+type hashCostStorage struct {
+	inviteStorage
+	byEmail map[string]*schemas.User
+	byPhone map[string]*schemas.User
+}
+
+func (s *hashCostStorage) GetUserByEmail(_ context.Context, email string) (*schemas.User, error) {
+	if u, ok := s.byEmail[email]; ok {
+		return u, nil
+	}
+	return nil, errors.New("user not found")
+}
+
+func (s *hashCostStorage) GetUserByPhoneNumber(_ context.Context, phone string) (*schemas.User, error) {
+	if u, ok := s.byPhone[phone]; ok {
+		return u, nil
+	}
+	return nil, errors.New("user not found")
+}
+
+// firstAttemptStore counts every login as the first failed attempt.
+type firstAttemptStore struct{ memory_store.Provider }
+
+func (firstAttemptStore) IncrementCache(string, int64) (int64, error) { return 1, nil }
+
+// Login and SignUp themselves, not only the helpers, spend one cost-12 check's
+// worth of bcrypt work on every path an attacker can tell apart: unknown and
+// existing accounts at login, whatever the stored hash's cost, and new and
+// already-registered addresses at signup. A path that drops the decoy or the
+// padding would answer faster and reveal whether the account exists.
+func TestLoginAndSignupSpendEqualBcryptWork(t *testing.T) {
+	now := time.Now().Unix()
+	user := func(id string, cost int) *schemas.User {
+		h, err := bcrypt.GenerateFromPassword([]byte("Password@123"), cost)
+		require.NoError(t, err)
+		return &schemas.User{
+			ID: id, Email: refs.NewStringRef(id + "@authorizer.dev"), PhoneNumber: refs.NewStringRef("+1555000" + id),
+			Password: refs.NewStringRef(string(h)), EmailVerifiedAt: &now, PhoneNumberVerifiedAt: &now,
+			SignupMethods: constants.AuthRecipeMethodBasicAuth + "," + constants.AuthRecipeMethodMobileBasicAuth,
+		}
+	}
+	cost10, cost12 := user("0010", 10), user("0012", crypto.PasswordHashCost)
+	st := &hashCostStorage{
+		byEmail: map[string]*schemas.User{*cost10.Email: cost10, *cost12.Email: cost12},
+		byPhone: map[string]*schemas.User{*cost10.PhoneNumber: cost10, *cost12.PhoneNumber: cost12},
+	}
+	cfg := inviteConfig()
+	cfg.EnableSignup = true
+	cfg.EnableMobileBasicAuthentication = true
+	cfg.EnableEmailVerification = true
+	p := newInviteProvider(cfg, st, inviteToken{})
+	p.MemoryStoreProvider = firstAttemptStore{}
+
+	login := func(email, phone string) func() {
+		return func() {
+			_, _, err := p.Login(context.Background(), inviteMeta(), &model.LoginRequest{
+				Email: refs.NewStringRef(email), PhoneNumber: refs.NewStringRef(phone), Password: "Wrong@12345",
+			})
+			requireKind(t, err, KindUnauthenticated)
+		}
+	}
+	signup := func(email, phone string) func() {
+		return func() {
+			_, _, _ = p.SignUp(context.Background(), inviteMeta(), &model.SignUpRequest{
+				Email: refs.NewStringRef(email), PhoneNumber: refs.NewStringRef(phone),
+				Password: "Password@123", ConfirmPassword: "Password@123",
+			})
+		}
+	}
+	for name, run := range map[string]func(){
+		"login, unknown email":         login("nobody@authorizer.dev", ""),
+		"login, cost-10 email account": login(*cost10.Email, ""),
+		"login, cost-12 email account": login(*cost12.Email, ""),
+		"login, unknown phone":         login("", "+15559999999"),
+		"login, cost-10 phone account": login("", *cost10.PhoneNumber),
+		"signup, registered email":     signup(*cost10.Email, ""),
+		"signup, registered phone":     signup("", *cost12.PhoneNumber),
+	} {
+		t.Run(name, func(t *testing.T) {
+			costs := recordCompareCosts(t)
+			run()
+			assert.Equal(t, work(crypto.PasswordHashCost), work(*costs...), "bcrypt costs spent: %v", *costs)
+		})
+	}
 }
