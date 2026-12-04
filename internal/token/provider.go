@@ -10,6 +10,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/authorizerdev/authorizer/internal/config"
+	"github.com/authorizerdev/authorizer/internal/crypto"
 	"github.com/authorizerdev/authorizer/internal/memory_store"
 	"github.com/authorizerdev/authorizer/internal/storage"
 )
@@ -152,6 +153,14 @@ func New(cfg *config.Config, deps *Dependencies) (Provider, error) {
 			deps.Log.Debug().Msg("missing jwt public key")
 			return nil, fmt.Errorf("missing jwt public key")
 		}
+	}
+	if crypto.IsHMACA(cfg.JWTSecondaryType) && cfg.JWTSecondarySecret == "" {
+		// The secondary cannot verify anything without its secret (and must
+		// never use an empty one), so it is ignored. Not refused: it never
+		// verified a legitimate token, so nothing that worked stops working.
+		deps.Log.Error().Str("jwt_secondary_type", cfg.JWTSecondaryType).
+			Msg("--jwt-secondary-type is HMAC but --jwt-secondary-secret is empty, so the secondary key is ignored. " +
+				"Set --jwt-secondary-secret to the old secret to keep accepting tokens signed with it, or remove --jwt-secondary-type.")
 	}
 	return &provider{
 		config:       cfg,

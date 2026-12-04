@@ -97,6 +97,11 @@ func (p *provider) parseJWTWithKeyUsing(parser *jwt.Parser, token, algo, secret,
 			if t.Method.Alg() != signingMethod.Alg() {
 				return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
 			}
+			// An empty HMAC key is known to everyone, so a token "verified"
+			// with it proves nothing. golang-jwt v4 accepts one; refuse it here.
+			if secret == "" {
+				return nil, errors.New("no HMAC secret configured for this key")
+			}
 			return []byte(secret), nil
 		})
 	case jwt.SigningMethodRS256, jwt.SigningMethodRS384, jwt.SigningMethodRS512:
