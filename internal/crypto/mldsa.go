@@ -2,10 +2,7 @@ package crypto
 
 import (
 	"crypto/mldsa"
-	"crypto/sha256"
 	"crypto/x509"
-	"encoding/base64"
-	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -14,11 +11,12 @@ import (
 
 // ML-DSA (FIPS 204) JWT signing per RFC 9964: the JOSE algorithms ML-DSA-44,
 // ML-DSA-65 and ML-DSA-87, pure ML-DSA with an empty context string, and
-// public keys published as JWKs of key type "AKP".
+// public keys published as JWKs of key type "AKP". go-jose builds those JWKs
+// and their RFC 7638 thumbprints (KeyID, GetPubJWK).
 
 // mldsaSeedOnlyHint says how to produce a key Go can read. OpenSSL writes the
 // seed and the expanded key by default; Go reads only the 32-byte seed.
-const mldsaSeedOnlyHint = "write the private key in seed-only form: openssl genpkey -algorithm ML-DSA-65 -provparam ml-dsa.output_formats=seed-only -out private.pem (or convert one: openssl pkey -in old.pem -provparam ml-dsa.output_formats=seed-only -out private.pem)"
+const mldsaSeedOnlyHint = "write the private key in seed-only form: openssl genpkey -algorithm ML-DSA-65 -provparam ml-dsa.output_formats=seed-only -out private.pem (or convert one that includes its seed: openssl pkey -in old.pem -provparam ml-dsa.output_formats=seed-only -out private.pem; a key saved without its seed cannot be converted, so generate a new one)"
 
 // MLDSAParameters returns the ML-DSA parameter set for a JOSE alg.
 func MLDSAParameters(alg string) (mldsa.Parameters, bool) {
@@ -114,44 +112,4 @@ func ParseMLDSAPublicKeyFromPemStr(alg, pubPEM string) (*mldsa.PublicKey, error)
 		return nil, fmt.Errorf("public key is %s, but the algorithm is %s", got, alg)
 	}
 	return pk, nil
-}
-
-// mldsaPublicJWK is an RFC 9964 public JWK. Field order does not matter for
-// publishing; the thumbprint is computed separately over the required
-// members in lexicographic order.
-type mldsaPublicJWK struct {
-	Kty string `json:"kty"`
-	Alg string `json:"alg"`
-	Pub string `json:"pub"`
-	Use string `json:"use,omitempty"`
-	Kid string `json:"kid,omitempty"`
-}
-
-// mldsaThumbprint is the RFC 7638 thumbprint of an AKP key: SHA-256 over
-// {"alg","kty","pub"} (RFC 9964 §6), base64url.
-func mldsaThumbprint(pk *mldsa.PublicKey) string {
-	// json.Marshal of a struct keeps declaration order; alg, kty, pub is the
-	// lexicographic order RFC 7638 requires, with no whitespace.
-	b, _ := json.Marshal(struct {
-		Alg string `json:"alg"`
-		Kty string `json:"kty"`
-		Pub string `json:"pub"`
-	}{pk.Parameters().String(), "AKP", base64.RawURLEncoding.EncodeToString(pk.Bytes())})
-	sum := sha256.Sum256(b)
-	return base64.RawURLEncoding.EncodeToString(sum[:])
-}
-
-// mldsaPubJWK renders the public JWK for pk.
-func mldsaPubJWK(alg, keyID string, pk *mldsa.PublicKey) (string, error) {
-	if pk.Parameters().String() != alg {
-		return "", fmt.Errorf("public key is %s, but the algorithm is %s", pk.Parameters(), alg)
-	}
-	b, err := json.Marshal(mldsaPublicJWK{
-		Kty: "AKP",
-		Alg: alg,
-		Pub: base64.RawURLEncoding.EncodeToString(pk.Bytes()),
-		Use: "sig",
-		Kid: keyID,
-	})
-	return string(b), err
 }

@@ -10,6 +10,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/authorizerdev/authorizer/internal/config"
+	"github.com/authorizerdev/authorizer/internal/constants"
 	"github.com/authorizerdev/authorizer/internal/crypto"
 	"github.com/authorizerdev/authorizer/internal/memory_store"
 	"github.com/authorizerdev/authorizer/internal/storage"
@@ -160,6 +161,13 @@ func New(cfg *config.Config, deps *Dependencies) (Provider, error) {
 		if err := validateMLDSAKeys(cfg.JWTType, cfg.JWTPrivateKey, cfg.JWTPublicKey); err != nil {
 			deps.Log.Debug().Err(err).Msg("invalid ML-DSA jwt keys")
 			return nil, err
+		}
+		// DynamoDB stores verification tokens (signup, magic link, password
+		// reset) in an index key, capped at 2048 bytes. An ML-DSA signature
+		// alone is larger, so every such flow would fail after the user row
+		// was written. Refuse at start-up instead.
+		if cfg.DatabaseType == constants.DbTypeDynamoDB {
+			return nil, fmt.Errorf("--jwt-type=%s is not supported with --database-type=dynamodb: ML-DSA tokens exceed DynamoDB's 2048-byte index key limit, which verification tokens are stored under. Use an RSA or ECDSA --jwt-type", cfg.JWTType)
 		}
 	}
 	if crypto.IsMLDSA(cfg.JWTSecondaryType) {

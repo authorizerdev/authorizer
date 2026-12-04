@@ -175,6 +175,9 @@ func TestNewRejectsBadMLDSAKeys(t *testing.T) {
 		"seed and expanded private": {config.Config{JWTType: "ML-DSA-65", JWTPrivateKey: mldsaTestdata(t, "mldsa65-private-seed-and-expanded.pem"), JWTPublicKey: good.JWTPublicKey}, "seed-only"},
 		"mismatched pair":           {config.Config{JWTType: "ML-DSA-65", JWTPrivateKey: good.JWTPrivateKey, JWTPublicKey: other.JWTPublicKey}, "do not match"},
 		"wrong parameter set":       {config.Config{JWTType: "ML-DSA-65", JWTPrivateKey: k44.JWTPrivateKey, JWTPublicKey: k44.JWTPublicKey}, "ML-DSA-44"},
+		// Verification tokens (signup, magic link, password reset) are stored in
+		// a DynamoDB index key, capped at 2048 bytes; ML-DSA tokens are larger.
+		"DynamoDB": {config.Config{JWTType: "ML-DSA-44", JWTPrivateKey: k44.JWTPrivateKey, JWTPublicKey: k44.JWTPublicKey, DatabaseType: "dynamodb"}, "dynamodb"},
 		"bad secondary public key": {config.Config{
 			JWTType: "ML-DSA-65", JWTPrivateKey: good.JWTPrivateKey, JWTPublicKey: good.JWTPublicKey,
 			JWTSecondaryType: "ML-DSA-87", JWTSecondaryPublicKey: good.JWTPublicKey,
