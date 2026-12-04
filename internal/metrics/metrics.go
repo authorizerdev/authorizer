@@ -229,6 +229,19 @@ var (
 		[]string{"operation", "result"},
 	)
 
+	// WeakSignatureVerificationsTotal counts signatures from trusted issuers
+	// (client assertions) and SSO connections (upstream ID tokens) that were
+	// accepted with a key below current guidance: RSA under 3072 bits or P-256.
+	// Both labels are bounded: surface=client_assertion|sso_id_token, and alg is
+	// one of the verifier's allow-listed algorithms.
+	WeakSignatureVerificationsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "authorizer_weak_signature_verifications_total",
+			Help: "Signatures from trusted issuers and SSO connections accepted with a key below current guidance (RSA under 3072 bits, P-256). surface=client_assertion|sso_id_token",
+		},
+		[]string{"surface", "alg"},
+	)
+
 	// CIBAOutcomesTotal counts how CIBA requests that could reach a user ended,
 	// per client, so a deny rate can be alerted on per agent:
 	//   sum by (client_id) (rate(authorizer_ciba_outcomes_total{outcome=~"denied|blocked"}[1h]))
@@ -355,6 +368,7 @@ func Init() {
 		prometheus.MustRegister(FgaCheckDuration)
 		prometheus.MustRegister(FgaOperationsTotal)
 		prometheus.MustRegister(PanicsRecoveredTotal)
+		prometheus.MustRegister(WeakSignatureVerificationsTotal)
 		prometheus.MustRegister(CIBAOutcomesTotal)
 		prometheus.MustRegister(CIBATimeToDecision)
 	})
@@ -395,6 +409,13 @@ func RecordAPIOperation(protocol, operation, status string) {
 // event and reason must be low-cardinality values; do not pass user-controlled strings.
 func RecordSecurityEvent(event, reason string) {
 	SecurityEventsTotal.WithLabelValues(event, reason).Inc()
+}
+
+// RecordWeakSignatureVerification counts one signature accepted with a weak
+// key. surface is client_assertion or sso_id_token; alg must be an
+// allow-listed algorithm, never a raw header value.
+func RecordWeakSignatureVerification(surface, alg string) {
+	WeakSignatureVerificationsTotal.WithLabelValues(surface, alg).Inc()
 }
 
 // RecordGraphQLError records a GraphQL error for the given operation name.
