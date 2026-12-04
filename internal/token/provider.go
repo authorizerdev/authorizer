@@ -176,6 +176,14 @@ func New(cfg *config.Config, deps *Dependencies) (Provider, error) {
 			return nil, fmt.Errorf("invalid --jwt-secondary-public-key: %w", err)
 		}
 	}
+	if crypto.IsHMACA(cfg.JWTSecondaryType) && cfg.JWTSecondarySecret == "" {
+		// The secondary cannot verify anything without its secret (and must
+		// never use an empty one), so it is ignored. Not refused: it never
+		// verified a legitimate token, so nothing that worked stops working.
+		deps.Log.Error().Str("jwt_secondary_type", cfg.JWTSecondaryType).
+			Msg("--jwt-secondary-type is HMAC but --jwt-secondary-secret is empty, so the secondary key is ignored. " +
+				"Set --jwt-secondary-secret to the old secret to keep accepting tokens signed with it, or remove --jwt-secondary-type.")
+	}
 	return &provider{
 		config:       cfg,
 		dependencies: deps,
