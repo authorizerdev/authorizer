@@ -1020,46 +1020,61 @@ func validateCIBAConfig(cfg *config.Config) error {
 	return nil
 }
 
-// jwtKeyStrengthWarnings returns one warning per JWT key that still works but
-// is below current guidance: RSA under 2048 bits (NIST SP 800-131A), RSA under
-// 3072 bits or ES256 (NSA's CNSA suite asks for RSA-3072 or P-384). Nothing is
-// refused. A key that does not parse is skipped: it fails when a token is
-// first signed or verified, which this check does not change.
+// jwtKeyStrengthWarnings returns one warning per JWT key that is below current
+// guidance. Nothing is refused. The primary is judged by its signing (private)
+// key, the secondary by its verifying (public) key; a key that does not parse
+// as the configured type is skipped (it fails when a token is first signed or
+// verified, which this check does not change).
+//
+//   - RSA under 1024 bits: Go refuses the key, so signing or verifying fails.
+//   - RSA under 2048 bits: below NIST SP 800-131A.
+//   - RSA under 3072 bits, or P-256 (ES256): below NSA's CNSA 1.0 suite.
 func jwtKeyStrengthWarnings(cfg *config.Config) []string {
-	const primaryAdvice = " To rotate without downtime: add the new key as --jwt-secondary-* and restart; then make it the primary (--jwt-type, --jwt-private-key, --jwt-public-key) with the current key as --jwt-secondary-* and restart; remove the secondary once the longest token lifetime has passed."
-	const secondaryAdvice = " The secondary key only verifies tokens issued before the rotation: remove --jwt-secondary-* once the longest token lifetime has passed."
+	const primaryAdvice = " To rotate without downtime: add the new key as --jwt-secondary-* and restart; then make it the primary (--jwt-type, --jwt-private-key, --jwt-public-key) with the current key as --jwt-secondary-* and restart."
+	const secondaryAdvice = " It only verifies tokens issued before the rotation: remove --jwt-secondary-* once they have expired (--refresh-token-expires-in, 30 days by default; CIBA also accepts an expired id_token_hint for up to 30 days)."
 
 	var warnings []string
-	// firstPEM is the key the size is read from: the signing (private) key for
-	// the primary, the verifying (public) key for the secondary.
-	check := func(flag, alg, firstPEM, otherPEM, advice string) {
+	check := func(flag, alg, keyPEM string, primary bool) {
 		var msg string
 		switch {
 		case crypto.IsRSA(alg):
-			bits := rsaKeyBits(firstPEM)
-			if bits == 0 {
-				bits = rsaKeyBits(otherPEM)
-			}
+			bits := rsaKeyBits(keyPEM)
 			switch {
 			case bits == 0:
 				return
+			case bits < 1024:
+				msg = fmt.Sprintf("%s %s: the RSA key is %d bits. Go refuses RSA keys under 1024 bits, so tokens cannot be signed or verified with it.", flag, alg, bits)
 			case bits < 2048:
-				msg = fmt.Sprintf("%s %s: the RSA key is %d bits, below the 2048-bit minimum in NIST SP 800-131A. It still works. Generate a key of 3072 bits or more.", flag, alg, bits)
+				msg = fmt.Sprintf("%s %s: the RSA key is %d bits, below the 2048-bit minimum in NIST SP 800-131A. It still works.", flag, alg, bits)
 			case bits < 3072:
-				msg = fmt.Sprintf("%s %s: the RSA key is %d bits, below the 3072-bit minimum in NSA's CNSA suite. It still works. Generate a key of 3072 bits or more.", flag, alg, bits)
+				msg = fmt.Sprintf("%s %s: the RSA key is %d bits, below the 3072-bit RSA minimum in NSA's CNSA 1.0 suite. It still works.", flag, alg, bits)
 			default:
 				return
 			}
+			if primary {
+				msg += " Use an RSA key of 3072 bits or more."
+			}
 		case alg == "ES256":
-			msg = flag + " ES256: P-256 is below the P-384 minimum in NSA's CNSA suite. It still works. Prefer ES384, or RS256 with a key of 3072 bits or more."
+			if ecKeyBits(keyPEM) != 256 {
+				return
+			}
+			msg = flag + " ES256: P-256 is below the P-384 minimum in NSA's CNSA 1.0 suite. It still works."
+			if primary {
+				msg += " Prefer ES384 or ES512."
+			}
 		default:
 			return
 		}
-		warnings = append(warnings, msg+advice)
+		if primary {
+			msg += primaryAdvice
+		} else {
+			msg += secondaryAdvice
+		}
+		warnings = append(warnings, msg)
 	}
-	check("--jwt-type", cfg.JWTType, cfg.JWTPrivateKey, cfg.JWTPublicKey, primaryAdvice)
+	check("--jwt-type", cfg.JWTType, cfg.JWTPrivateKey, true)
 	if cfg.JWTSecondaryType != "" {
-		check("--jwt-secondary-type", cfg.JWTSecondaryType, cfg.JWTSecondaryPublicKey, cfg.JWTSecondaryPrivateKey, secondaryAdvice)
+		check("--jwt-secondary-type", cfg.JWTSecondaryType, cfg.JWTSecondaryPublicKey, false)
 	}
 	return warnings
 }
@@ -1075,6 +1090,21 @@ func rsaKeyBits(pemStr string) int {
 	}
 	if pub, err := crypto.ParseRsaPublicKeyFromPemStr(pemStr); err == nil {
 		return pub.N.BitLen()
+	}
+	return 0
+}
+
+// ecKeyBits returns the curve size of a PEM ECDSA private or public key, or 0
+// when pemStr is not one.
+func ecKeyBits(pemStr string) int {
+	if pemStr == "" {
+		return 0
+	}
+	if priv, err := crypto.ParseEcdsaPrivateKeyFromPemStr(pemStr); err == nil {
+		return priv.Curve.Params().BitSize
+	}
+	if pub, err := crypto.ParseEcdsaPublicKeyFromPemStr(pemStr); err == nil {
+		return pub.Curve.Params().BitSize
 	}
 	return 0
 }
