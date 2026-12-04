@@ -89,6 +89,14 @@ type DelegationTokenConfig struct {
 	// still carries no login_method and still resolves to "user:<sub>", which
 	// is what keeps every existing delegation working unchanged.
 	ServiceAccountSubject bool
+	// AuthorizationDetails is the RFC 9396 `authorization_details` claim (§9.1):
+	// what the user approved, verbatim. Set only by the CIBA grant; omitted
+	// when empty.
+	AuthorizationDetails []map[string]interface{}
+	// CIBA is the `ciba` claim binding the token to one approved CIBA request
+	// (hashes of the auth_req_id and the binding message, and the approval
+	// time). Set only by the CIBA grant; omitted when empty.
+	CIBA map[string]interface{}
 }
 
 // DelegationSessionID encodes the memory-store coordinates of the session a
@@ -191,6 +199,12 @@ func (p *provider) CreateDelegatedAccessToken(cfg *DelegationTokenConfig) (*JWTT
 	// claim is what keeps it resolving to "user:<sub>".
 	if cfg.ServiceAccountSubject {
 		claims["login_method"] = constants.AuthRecipeMethodServiceAccount
+	}
+	if len(cfg.AuthorizationDetails) > 0 {
+		claims["authorization_details"] = cfg.AuthorizationDetails
+	}
+	if len(cfg.CIBA) > 0 {
+		claims["ciba"] = cfg.CIBA
 	}
 	signed, err := p.signJWTToken(claims, accessTokenJWTType)
 	if err != nil {

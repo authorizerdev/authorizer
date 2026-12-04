@@ -201,8 +201,20 @@ Do **not** apply this mechanically to auth paths. Turning a lookup failure into 
 5. **NEVER commit to main** — always use a feature branch (`feat/`, `fix/`, `security/`, `chore/`), push, open a PR. Main must stay deployable.
 6. **Fire-and-forget side effects go through `asyncutil.Go`, never a bare `go func()`** — see Background Work above.
 7. **Never return `(nil, nil)` from a single-entity storage getter**, and use `storage.IsNotFound(err)` rather than `err != nil` when absent and unavailable should differ — see [The not-found contract](#the-not-found-contract-all-7-backends-must-agree).
+8. **No subcommands, and MCP lives only in the main server.** The `authorizer` binary is one server; every capability is an endpoint of it, switched on by a root flag. MCP is served only at `POST <url>/mcp` (`--mcp-enabled`) by the running server, sharing its providers. See [MCP](#mcp).
 
 Detailed rules load via skills (see below) — don't restate them here.
+
+## MCP
+
+MCP is part of the main server and nothing else. Every change to `internal/mcp/`, the `/mcp` route or MCP docs must keep these true:
+
+- **One transport: Streamable HTTP at `POST <url>/mcp`**, mounted by the server when `--mcp-enabled` is set. Never add a stdio transport, a separate process, or an `authorizer <something>` subcommand for it. A separate process duplicates every provider (storage, memory store, FGA engine) and cannot be deployed. A stdio `authorizer mcp` existed once, was removed, and must not come back or be documented, recommended or used in examples.
+- **Identity comes only from the request.** Each tool call carries the caller's own bearer token, whose audience must be exactly `<url>/mcp` (`token.ValidateMCPAccessToken`). Never add a process-wide or configured credential (a `--*-bearer` flag, an env token, a default user). The bridge forwards only the request's `Authorization` header: no cookies, no admin secret, no `x-authorizer-url`.
+- **The issuer comes from `--url`**, which MCP requires. Never add a flag or header that overrides the host used for issuer validation.
+- **Audience boundary both ways.** A token for `<url>/mcp` is refused everywhere else, and tokens for other surfaces are refused at `/mcp`. Keep `TestMCPHTTPSurface` and the release smoke's `mcp http` / `mcp delegated` subtests passing.
+- **Tools are read-only and curated** through the proto annotation `(authorizer.v1.mcp_tool).exposed`. Never expose credential-issuing, destructive or admin methods.
+- **Docs, examples and skills** show only `--mcp-enabled` and a client connecting to `<url>/mcp` (OAuth discovery via the `401`, or a resource-bound token).
 
 ## Security Advisory Triage
 

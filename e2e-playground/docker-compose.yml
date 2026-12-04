@@ -583,6 +583,55 @@ services:
       - "--rate-limit-rps=1000"
       - "--rate-limit-burst=1000"
 
+  # authorizer-ciba-app is the only instance with --enable-ciba, for
+  # tests/ciba.spec.ts (the `ciba` project). CIBA refuses an http --url off
+  # loopback (CIBA Core 1.0 §7), with no test bypass, so this instance is
+  # reached only through authorizer-ciba below, which terminates TLS with the
+  # stack's e2e CA; --url is that https origin. MFA is off so the login detour
+  # under test is not interrupted by the MFA offer screen.
+  authorizer-ciba-app:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command:
+      - "--http-port=8080"
+      - "--url=https://authorizer-ciba"
+      - "--database-type=sqlite"
+      - "--database-url=/authorizer/e2e-test-ciba.db"
+      - "--admin-secret=e2e-admin-secret"
+      - "--jwt-type=HS256"
+      - "--jwt-secret=e2e-jwt-secret-do-not-use-in-prod"
+      - "--client-id=e2e-client-id"
+      - "--client-secret=e2e-client-secret"
+      - "--enable-signup=true"
+      - "--disable-mfa=true"
+      - "--enable-ciba"
+      - "--allowed-origins=https://authorizer-ciba"
+      - "--smtp-host=mailpit"
+      - "--smtp-port=1025"
+      - "--smtp-sender-email=e2e@authorizer.test"
+      - "--rate-limit-rps=1000"
+      - "--rate-limit-burst=1000"
+    depends_on:
+      mailpit: { condition: service_started }
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/healthz"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  # TLS front for authorizer-ciba-app (see mocks/ciba-tls/nginx.conf).
+  authorizer-ciba:
+    image: nginx:1.27-alpine
+    depends_on:
+      tls-certs: { condition: service_completed_successfully }
+      authorizer-ciba-app: { condition: service_healthy }
+    volumes:
+      - certs:/certs:ro
+      - ./mocks/ciba-tls/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    ports:
+      - "${AUTHORIZER_CIBA_HOST_PORT:-8443}:443"
+
   mock-oauth:
     build: ./mocks/mock-oauth
     ports: ["${MOCK_OAUTH_HOST_PORT:-4000}:4000"]
@@ -643,6 +692,8 @@ services:
       # authorizer-replica-a service comment.
       AUTHORIZER_REPLICA_A_BASE_URL: http://authorizer-replica-a:8080
       AUTHORIZER_REPLICA_B_BASE_URL: http://authorizer-replica-b:8080
+      # https: see the authorizer-ciba-app service comment.
+      AUTHORIZER_CIBA_BASE_URL: https://authorizer-ciba
       MOCK_OAUTH_BASE_URL: http://mock-oauth:4000
       CIMD_CLIENT_BASE_URL: https://cimd-client:4300
       # https, not http: mock-saml-idp terminates TLS (see its server.ts) so
@@ -666,6 +717,7 @@ services:
       authorizer-mfa-magic-link: { condition: service_healthy }
       authorizer-replica-a: { condition: service_healthy }
       authorizer-replica-b: { condition: service_healthy }
+      authorizer-ciba: { condition: service_started }
       mock-oauth: { condition: service_started }
       mock-saml-idp: { condition: service_started }
       mailpit: { condition: service_started }

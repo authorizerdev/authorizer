@@ -124,6 +124,7 @@ Deploy production ready Authorizer instance using one click deployment options a
 | Railyard | <a target="_blank" href="https://app.railyard.run/deploy?repo=https://github.com/authorizerdev/authorizer"><img src="https://app.railyard.run/deploy/badge" alt="Deploy to Railyard" /></a> | [docs](https://railyard.run/docs/deploy-button/) |
 | Pethost | <a target="_blank" href="https://pethost.dev/templates/authorizer/"><img src="https://pethost.dev/button.svg" alt="Deploy on Pethost" /></a> | [docs](https://pethost.dev/templates/authorizer/) |
 | Simafri | <a target="_blank" href="https://www.simafri.com/en/guides/self-host-authorizer/"><img src="https://www.simafri.com/assets/img/self-host-on-simafri.svg" alt="Self-host on Simafri" /></a> | [docs](https://www.simafri.com/en/guides/self-host-authorizer/) |
+| Weeny Cloud | <a target="_blank" href="https://weeny.cloud/deploy/authorizer"><img src="https://weeny.cloud/deploy-on-weeny-cloud.svg" alt="Deploy on Weeny Cloud" /></a> | [docs](https://weeny.cloud/recipes/authorizer) |
 
 
 ### Deploy Authorizer Using Source Code

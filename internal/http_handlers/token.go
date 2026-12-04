@@ -53,6 +53,8 @@ type RequestBody struct {
 	SubjectTokenType string `form:"subject_token_type" json:"subject_token_type"`
 	ActorToken       string `form:"actor_token" json:"actor_token"`
 	ActorTokenType   string `form:"actor_token_type" json:"actor_token_type"`
+	// AuthReqID is the CIBA auth_req_id (OpenID CIBA Core 1.0 §10.1).
+	AuthReqID string `form:"auth_req_id" json:"auth_req_id"`
 }
 
 // formURLDecodeOrKeep undoes the application/x-www-form-urlencoded encoding
@@ -224,8 +226,11 @@ func (h *httpProvider) TokenHandler() gin.HandlerFunc {
 		isAuthorizationCodeGrant := grantType == "authorization_code"
 		isClientCredentialsGrant := grantType == constants.GrantTypeClientCredentials
 		isTokenExchangeGrant := grantType == constants.GrantTypeTokenExchange
+		// The CIBA grant exists only while CIBA is enabled; otherwise it is
+		// unsupported_grant_type like any unknown grant.
+		isCIBAGrant := grantType == constants.GrantTypeCIBA && h.Config.EnableCIBA
 
-		if !isRefreshTokenGrant && !isAuthorizationCodeGrant && !isClientCredentialsGrant && !isTokenExchangeGrant {
+		if !isRefreshTokenGrant && !isAuthorizationCodeGrant && !isClientCredentialsGrant && !isTokenExchangeGrant && !isCIBAGrant {
 			log.Debug().Str("grant_type", grantType).Msg("Invalid grant type")
 			gc.JSON(http.StatusBadRequest, gin.H{
 				"error":             "unsupported_grant_type",
@@ -275,13 +280,13 @@ func (h *httpProvider) TokenHandler() gin.HandlerFunc {
 			// presented, so a confidential/service_account client that does
 			// send its secret on refresh now has it checked instead of
 			// silently ignored).
-			RequireSecret:         isClientCredentialsGrant || isTokenExchangeGrant,
+			RequireSecret:         isClientCredentialsGrant || isTokenExchangeGrant || isCIBAGrant,
 			VerifyPresentedSecret: isAuthorizationCodeGrant || isRefreshTokenGrant,
 			// client_credentials and token-exchange are machine-only: the calling
 			// client is the agent's service account (design §4.1 / §3). The resolver
 			// rejects a non-service_account client before verifying the secret, so an
 			// interactive client_id cannot confirm a guessed secret on these grants.
-			RequireServiceAccountKind: isClientCredentialsGrant || isTokenExchangeGrant,
+			RequireServiceAccountKind: isClientCredentialsGrant || isTokenExchangeGrant || isCIBAGrant,
 		})
 		if authErr != nil {
 			h.respondClientAuthError(gc, authErr, resolvedClient, isClientCredentialsGrant)
@@ -327,6 +332,12 @@ func (h *httpProvider) TokenHandler() gin.HandlerFunc {
 		// attenuated, resource-bound token carrying the nested `act` chain.
 		if isTokenExchangeGrant {
 			h.handleTokenExchangeGrant(gc, resolvedClient, &reqBody, scopeParam)
+			return
+		}
+
+		// OpenID CIBA poll (CIBA Core 1.0 §10.1).
+		if isCIBAGrant {
+			h.handleCIBAGrant(gc, resolvedClient, strings.TrimSpace(reqBody.AuthReqID))
 			return
 		}
 

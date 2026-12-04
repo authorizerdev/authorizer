@@ -30,6 +30,8 @@ export default defineConfig({
         // Drives authorizer-replica-a/-b directly by absolute URL rather than
         // this project's baseURL; see the `replica` project below.
         /replica-shared-state\.spec\.ts/,
+        // Runs against authorizer-ciba; see the `ciba` project below.
+        /ciba\.spec\.ts/,
         '**/mocks/**',
         '**/node_modules/**',
       ],
@@ -127,6 +129,20 @@ export default defineConfig({
       use: {
         ...devices['Desktop Chrome'],
         baseURL: process.env.AUTHORIZER_REPLICA_A_BASE_URL || 'http://authorizer-replica-a:8080',
+      },
+    },
+    {
+      // Runs against authorizer-ciba (docker-compose.yml), the only instance
+      // with --enable-ciba. CIBA requires an https --url, so that instance
+      // sits behind a TLS front using the stack's own e2e CA; the browser and
+      // the request fixture ignore certificate errors for it, as
+      // tests/saml-sp.spec.ts does for mock-saml-idp.
+      name: 'ciba',
+      testMatch: /ciba\.spec\.ts/,
+      use: {
+        ...devices['Desktop Chrome'],
+        baseURL: process.env.AUTHORIZER_CIBA_BASE_URL || 'https://localhost:8443',
+        ignoreHTTPSErrors: true,
       },
     },
   ],

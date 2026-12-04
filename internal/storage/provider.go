@@ -230,6 +230,17 @@ type Provider interface {
 	// Session Token methods (for database-backed memory store)
 	// AddSessionToken adds a session token to the database
 	AddSessionToken(ctx context.Context, token *schemas.SessionToken) error
+	// ClaimSessionToken inserts token only if no row with token.ID exists, as
+	// one atomic step, and reports whether this call inserted it. It is the
+	// first-writer-wins claim behind the memory store's SetCacheNX (SAML
+	// assertion and RFC 7523 jti replay defence, TOTP code reuse, CIBA's single
+	// decision and single redemption).
+	//
+	// true means this caller inserted the row. false means it did not: either
+	// a row with this ID already exists or the write failed; err is non-nil for
+	// a failure and, on backends whose insert reports a duplicate key as an
+	// error, for a duplicate too. Callers treat every false as "not claimed".
+	ClaimSessionToken(ctx context.Context, token *schemas.SessionToken) (bool, error)
 	// GetSessionTokenByUserIDAndKey retrieves a session token by user ID and key
 	GetSessionTokenByUserIDAndKey(ctx context.Context, userId, key string) (*schemas.SessionToken, error)
 	// DeleteSessionToken deletes a session token by ID

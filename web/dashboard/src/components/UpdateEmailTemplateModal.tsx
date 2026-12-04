@@ -8,6 +8,7 @@ import {
 	EmailTemplateInputDataFields,
 	emailTemplateEventNames,
 	emailTemplateVariables,
+	cibaEmailTemplateVariables,
 	EmailTemplateEditors,
 } from '../constants';
 import { capitalizeFirstLetter, getGraphQLErrorMessage } from '../utils';
@@ -231,6 +232,18 @@ const UpdateEmailTemplate = ({
 		const updatedTemplateVariables = Object.entries(
 			emailTemplateVariables,
 		).reduce((acc: TemplateVariableData[], [key, val]) => {
+			// The CIBA email has its own variables and no verification link;
+			// its variables exist in no other email.
+			const isCiba =
+				templateData[EmailTemplateInputDataFields.EVENT_NAME] ===
+				emailTemplateEventNames['CIBA approval request'];
+			if (
+				isCiba
+					? val === emailTemplateVariables.verification_url
+					: cibaEmailTemplateVariables.includes(key)
+			) {
+				return acc;
+			}
 			if (
 				(templateData[EmailTemplateInputDataFields.EVENT_NAME] !==
 					emailTemplateEventNames['Verify Otp'] &&

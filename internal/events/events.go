@@ -36,6 +36,10 @@ type Provider interface {
 	// RegisterEvent the payload carries a `group` object (not a `user`), so it
 	// can dispatch group.created/updated/deleted for the SCIM provisioning flow.
 	RegisterScimGroupEvent(ctx context.Context, eventName string, group *schemas.ScimGroup) error
+	// RegisterApprovalRequestedEvent fires user.approval_requested for a CIBA
+	// request. The payload carries the `user` (as every user.* event does) and
+	// an `approval_request` object with the approval link and what to show.
+	RegisterApprovalRequestedEvent(ctx context.Context, user *schemas.User, approvalRequest map[string]interface{}) error
 }
 
 type provider struct {
@@ -117,6 +121,40 @@ func (p *provider) RegisterScimGroupEvent(ctx context.Context, eventName string,
 			"group":             groupMap,
 		}
 		p.deliver(ctx, &log, webhook, reqBody)
+	}
+	return nil
+}
+
+// RegisterApprovalRequestedEvent fires user.approval_requested. The approval
+// link in the payload is a lookup handle for Authorizer's approval page, not a
+// credential: approving still needs the user's own signed-in session.
+func (p *provider) RegisterApprovalRequestedEvent(ctx context.Context, user *schemas.User, approvalRequest map[string]interface{}) error {
+	eventName := constants.UserApprovalRequestedWebhookEvent
+	log := p.deps.Log.With().Str("func", "RegisterApprovalRequestedEvent").Logger()
+	webhooks, err := p.deps.StorageProvider.GetWebhookByEventName(ctx, eventName)
+	if err != nil {
+		log.Debug().Err(err).Msg("error getting webhook")
+		return err
+	}
+	userBytes, err := json.Marshal(user.AsAPIUser())
+	if err != nil {
+		return err
+	}
+	userMap := map[string]interface{}{}
+	if err := json.Unmarshal(userBytes, &userMap); err != nil {
+		return err
+	}
+	for _, webhook := range webhooks {
+		if !webhook.Enabled {
+			continue
+		}
+		p.deliver(ctx, &log, webhook, map[string]interface{}{
+			"webhook_id":        webhook.ID,
+			"event_name":        eventName,
+			"event_description": webhook.EventDescription,
+			"user":              userMap,
+			"approval_request":  approvalRequest,
+		})
 	}
 	return nil
 }

@@ -115,14 +115,15 @@ type CheckPermissionsResponse struct {
 }
 
 type Client struct {
-	ID            string   `json:"id"`
-	ClientID      string   `json:"client_id"`
-	Name          string   `json:"name"`
-	Description   *string  `json:"description,omitempty"`
-	AllowedScopes []string `json:"allowed_scopes"`
-	IsActive      bool     `json:"is_active"`
-	CreatedAt     *int64   `json:"created_at,omitempty"`
-	UpdatedAt     *int64   `json:"updated_at,omitempty"`
+	ID                           string   `json:"id"`
+	ClientID                     string   `json:"client_id"`
+	Name                         string   `json:"name"`
+	Description                  *string  `json:"description,omitempty"`
+	AllowedScopes                []string `json:"allowed_scopes"`
+	IsActive                     bool     `json:"is_active"`
+	BackchannelTokenDeliveryMode *string  `json:"backchannel_token_delivery_mode,omitempty"`
+	CreatedAt                    *int64   `json:"created_at,omitempty"`
+	UpdatedAt                    *int64   `json:"updated_at,omitempty"`
 }
 
 type ClientRequest struct {
@@ -135,9 +136,10 @@ type Clients struct {
 }
 
 type CreateClientRequest struct {
-	Name          string   `json:"name"`
-	Description   *string  `json:"description,omitempty"`
-	AllowedScopes []string `json:"allowed_scopes"`
+	Name                         string   `json:"name"`
+	Description                  *string  `json:"description,omitempty"`
+	AllowedScopes                []string `json:"allowed_scopes"`
+	BackchannelTokenDeliveryMode *string  `json:"backchannel_token_delivery_mode,omitempty"`
 }
 
 type CreateClientResponse struct {
@@ -865,11 +867,12 @@ type UpdateAccessRequest struct {
 }
 
 type UpdateClientRequest struct {
-	ID            string   `json:"id"`
-	Name          *string  `json:"name,omitempty"`
-	Description   *string  `json:"description,omitempty"`
-	AllowedScopes []string `json:"allowed_scopes,omitempty"`
-	IsActive      *bool    `json:"is_active,omitempty"`
+	ID                           string   `json:"id"`
+	Name                         *string  `json:"name,omitempty"`
+	Description                  *string  `json:"description,omitempty"`
+	AllowedScopes                []string `json:"allowed_scopes,omitempty"`
+	IsActive                     *bool    `json:"is_active,omitempty"`
+	BackchannelTokenDeliveryMode *string  `json:"backchannel_token_delivery_mode,omitempty"`
 }
 
 type UpdateEmailTemplateRequest struct {

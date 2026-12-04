@@ -11,11 +11,8 @@ import (
 
 // zerologGORMLogger adapts zerolog to GORM's logger.Interface so that all GORM
 // diagnostics (errors, slow queries, statement traces) are emitted as structured
-// JSON on the same logger as the rest of the application — never on os.Stdout.
-//
-// This is critical for the MCP stdio server, which uses stdout as its JSON-RPC
-// transport: any stray plain-text line from GORM's default os.Stdout logger
-// would corrupt the stream.
+// JSON on the same logger as the rest of the application — never as stray
+// plain-text lines on os.Stdout, which GORM's default logger would write.
 type zerologGORMLogger struct {
 	log                  zerolog.Logger
 	level                logger.LogLevel

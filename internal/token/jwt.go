@@ -3,9 +3,11 @@ package token
 import (
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/golang-jwt/jwt/v4"
 
+	"github.com/authorizerdev/authorizer/internal/constants"
 	"github.com/authorizerdev/authorizer/internal/crypto"
 	"github.com/authorizerdev/authorizer/internal/internalerr"
 	"github.com/authorizerdev/authorizer/internal/refs"
@@ -75,6 +77,13 @@ func (p *provider) signJWTTokenRaw(jwtclaims jwt.MapClaims, typ string) (string,
 // verification. Returns the parsed claims or an error. No exp/iat
 // normalization is performed; the caller handles that exactly once.
 func (p *provider) parseJWTWithKey(token, algo, secret, publicKey string) (jwt.MapClaims, error) {
+	return p.parseJWTWithKeyUsing(jwt.NewParser(), token, algo, secret, publicKey)
+}
+
+// parseJWTWithKeyUsing is parseJWTWithKey with a caller-chosen parser, so an
+// expired-token-tolerant verification (ParseIDTokenHint) shares the exact
+// signature and algorithm checks.
+func (p *provider) parseJWTWithKeyUsing(parser *jwt.Parser, token, algo, secret, publicKey string) (jwt.MapClaims, error) {
 	signingMethod := jwt.GetSigningMethod(algo)
 	if signingMethod == nil {
 		return nil, errors.New("unsupported signing method")
@@ -84,14 +93,14 @@ func (p *provider) parseJWTWithKey(token, algo, secret, publicKey string) (jwt.M
 	var err error
 	switch signingMethod {
 	case jwt.SigningMethodHS256, jwt.SigningMethodHS384, jwt.SigningMethodHS512:
-		_, err = jwt.ParseWithClaims(token, &claims, func(t *jwt.Token) (interface{}, error) {
+		_, err = parser.ParseWithClaims(token, &claims, func(t *jwt.Token) (interface{}, error) {
 			if t.Method.Alg() != signingMethod.Alg() {
 				return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
 			}
 			return []byte(secret), nil
 		})
 	case jwt.SigningMethodRS256, jwt.SigningMethodRS384, jwt.SigningMethodRS512:
-		_, err = jwt.ParseWithClaims(token, &claims, func(t *jwt.Token) (interface{}, error) {
+		_, err = parser.ParseWithClaims(token, &claims, func(t *jwt.Token) (interface{}, error) {
 			if t.Method.Alg() != signingMethod.Alg() {
 				return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
 			}
@@ -102,7 +111,7 @@ func (p *provider) parseJWTWithKey(token, algo, secret, publicKey string) (jwt.M
 			return key, nil
 		})
 	case jwt.SigningMethodES256, jwt.SigningMethodES384, jwt.SigningMethodES512:
-		_, err = jwt.ParseWithClaims(token, &claims, func(t *jwt.Token) (interface{}, error) {
+		_, err = parser.ParseWithClaims(token, &claims, func(t *jwt.Token) (interface{}, error) {
 			if t.Method.Alg() != signingMethod.Alg() {
 				return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
 			}
@@ -116,6 +125,37 @@ func (p *provider) parseJWTWithKey(token, algo, secret, publicKey string) (jwt.M
 		err = errors.New("unsupported signing method")
 	}
 	return claims, err
+}
+
+// ParseIDTokenHint verifies an id_token_hint that may have expired.
+//
+// CIBA Core 1.0 §14: "an OP should, for some reasonable period, accept
+// id_token_hints with an expiration time that has passed." The signature is
+// still verified with the same keys as ParseJWTToken (primary, then
+// secondary); only the time-based claim checks are skipped, and exp is then
+// required to be at most maxExpired in the past. Callers check iss and aud.
+func (p *provider) ParseIDTokenHint(token string, maxExpired time.Duration) (jwt.MapClaims, error) {
+	parser := jwt.NewParser(jwt.WithoutClaimsValidation())
+	claims, err := p.parseJWTWithKeyUsing(parser, token, p.config.JWTType, p.config.JWTSecret, p.config.JWTPublicKey)
+	if err != nil && p.config.JWTSecondaryType != "" {
+		if c, sErr := p.parseJWTWithKeyUsing(parser, token, p.config.JWTSecondaryType, p.config.JWTSecondarySecret, p.config.JWTSecondaryPublicKey); sErr == nil {
+			claims, err = c, nil
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if tt, _ := claims["token_type"].(string); tt != constants.TokenTypeIdentityToken {
+		return nil, errors.New("not an id token")
+	}
+	exp, ok := claims["exp"].(float64)
+	if !ok {
+		return nil, errors.New("missing or invalid exp claim")
+	}
+	if time.Since(time.Unix(int64(exp), 0)) > maxExpired {
+		return nil, errors.New("id_token_hint expired too long ago")
+	}
+	return claims, nil
 }
 
 // ParseJWTToken common util to parse jwt token. On signature failure

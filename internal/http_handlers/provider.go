@@ -147,6 +147,11 @@ type Provider interface {
 	MCPAuthMiddleware() gin.HandlerFunc
 	// ConsentHandler processes the approve/deny decision for a CIMD client.
 	ConsentHandler() gin.HandlerFunc
+	// BackchannelAuthenticationHandler is the OpenID CIBA backchannel
+	// authentication endpoint (POST /oauth/bc-authorize).
+	BackchannelAuthenticationHandler() gin.HandlerFunc
+	// CIBAApproveHandler is the CIBA approval page (GET/POST /oauth/bc-approve).
+	CIBAApproveHandler() gin.HandlerFunc
 	// RegisterClientHandler implements RFC 7591 dynamic client registration.
 	// Only routed when EnableDynamicClientRegistration is set.
 	RegisterClientHandler() gin.HandlerFunc

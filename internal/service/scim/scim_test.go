@@ -225,6 +225,10 @@ func (s *spyEvents) RegisterEvent(_ context.Context, eventName string, _ string,
 	return nil
 }
 
+func (s *spyEvents) RegisterApprovalRequestedEvent(context.Context, *schemas.User, map[string]interface{}) error {
+	return nil
+}
+
 func (s *spyEvents) RegisterScimGroupEvent(_ context.Context, eventName string, _ *schemas.ScimGroup) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -123,6 +123,12 @@ type ResolveParams struct {
 	// secret-confirmation oracle on this grant.
 	RequireServiceAccountKind bool
 
+	// EquivalentAudiences lists URLs that all identify this server, any of which
+	// a client assertion may carry as its aud when the trust row's ExpectedAud
+	// is one of them. Empty (every caller but CIBA) keeps the exact match. See
+	// resolveViaClientAssertion.
+	EquivalentAudiences []string
+
 	// ClientAssertion / ClientAssertionType carry the JWT client credential. When
 	// ClientAssertion is non-empty the resolver authenticates the client by
 	// verifying the assertion against a registered TrustedIssuer instead of a

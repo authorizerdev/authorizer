@@ -38,7 +38,7 @@ func TestMCPListAndCallMeta(t *testing.T) {
 	mcpSrv, err := authmcp.New(&log, grpcSrv.GRPCServer(), authmcp.Options{Name: "authorizer-test", Version: "v0"})
 	require.NoError(t, err)
 
-	// Wire client ↔ server via in-memory transports (no stdio).
+	// Wire client ↔ server via in-memory transports.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	cTransport, sTransport := mcp.NewInMemoryTransports()

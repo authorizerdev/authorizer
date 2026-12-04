@@ -384,14 +384,15 @@ func projectClient(s *model.Client) *authorizerv1.Client {
 		return nil
 	}
 	return &authorizerv1.Client{
-		Id:            s.ID,
-		ClientId:      s.ClientID,
-		Name:          s.Name,
-		Description:   refs.StringValue(s.Description),
-		AllowedScopes: s.AllowedScopes,
-		IsActive:      s.IsActive,
-		CreatedAt:     refs.Int64Value(s.CreatedAt),
-		UpdatedAt:     refs.Int64Value(s.UpdatedAt),
+		Id:                           s.ID,
+		ClientId:                     s.ClientID,
+		Name:                         s.Name,
+		Description:                  refs.StringValue(s.Description),
+		AllowedScopes:                s.AllowedScopes,
+		IsActive:                     s.IsActive,
+		BackchannelTokenDeliveryMode: refs.StringValue(s.BackchannelTokenDeliveryMode),
+		CreatedAt:                    refs.Int64Value(s.CreatedAt),
+		UpdatedAt:                    refs.Int64Value(s.UpdatedAt),
 	}
 }
 
