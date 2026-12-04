@@ -29,12 +29,15 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-jose/go-jose/v4"
 	"github.com/golang-jwt/jwt/v4"
 
 	"github.com/authorizerdev/authorizer/internal/constants"
+	"github.com/authorizerdev/authorizer/internal/crypto"
+	"github.com/authorizerdev/authorizer/internal/metrics"
 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
 	"github.com/authorizerdev/authorizer/internal/validators"
 )
@@ -197,9 +200,25 @@ func (p *provider) resolveViaClientAssertion(ctx context.Context, params Resolve
 	// with an explicit skew, so here the parser only verifies the signature and
 	// re-enforces the algorithm allow-list.
 	claims := jwt.MapClaims{}
-	if _, err := jwt.NewParser(jwt.WithValidMethods(allowedAssertionAlgs), jwt.WithoutClaimsValidation()).ParseWithClaims(params.ClientAssertion, claims, keyfunc); err != nil {
+	var verifyingKey interface{}
+	recordKey := func(t *jwt.Token) (interface{}, error) {
+		k, err := keyfunc(t)
+		verifyingKey = k
+		return k, err
+	}
+	verified, err := jwt.NewParser(jwt.WithValidMethods(allowedAssertionAlgs), jwt.WithoutClaimsValidation()).ParseWithClaims(params.ClientAssertion, claims, recordKey)
+	if err != nil {
 		log.Debug().Err(err).Msg("client_assertion signature validation failed")
 		return nil, ErrInvalidClient
+	}
+	if weak := crypto.WeakJWSKey(verifyingKey); weak != "" {
+		alg := verified.Method.Alg()
+		metrics.RecordWeakSignatureVerification("client_assertion", alg)
+		kid, _ := verified.Header["kid"].(string)
+		if _, seen := weakAssertionKeyWarned.LoadOrStore(issuer.ID+"|"+kid, struct{}{}); !seen {
+			log.Warn().Str("issuer_id", issuer.ID).Str("issuer", issuer.IssuerURL).Str("kid", kid).Str("alg", alg).Str("key", weak).
+				Msg("trusted issuer signs client assertions with a key below current guidance (RSA-3072 or P-384 in NSA's CNSA suite). It is still accepted. Ask the issuer to rotate to a stronger key.")
+		}
 	}
 
 	// 6. Claim checks: exp/iat present, not expired, nbf honoured, exp−iat ≤ ceiling.
@@ -362,6 +381,12 @@ func (p *provider) resolveViaClientAssertion(ctx context.Context, params Resolve
 	}
 	return client, nil
 }
+
+// weakAssertionKeyWarned holds issuer-row|kid pairs already warned about, so a
+// weak issuer key is logged once per process rather than on every assertion.
+// Only keys that verified a signature are added, so it is bounded by the
+// issuers' real keys.
+var weakAssertionKeyWarned sync.Map
 
 // assertionKeyfunc returns a golang-jwt keyfunc backed by the issuer's JWKS.
 // The JWKS is served from the shared cache (keyed by the trust row id) and

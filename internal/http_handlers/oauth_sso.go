@@ -36,6 +36,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -414,7 +415,39 @@ func (h *httpProvider) verifySSOIDToken(ctx context.Context, flow *ssoFlowState,
 	if err != nil {
 		return nil, err
 	}
-	return verifyIDTokenAgainstJWKS(flow, conn, rawIDToken, jwks)
+	claims, vk, err := verifyIDTokenKey(flow, conn, rawIDToken, jwks)
+	if err != nil {
+		return nil, err
+	}
+	noteWeakSSOKey(h.Log, conn, vk)
+	return claims, nil
+}
+
+// ssoVerifiedKey is the key an upstream ID token's signature was verified with.
+type ssoVerifiedKey struct {
+	alg, kid string
+	key      interface{}
+}
+
+// weakSSOKeyWarned holds connection|kid pairs already warned about, so a weak
+// upstream key is logged once per process rather than on every login. Only
+// keys that verified a signature are added, so it is bounded by the
+// connections' real keys.
+var weakSSOKeyWarned sync.Map
+
+// noteWeakSSOKey counts an ID token verified with a key below current guidance
+// (RSA under 3072 bits, P-256), and logs the connection's key once. The token
+// is still accepted.
+func noteWeakSSOKey(log *zerolog.Logger, conn *schemas.TrustedIssuer, vk ssoVerifiedKey) {
+	weak := crypto.WeakJWSKey(vk.key)
+	if weak == "" {
+		return
+	}
+	metrics.RecordWeakSignatureVerification("sso_id_token", vk.alg)
+	if _, seen := weakSSOKeyWarned.LoadOrStore(conn.ID+"|"+vk.kid, struct{}{}); !seen {
+		log.Warn().Str("connection_id", conn.ID).Str("issuer", conn.IssuerURL).Str("kid", vk.kid).Str("alg", vk.alg).Str("key", weak).
+			Msg("SSO connection's identity provider signs ID tokens with a key below current guidance (RSA-3072 or P-384 in NSA's CNSA suite). It is still accepted. Ask the provider to rotate to a stronger key.")
+	}
 }
 
 // verifyIDTokenAgainstJWKS is the pure (no-network) ID-token verifier: asymmetric
@@ -422,15 +455,23 @@ func (h *httpProvider) verifySSOIDToken(ctx context.Context, flow *ssoFlowState,
 // aud contains our client_id, nonce bound, exp valid, asymmetric alg only. Kept
 // separate from the network fetch so it can be unit-tested exhaustively.
 func verifyIDTokenAgainstJWKS(flow *ssoFlowState, conn *schemas.TrustedIssuer, rawIDToken string, jwks *jose.JSONWebKeySet) (jwt.MapClaims, error) {
+	claims, _, err := verifyIDTokenKey(flow, conn, rawIDToken, jwks)
+	return claims, err
+}
+
+// verifyIDTokenKey is verifyIDTokenAgainstJWKS that also reports the key the
+// signature was verified with.
+func verifyIDTokenKey(flow *ssoFlowState, conn *schemas.TrustedIssuer, rawIDToken string, jwks *jose.JSONWebKeySet) (jwt.MapClaims, ssoVerifiedKey, error) {
+	var vk ssoVerifiedKey
 	// Enforce the alg allow-list on the header before verifying (defence in depth).
 	unverified := jwt.MapClaims{}
 	parsed, _, err := jwt.NewParser().ParseUnverified(rawIDToken, unverified)
 	if err != nil {
-		return nil, fmt.Errorf("unparseable id_token: %w", err)
+		return nil, vk, fmt.Errorf("unparseable id_token: %w", err)
 	}
 	headerAlg, _ := parsed.Header["alg"].(string)
 	if !ssoIsAllowedAlg(headerAlg) {
-		return nil, fmt.Errorf("disallowed id_token alg %q", headerAlg)
+		return nil, vk, fmt.Errorf("disallowed id_token alg %q", headerAlg)
 	}
 
 	keyfunc := func(t *jwt.Token) (interface{}, error) {
@@ -452,41 +493,49 @@ func verifyIDTokenAgainstJWKS(flow *ssoFlowState, conn *schemas.TrustedIssuer, r
 	}
 
 	claims := jwt.MapClaims{}
-	if _, err := jwt.NewParser(jwt.WithValidMethods(ssoAllowedAlgs), jwt.WithoutClaimsValidation()).ParseWithClaims(rawIDToken, claims, keyfunc); err != nil {
-		return nil, fmt.Errorf("signature validation failed: %w", err)
+	recordKey := func(t *jwt.Token) (interface{}, error) {
+		k, err := keyfunc(t)
+		vk.key = k
+		return k, err
 	}
+	verified, err := jwt.NewParser(jwt.WithValidMethods(ssoAllowedAlgs), jwt.WithoutClaimsValidation()).ParseWithClaims(rawIDToken, claims, recordKey)
+	if err != nil {
+		return nil, vk, fmt.Errorf("signature validation failed: %w", err)
+	}
+	vk.alg = verified.Method.Alg()
+	vk.kid, _ = verified.Header["kid"].(string)
 
 	// iss MUST equal the issuer discovered by the dispatching connection (G3).
 	iss, _ := claims["iss"].(string)
 	if strings.TrimSpace(iss) == "" || iss != flow.ExpectedIssuer {
-		return nil, fmt.Errorf("id_token iss does not match the connection issuer")
+		return nil, vk, fmt.Errorf("id_token iss does not match the connection issuer")
 	}
 	// aud MUST contain our upstream client_id.
 	if !ssoAudienceContains(claims["aud"], conn.SSOClientID) {
-		return nil, fmt.Errorf("id_token aud does not contain our client_id")
+		return nil, vk, fmt.Errorf("id_token aud does not contain our client_id")
 	}
 	// OIDC Core §3.1.3.7 step 4: when aud is multi-valued, azp MUST be present and
 	// equal our client_id (defends against a token minted for another RP that also
 	// lists us in aud).
 	if ssoAudMultiValued(claims["aud"]) {
 		if azp, _ := claims["azp"].(string); azp != conn.SSOClientID {
-			return nil, fmt.Errorf("id_token azp missing or mismatched for a multi-audience token")
+			return nil, vk, fmt.Errorf("id_token azp missing or mismatched for a multi-audience token")
 		}
 	}
 	// nonce MUST match the one we sent.
 	if n, _ := claims["nonce"].(string); n != flow.Nonce {
-		return nil, fmt.Errorf("id_token nonce mismatch")
+		return nil, vk, fmt.Errorf("id_token nonce mismatch")
 	}
 	// exp present and valid (with skew); iat not absurdly in the future.
 	now := time.Now()
 	exp, ok := ssoClaimInt64(claims, "exp")
 	if !ok || now.Unix() > exp+int64(ssoClockSkew.Seconds()) {
-		return nil, fmt.Errorf("id_token is expired or missing exp")
+		return nil, vk, fmt.Errorf("id_token is expired or missing exp")
 	}
 	if iat, ok := ssoClaimInt64(claims, "iat"); ok && iat > now.Unix()+int64(ssoClockSkew.Seconds()) {
-		return nil, fmt.Errorf("id_token iat is in the future")
+		return nil, vk, fmt.Errorf("id_token iat is in the future")
 	}
-	return claims, nil
+	return claims, vk, nil
 }
 
 // fetchSSOJWKS SSRF-hardened fetches and parses the upstream JWKS.
