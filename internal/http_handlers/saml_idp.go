@@ -771,14 +771,20 @@ func (h *httpProvider) getOrCreateCurrentSAMLKey(ctx context.Context, orgID, slu
 		return current, err
 	}
 	// The generation is shared by every waiting request, so it must not be
-	// cancelled because the request that started it went away.
-	v, err, _ := samlFirstKeyGroup.Do(orgID, func() (interface{}, error) {
+	// cancelled because the request that started it went away; each waiter
+	// still gives up when its own request is cancelled.
+	ch := samlFirstKeyGroup.DoChan(orgID, func() (interface{}, error) {
 		return h.createFirstSAMLKey(context.WithoutCancel(ctx), orgID, slug)
 	})
-	if err != nil {
-		return nil, err
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return res.Val.(*schemas.SAMLIDPKey), nil
 	}
-	return v.(*schemas.SAMLIDPKey), nil
 }
 
 // currentSAMLKey returns the org's current signing key, or nil when it has none.
@@ -813,6 +819,11 @@ func (h *httpProvider) createFirstSAMLKey(ctx context.Context, orgID, slug strin
 	priv, certPEM, err := crypto.NewSAMLSigningKeypair("Authorizer SAML IdP " + slug)
 	if err != nil {
 		return nil, err
+	}
+	// Generation takes ~150ms; an admin rotation may have added a key
+	// meanwhile. Use it rather than adding a second "current" key.
+	if current, err := h.currentSAMLKey(ctx, orgID); err != nil || current != nil {
+		return current, err
 	}
 	enc, err := crypto.EncryptAES(h.ClientSecret, priv)
 	if err != nil {
@@ -935,10 +946,15 @@ func pemCertB64(certPEM string) string {
 // publishedSAMLKeys returns the keys published in IdP metadata: current + active
 // (never retired).
 func publishedSAMLKeys(keys []*schemas.SAMLIDPKey) []*schemas.SAMLIDPKey {
+	// The signing ("current") cert is listed first: service providers that
+	// take only one certificate from metadata usually take the first, and not
+	// every storage backend returns keys newest-first.
 	out := make([]*schemas.SAMLIDPKey, 0, len(keys))
-	for _, k := range keys {
-		if k.Status == schemas.SAMLIDPKeyStatusCurrent || k.Status == schemas.SAMLIDPKeyStatusActive {
-			out = append(out, k)
+	for _, status := range []string{schemas.SAMLIDPKeyStatusCurrent, schemas.SAMLIDPKeyStatusActive} {
+		for _, k := range keys {
+			if k.Status == status {
+				out = append(out, k)
+			}
 		}
 	}
 	return out
