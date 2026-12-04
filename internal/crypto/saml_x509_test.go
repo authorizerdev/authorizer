@@ -43,3 +43,14 @@ func TestParseCertificateFromPemStr_Invalid(t *testing.T) {
 	_, err := ParseCertificateFromPemStr("not a pem")
 	assert.Error(t, err)
 }
+
+// New SAML IdP signing keys are at least 3072 bits, the RSA minimum in NSA's
+// CNSA suite. Service providers pin this key for years (the cert is valid for
+// five), so it is generated with headroom.
+func TestNewSAMLSigningKeypairIsAtLeast3072Bits(t *testing.T) {
+	privPEM, _, err := NewSAMLSigningKeypair("org")
+	require.NoError(t, err)
+	priv, err := ParseRsaPrivateKeyFromPemStr(privPEM)
+	require.NoError(t, err)
+	assert.GreaterOrEqual(t, priv.N.BitLen(), 3072)
+}
