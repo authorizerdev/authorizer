@@ -854,7 +854,7 @@ func (h *httpProvider) parseSigningKey(k *schemas.SAMLIDPKey) (*rsa.PrivateKey, 
 	}
 	if bits := priv.N.BitLen(); shouldWarnWeakSAMLKey(k.ID, bits) {
 		h.Log.Warn().Str("org_id", k.OrgID).Str("key_id", k.ID).Int("bits", bits).
-			Msg("SAML IdP signing key is below 3072 bits, the RSA minimum in NSA's CNSA suite. It keeps working. " +
+			Msg("SAML IdP signing key is below 3072 bits, the RSA minimum in NSA's CNSA 1.0 suite. It keeps working. " +
 				"To replace it, call _rotate_saml_idp_cert for this org, have each service provider re-import the IdP metadata, " +
 				"then retire the old key with _retire_saml_idp_key.")
 	}

@@ -30,7 +30,7 @@ const SAMLSigningKeyBits = 3072
 // carries no certificate. commonName is embedded as the cert subject/issuer CN
 // (e.g. "Authorizer SAML IdP <org>") purely as a human-readable label.
 func NewSAMLSigningKeypair(commonName string) (privateKeyPEM string, certPEM string, err error) {
-	// 3072 bits is the RSA minimum in NSA's CNSA suite. Service providers pin
+	// 3072 bits is the RSA minimum in NSA's CNSA 1.0 suite. Service providers pin
 	// this key for the certificate's five-year life, so it gets the headroom.
 	key, err := rsa.GenerateKey(rand.Reader, SAMLSigningKeyBits)
 	if err != nil {
