@@ -22,6 +22,7 @@ import (
 	"github.com/authorizerdev/authorizer/internal/clientmetadata"
 	"github.com/authorizerdev/authorizer/internal/config"
 	"github.com/authorizerdev/authorizer/internal/constants"
+	"github.com/authorizerdev/authorizer/internal/crypto"
 	"github.com/authorizerdev/authorizer/internal/email"
 	"github.com/authorizerdev/authorizer/internal/events"
 	"github.com/authorizerdev/authorizer/internal/grpcsrv"
@@ -561,6 +562,9 @@ func runRoot(c *cobra.Command, args []string) {
 	for _, w := range cibaStartupWarnings(&rootArgs.config) {
 		log.Warn().Msg(w)
 	}
+	for _, w := range jwtKeyStrengthWarnings(&rootArgs.config) {
+		log.Warn().Msg(w)
+	}
 
 	// Initialize prometheus metrics
 	metrics.Init()
@@ -1014,6 +1018,65 @@ func validateCIBAConfig(cfg *config.Config) error {
 		}
 	}
 	return nil
+}
+
+// jwtKeyStrengthWarnings returns one warning per JWT key that still works but
+// is below current guidance: RSA under 2048 bits (NIST SP 800-131A), RSA under
+// 3072 bits or ES256 (NSA's CNSA suite asks for RSA-3072 or P-384). Nothing is
+// refused. A key that does not parse is skipped: it fails when a token is
+// first signed or verified, which this check does not change.
+func jwtKeyStrengthWarnings(cfg *config.Config) []string {
+	const primaryAdvice = " To rotate without downtime: add the new key as --jwt-secondary-* and restart; then make it the primary (--jwt-type, --jwt-private-key, --jwt-public-key) with the current key as --jwt-secondary-* and restart; remove the secondary once the longest token lifetime has passed."
+	const secondaryAdvice = " The secondary key only verifies tokens issued before the rotation: remove --jwt-secondary-* once the longest token lifetime has passed."
+
+	var warnings []string
+	// firstPEM is the key the size is read from: the signing (private) key for
+	// the primary, the verifying (public) key for the secondary.
+	check := func(flag, alg, firstPEM, otherPEM, advice string) {
+		var msg string
+		switch {
+		case crypto.IsRSA(alg):
+			bits := rsaKeyBits(firstPEM)
+			if bits == 0 {
+				bits = rsaKeyBits(otherPEM)
+			}
+			switch {
+			case bits == 0:
+				return
+			case bits < 2048:
+				msg = fmt.Sprintf("%s %s: the RSA key is %d bits, below the 2048-bit minimum in NIST SP 800-131A. It still works. Generate a key of 3072 bits or more.", flag, alg, bits)
+			case bits < 3072:
+				msg = fmt.Sprintf("%s %s: the RSA key is %d bits, below the 3072-bit minimum in NSA's CNSA suite. It still works. Generate a key of 3072 bits or more.", flag, alg, bits)
+			default:
+				return
+			}
+		case alg == "ES256":
+			msg = flag + " ES256: P-256 is below the P-384 minimum in NSA's CNSA suite. It still works. Prefer ES384, or RS256 with a key of 3072 bits or more."
+		default:
+			return
+		}
+		warnings = append(warnings, msg+advice)
+	}
+	check("--jwt-type", cfg.JWTType, cfg.JWTPrivateKey, cfg.JWTPublicKey, primaryAdvice)
+	if cfg.JWTSecondaryType != "" {
+		check("--jwt-secondary-type", cfg.JWTSecondaryType, cfg.JWTSecondaryPublicKey, cfg.JWTSecondaryPrivateKey, secondaryAdvice)
+	}
+	return warnings
+}
+
+// rsaKeyBits returns the modulus size of a PEM RSA private or public key, or 0
+// when pemStr is not one.
+func rsaKeyBits(pemStr string) int {
+	if pemStr == "" {
+		return 0
+	}
+	if priv, err := crypto.ParseRsaPrivateKeyFromPemStr(pemStr); err == nil {
+		return priv.N.BitLen()
+	}
+	if pub, err := crypto.ParseRsaPublicKeyFromPemStr(pemStr); err == nil {
+		return pub.N.BitLen()
+	}
+	return 0
 }
 
 // cibaStartupWarnings returns the CIBA misconfigurations that do not stop the
