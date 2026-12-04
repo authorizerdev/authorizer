@@ -8,7 +8,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"golang.org/x/crypto/bcrypt"
 
 	"github.com/authorizerdev/authorizer/internal/asyncutil"
 	"github.com/authorizerdev/authorizer/internal/audit"
@@ -24,11 +23,6 @@ import (
 	"github.com/authorizerdev/authorizer/internal/utils"
 	"github.com/authorizerdev/authorizer/internal/validators"
 )
-
-// dummyHash is a precomputed bcrypt hash used to equalise the response time
-// of the "user exists" path with the "new signup" path, preventing account
-// enumeration via timing.
-var dummyHash, _ = bcrypt.GenerateFromPassword([]byte("dummy-password-for-timing"), bcrypt.DefaultCost)
 
 // SignUp registers a new user. Public — no authentication required.
 //
@@ -89,6 +83,36 @@ func (p *provider) SignUp(ctx context.Context, meta RequestMetadata, params *mod
 		return nil, nil, InvalidArgument("invalid phone number")
 	}
 	// find user with email / phone number
+	// Validate the requested roles before looking the address up: a registered
+	// address and a new one must get the same answer, so nothing that rejects
+	// a request may run only for one of them.
+	inputRoles := params.Roles
+	if len(inputRoles) > 0 {
+		// check if roles exists
+		roles := p.Config.Roles
+		if !validators.IsValidRoles(inputRoles, roles) {
+			log.Debug().Strs("roles", params.Roles).Msg("Invalid roles")
+			return nil, nil, InvalidArgument("invalid roles")
+		}
+		// Explicit protected-role rejection, not just reliance on Roles/
+		// ProtectedRoles staying disjoint (http_handlers/oauth_callback.go
+		// already defends this way; self-registration via signup must too).
+		for _, r := range inputRoles {
+			if utils.StringSliceContains(p.Config.ProtectedRoles, r) {
+				log.Debug().Strs("roles", params.Roles).Msg("Invalid roles: protected role requested")
+				return nil, nil, InvalidArgument("invalid roles")
+			}
+		}
+	} else {
+		inputRoles = p.Config.DefaultRoles
+	}
+	// The redirect URI is used only for the verification email, so it is
+	// checked only when one is sent.
+	if params.RedirectURI != nil && isEmailSignup && p.Config.EnableEmailVerification && p.Config.IsEmailServiceEnabled &&
+		!validators.IsValidRedirectURI(*params.RedirectURI, p.Config.AllowedOrigins, meta.HostURL) {
+		log.Debug().Msg("Invalid redirect URI")
+		return nil, nil, InvalidArgument("invalid redirect URI")
+	}
 	if isEmailSignup {
 		existingUser, err := p.StorageProvider.GetUserByEmail(ctx, email)
 		if err != nil {
@@ -96,7 +120,7 @@ func (p *provider) SignUp(ctx context.Context, meta RequestMetadata, params *mod
 		}
 		if existingUser != nil && (existingUser.EmailVerifiedAt != nil || existingUser.ID != "") {
 			log.Debug().Msg("Email is already signed up.")
-			_ = bcrypt.CompareHashAndPassword(dummyHash, []byte("timing-equalization"))
+			performDecoyPasswordCheck("timing-equalization")
 			// Timing was already equalised above, but the RESPONSE still
 			// differed — a distinct error for a taken address versus
 			// "check your inbox" for a free one is a plain account-existence
@@ -122,31 +146,11 @@ func (p *provider) SignUp(ctx context.Context, meta RequestMetadata, params *mod
 		}
 		if existingUser != nil && (existingUser.PhoneNumberVerifiedAt != nil || existingUser.ID != "") {
 			log.Debug().Msg("Phone number is already signed up.")
-			_ = bcrypt.CompareHashAndPassword(dummyHash, []byte("timing-equalization"))
+			performDecoyPasswordCheck("timing-equalization")
 			return nil, nil, InvalidArgument("signup failed. please check your credentials or try a different method")
 		}
 	}
 
-	inputRoles := params.Roles
-	if len(inputRoles) > 0 {
-		// check if roles exists
-		roles := p.Config.Roles
-		if !validators.IsValidRoles(inputRoles, roles) {
-			log.Debug().Strs("roles", params.Roles).Msg("Invalid roles")
-			return nil, nil, InvalidArgument("invalid roles")
-		}
-		// Explicit protected-role rejection, not just reliance on Roles/
-		// ProtectedRoles staying disjoint (http_handlers/oauth_callback.go
-		// already defends this way; self-registration via signup must too).
-		for _, r := range inputRoles {
-			if utils.StringSliceContains(p.Config.ProtectedRoles, r) {
-				log.Debug().Strs("roles", params.Roles).Msg("Invalid roles: protected role requested")
-				return nil, nil, InvalidArgument("invalid roles")
-			}
-		}
-	} else {
-		inputRoles = p.Config.DefaultRoles
-	}
 	user := &schemas.User{}
 	user.Roles = strings.Join(inputRoles, ",")
 	password, _ := crypto.EncryptPassword(params.Password)
@@ -283,11 +287,7 @@ func (p *provider) SignUp(ctx context.Context, meta RequestMetadata, params *mod
 		verificationType := constants.VerificationTypeBasicAuthSignup
 		redirectURL := hostname + "/app"
 		if params.RedirectURI != nil {
-			redirectURL = *params.RedirectURI
-			if !validators.IsValidRedirectURI(redirectURL, p.Config.AllowedOrigins, hostname) {
-				log.Debug().Msg("Invalid redirect URI")
-				return nil, nil, InvalidArgument("invalid redirect URI")
-			}
+			redirectURL = *params.RedirectURI // validated before the user was created
 		}
 		verificationToken, err := p.TokenProvider.CreateVerificationToken(&token.AuthTokenConfig{
 			Nonce:       nonceHash,
