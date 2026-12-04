@@ -175,3 +175,40 @@ func TestLoginAndSignupSpendEqualBcryptWork(t *testing.T) {
 		})
 	}
 }
+
+// With email verification on, signup answers a registered email exactly as it
+// answers a new one. Input checks that do not depend on the account, such as
+// the requested roles and redirect URI, must therefore run first: checked
+// after the existence lookup, they were reported only for a new email, while
+// a registered one got "verification email sent", revealing which was which.
+// The redirect URI was even checked after the new user row was written.
+func TestSignupRejectsBadInputBeforeCheckingTheAddress(t *testing.T) {
+	now := time.Now().Unix()
+	existing := &schemas.User{ID: "u1", Email: refs.NewStringRef("taken@authorizer.dev"), EmailVerifiedAt: &now}
+	st := &hashCostStorage{byEmail: map[string]*schemas.User{*existing.Email: existing}}
+	cfg := inviteConfig()
+	cfg.EnableSignup = true
+	cfg.EnableEmailVerification = true
+	cfg.Roles = []string{"user"}
+	p := newInviteProvider(cfg, st, inviteToken{})
+
+	cfg.AllowedOrigins = []string{"https://app.authorizer.dev"}
+	for _, email := range []string{"taken@authorizer.dev", "new@authorizer.dev"} {
+		res, _, err := p.SignUp(context.Background(), inviteMeta(), &model.SignUpRequest{
+			Email: refs.NewStringRef(email), Password: "Password@123", ConfirmPassword: "Password@123",
+			Roles: []string{"does-not-exist"},
+		})
+		assert.Nil(t, res, email)
+		requireKind(t, err, KindInvalidArgument)
+		assert.Contains(t, err.Error(), "invalid roles", email)
+
+		res, _, err = p.SignUp(context.Background(), inviteMeta(), &model.SignUpRequest{
+			Email: refs.NewStringRef(email), Password: "Password@123", ConfirmPassword: "Password@123",
+			RedirectURI: refs.NewStringRef("https://elsewhere.example/cb"),
+		})
+		assert.Nil(t, res, email)
+		requireKind(t, err, KindInvalidArgument)
+		assert.Contains(t, err.Error(), "invalid redirect URI", email)
+	}
+	assert.Zero(t, st.addUserCalls, "a rejected signup writes no user")
+}
