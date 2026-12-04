@@ -52,6 +52,17 @@ func TestLeftMostHalfHash(t *testing.T) {
 		})
 	}
 
+	t.Run("OpenID token hash guide vectors, ML-DSA uses SHAKE256", func(t *testing.T) {
+		t.Parallel()
+		// OpenID Connect Token Hash Algorithm Implementer's Guide 1.0, Table 2:
+		// ML-DSA-44/65/87 hash with SHAKE256 (64 bytes) and take the left half.
+		const access = "YmJiZTAwYmYtMzgyOC00NzhkLTkyOTItNjJjNDM3MGYzOWIy9sFhvH8K_x8UIHj1osisS57f5DduL"
+		assert.Equal(t, "xsZZrUssMXjL3FBlzoSh2g", leftMostHalfHash(access, "RS256"))
+		for _, alg := range []string{"ML-DSA-44", "ML-DSA-65", "ML-DSA-87"} {
+			assert.Equal(t, "sB_U72jyb0WgtX8TsVoqJnm6CD295W9gfSDRxkilB3I", leftMostHalfHash(access, alg), alg)
+		}
+	})
+
 	t.Run("the 384 and 512 families are actually distinct from SHA-256", func(t *testing.T) {
 		t.Parallel()
 		// Guards the regression directly: before the fix all three were equal,

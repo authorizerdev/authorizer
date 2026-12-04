@@ -272,11 +272,11 @@ func init() {
 	f.StringSliceVar(&rootArgs.config.TrustedProxies, "trusted-proxies", nil, "Comma-separated CIDRs (or bare IPs) of trusted reverse proxies. Forwarded headers (X-Forwarded-For, X-Real-Ip) are honoured ONLY from these networks and decide the client IP used for rate limiting, the admin-secret lockout, and audit logs. List EVERY hop (CDN and load balancer both) or the client IP resolves to the outermost unlisted proxy. Empty (default) trusts no proxies and uses the connection peer address.")
 
 	// JWT flags
-	f.StringVar(&rootArgs.config.JWTType, "jwt-type", "", "Type of JWT to use")
+	f.StringVar(&rootArgs.config.JWTType, "jwt-type", "", "JWT signing algorithm: HS256, HS384, HS512, RS256, RS384, RS512, ES256, ES384, ES512, or the post-quantum ML-DSA-44, ML-DSA-65, ML-DSA-87 (RFC 9964; relying parties must support it)")
 	f.StringVar(&rootArgs.config.JWTSecret, "jwt-secret", "", "Secret for the JWT")
 	f.StringVar(&rootArgs.config.EncryptionKey, "encryption-key", "", "Key used to encrypt secrets at rest (TOTP seeds). Defaults to --jwt-secret for backwards compatibility; set a distinct value before rotating --jwt-secret, otherwise rotation locks out every enrolled TOTP user")
-	f.StringVar(&rootArgs.config.JWTPrivateKey, "jwt-private-key", "", "Private key for the JWT")
-	f.StringVar(&rootArgs.config.JWTPublicKey, "jwt-public-key", "", "Public key for the JWT")
+	f.StringVar(&rootArgs.config.JWTPrivateKey, "jwt-private-key", "", "Private key for the JWT (PEM). For ML-DSA: PKCS#8 in seed-only form, e.g. openssl genpkey -algorithm ML-DSA-65 -provparam ml-dsa.output_formats=seed-only")
+	f.StringVar(&rootArgs.config.JWTPublicKey, "jwt-public-key", "", "Public key for the JWT (PEM, PKIX \"PUBLIC KEY\" for ML-DSA)")
 	// JWT secondary key flags (for manual key rotation)
 	f.StringVar(&rootArgs.config.JWTSecondaryType, "jwt-secondary-type", "", "Algorithm of the optional secondary JWT key used for manual rotation. When set, JWKS publishes both keys and token validation accepts either. New tokens are always signed with the primary (--jwt-type) key.")
 	f.StringVar(&rootArgs.config.JWTSecondarySecret, "jwt-secondary-secret", "", "Secret for the secondary JWT key (HMAC only; never exposed via JWKS)")

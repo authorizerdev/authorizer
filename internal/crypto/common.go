@@ -2,6 +2,7 @@ package crypto
 
 import (
 	stdcrypto "crypto"
+	"crypto/mldsa"
 	"crypto/x509"
 	"encoding/base64"
 
@@ -16,6 +17,9 @@ import (
 // Signing (token.signJWTToken) and publishing (JWKsHandler) both use it, so
 // the token header and the JWKS entry always agree.
 func KeyID(publicKey any) (string, error) {
+	if pk, ok := publicKey.(*mldsa.PublicKey); ok {
+		return mldsaThumbprint(pk), nil
+	}
 	thumbprint, err := (&jose.JSONWebKey{Key: publicKey}).Thumbprint(stdcrypto.SHA256)
 	if err != nil {
 		return "", err
@@ -25,6 +29,10 @@ func KeyID(publicKey any) (string, error) {
 
 // GetPubJWK returns JWK for given keys
 func GetPubJWK(algo, keyID string, publicKey interface{}) (string, error) {
+	if pk, ok := publicKey.(*mldsa.PublicKey); ok {
+		// go-jose has no AKP key type.
+		return mldsaPubJWK(algo, keyID, pk)
+	}
 	jwk := &jose.JSONWebKeySet{
 		Keys: []jose.JSONWebKey{
 			{

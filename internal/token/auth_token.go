@@ -2,6 +2,7 @@ package token
 
 import (
 	"crypto/sha256"
+	"crypto/sha3"
 	"crypto/sha512"
 	"encoding/base64"
 	"encoding/json"
@@ -1121,6 +1122,10 @@ func (p *provider) runCustomAccessTokenScript(userBytes []byte, customClaims jwt
 func leftMostHalfHash(value, jwtType string) string {
 	var digest []byte
 	switch {
+	case crypto.IsMLDSA(jwtType):
+		// OpenID Connect Token Hash Algorithm Implementer's Guide 1.0:
+		// ML-DSA-44/65/87 use SHAKE256 with a 512-bit output.
+		digest = sha3.SumSHAKE256([]byte(value), 64)
 	case strings.HasSuffix(jwtType, "384"):
 		sum := sha512.Sum384([]byte(value))
 		digest = sum[:]

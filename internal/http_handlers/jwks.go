@@ -30,6 +30,12 @@ func generateJWKFromKey(algo, jwtPublicKey string) (string, error) {
 			return "", err
 		}
 		publicKey = key
+	case crypto.IsMLDSA(algo):
+		key, err := crypto.ParseMLDSAPublicKeyFromPemStr(algo, jwtPublicKey)
+		if err != nil {
+			return "", err
+		}
+		publicKey = key
 	default:
 		// HMAC keys must never be exposed via JWKS.
 		return "", nil
