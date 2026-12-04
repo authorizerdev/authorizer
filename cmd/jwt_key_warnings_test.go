@@ -77,6 +77,19 @@ func TestJWTKeyStrengthWarnings(t *testing.T) {
 			JWTType: "RS256", JWTPrivateKey: p3072, JWTPublicKey: pub3072,
 			JWTSecondaryType: "ES256", JWTSecondaryPublicKey: pubES256,
 		}, []string{"--jwt-secondary-type ES256", secondaryAdvice}, []string{"ES384 or ES512"}},
+		// Each slot is judged as the server uses it: the primary signs with
+		// --jwt-private-key, the secondary verifies with --jwt-secondary-public-key.
+		// A key of the wrong kind there never works, so it must not be called working.
+		{"RSA public key in the signing-key slot", config.Config{JWTType: "RS256", JWTPrivateKey: pub2048, JWTPublicKey: pub2048}, nil, nil},
+		{"ES256 public key in the signing-key slot", config.Config{JWTType: "ES256", JWTPrivateKey: pubES256, JWTPublicKey: pubES256}, nil, nil},
+		{"RSA private key in the secondary public-key slot", config.Config{
+			JWTType: "RS256", JWTPrivateKey: p3072, JWTPublicKey: pub3072,
+			JWTSecondaryType: "RS256", JWTSecondaryPublicKey: p2048,
+		}, nil, nil},
+		{"ES256 private key in the secondary public-key slot", config.Config{
+			JWTType: "RS256", JWTPrivateKey: p3072, JWTPublicKey: pub3072,
+			JWTSecondaryType: "ES256", JWTSecondaryPublicKey: pES256,
+		}, nil, nil},
 		{"ES256 secondary with no keys", config.Config{
 			JWTType: "RS256", JWTPrivateKey: p3072, JWTPublicKey: pub3072, JWTSecondaryType: "ES256",
 		}, nil, nil},

@@ -1038,12 +1038,12 @@ func jwtKeyStrengthWarnings(cfg *config.Config) []string {
 		var msg string
 		switch {
 		case crypto.IsRSA(alg):
-			bits := rsaKeyBits(keyPEM)
+			bits := rsaKeyBits(keyPEM, primary)
 			switch {
 			case bits == 0:
 				return
 			case bits < 1024:
-				msg = fmt.Sprintf("%s %s: the RSA key is %d bits. Go refuses RSA keys under 1024 bits, so tokens cannot be signed or verified with it.", flag, alg, bits)
+				msg = fmt.Sprintf("%s %s: the RSA key is %d bits. Go refuses RSA keys under 1024 bits by default, so tokens cannot be signed or verified with it.", flag, alg, bits)
 			case bits < 2048:
 				msg = fmt.Sprintf("%s %s: the RSA key is %d bits, below the 2048-bit minimum in NIST SP 800-131A. It still works.", flag, alg, bits)
 			case bits < 3072:
@@ -1055,7 +1055,7 @@ func jwtKeyStrengthWarnings(cfg *config.Config) []string {
 				msg += " Use an RSA key of 3072 bits or more."
 			}
 		case alg == "ES256":
-			if ecKeyBits(keyPEM) != 256 {
+			if ecKeyBits(keyPEM, primary) != 256 {
 				return
 			}
 			msg = flag + " ES256: P-256 is below the P-384 minimum in NSA's CNSA 1.0 suite. It still works."
@@ -1079,14 +1079,19 @@ func jwtKeyStrengthWarnings(cfg *config.Config) []string {
 	return warnings
 }
 
-// rsaKeyBits returns the modulus size of a PEM RSA private or public key, or 0
-// when pemStr is not one.
-func rsaKeyBits(pemStr string) int {
+// rsaKeyBits returns the modulus size of a PEM RSA key, parsed the way the
+// server uses it: as a private key when private (the signing key), otherwise
+// as a public key. It returns 0 when pemStr is not that kind of key, which the
+// server cannot use there either.
+func rsaKeyBits(pemStr string, private bool) int {
 	if pemStr == "" {
 		return 0
 	}
-	if priv, err := crypto.ParseRsaPrivateKeyFromPemStr(pemStr); err == nil {
-		return priv.N.BitLen()
+	if private {
+		if priv, err := crypto.ParseRsaPrivateKeyFromPemStr(pemStr); err == nil {
+			return priv.N.BitLen()
+		}
+		return 0
 	}
 	if pub, err := crypto.ParseRsaPublicKeyFromPemStr(pemStr); err == nil {
 		return pub.N.BitLen()
@@ -1094,14 +1099,17 @@ func rsaKeyBits(pemStr string) int {
 	return 0
 }
 
-// ecKeyBits returns the curve size of a PEM ECDSA private or public key, or 0
-// when pemStr is not one.
-func ecKeyBits(pemStr string) int {
+// ecKeyBits returns the curve size of a PEM ECDSA key, parsed as rsaKeyBits
+// parses RSA keys, or 0 when pemStr is not that kind of key.
+func ecKeyBits(pemStr string, private bool) int {
 	if pemStr == "" {
 		return 0
 	}
-	if priv, err := crypto.ParseEcdsaPrivateKeyFromPemStr(pemStr); err == nil {
-		return priv.Curve.Params().BitSize
+	if private {
+		if priv, err := crypto.ParseEcdsaPrivateKeyFromPemStr(pemStr); err == nil {
+			return priv.Curve.Params().BitSize
+		}
+		return 0
 	}
 	if pub, err := crypto.ParseEcdsaPublicKeyFromPemStr(pemStr); err == nil {
 		return pub.Curve.Params().BitSize
