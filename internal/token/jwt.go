@@ -68,6 +68,15 @@ func (p *provider) signJWTTokenRaw(jwtclaims jwt.MapClaims, typ string) (string,
 			return "", err
 		}
 		return t.SignedString(key)
+	case signingMethodMLDSA44, signingMethodMLDSA65, signingMethodMLDSA87:
+		key, err := crypto.ParseMLDSAPrivateKeyFromPemStr(p.config.JWTType, p.config.JWTPrivateKey)
+		if err != nil {
+			return "", err
+		}
+		if err := setKeyID(t, key.PublicKey()); err != nil {
+			return "", err
+		}
+		return t.SignedString(key)
 	default:
 		return "", errors.New("unsupported signing method")
 	}
@@ -121,6 +130,17 @@ func (p *provider) parseJWTWithKeyUsing(parser *jwt.Parser, token, algo, secret,
 				return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
 			}
 			key, err := crypto.ParseEcdsaPublicKeyFromPemStr(publicKey)
+			if err != nil {
+				return nil, err
+			}
+			return key, nil
+		})
+	case signingMethodMLDSA44, signingMethodMLDSA65, signingMethodMLDSA87:
+		_, err = parser.ParseWithClaims(token, &claims, func(t *jwt.Token) (interface{}, error) {
+			if t.Method.Alg() != signingMethod.Alg() {
+				return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
+			}
+			key, err := crypto.ParseMLDSAPublicKeyFromPemStr(algo, publicKey)
 			if err != nil {
 				return nil, err
 			}
