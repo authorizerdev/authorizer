@@ -42,6 +42,20 @@ func (p *provider) UpdateProfile(ctx context.Context, meta RequestMetadata, para
 		return nil, nil, Unauthenticated("unauthorized")
 	}
 
+	// A delegated caller (RFC 8693: an agent acting for the user) may edit
+	// descriptive profile fields only. Password, email, phone number and MFA are
+	// credentials or recovery channels: an agent able to set a first password,
+	// redirect the email/phone used by forgot_password, or switch MFA off turns
+	// a short-lived, scope-limited delegation into a permanent first-party login
+	// as the user (GHSA-x74r-v2fv-4cg6). Checked here, not in the scope table,
+	// so GraphQL, gRPC and REST all hit the same refusal.
+	if strings.TrimSpace(tokenData.ActorID) != "" &&
+		(params.OldPassword != nil || params.NewPassword != nil || params.ConfirmNewPassword != nil ||
+			params.Email != nil || params.PhoneNumber != nil || params.IsMultiFactorAuthEnabled != nil) {
+		log.Debug().Str("actor_id", tokenData.ActorID).Msg("delegated caller attempted a credential change")
+		return nil, nil, PermissionDenied("a delegated token may not change password, email, phone number or multi-factor authentication")
+	}
+
 	// validate if all params are not empty
 	if params.GivenName == nil && params.FamilyName == nil && params.Picture == nil && params.MiddleName == nil && params.Nickname == nil && params.OldPassword == nil && params.Email == nil && params.Birthdate == nil && params.Gender == nil && params.PhoneNumber == nil && params.NewPassword == nil && params.ConfirmNewPassword == nil && params.IsMultiFactorAuthEnabled == nil && params.AppData == nil {
 		log.Debug().Msg("All params are empty")
