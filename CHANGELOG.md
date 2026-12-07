@@ -5,6 +5,48 @@ All notable changes to Authorizer will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.1] - 2026-12-07
+
+Adds opt-in post-quantum JWT signing with ML-DSA (RFC 9964), start-up and
+runtime warnings for signing keys below current NSA/NIST guidance, and
+3072-bit SAML IdP keys. Also fixes three security advisories, two of them
+high severity: an authorization code that a login in another browser could
+hand to an attacker, and token forgery with an HMAC secondary key that has no
+secret. Nothing is refused that worked before, apart from the security fixes;
+read the Upgrade notes if you run a custom login UI or delegated agents.
+
+### Security
+
+- **A login in another browser could activate an authorization code the attacker already held** ([GHSA-pfmh-jvpm-mfww](https://github.com/authorizerdev/authorizer/security/advisories/GHSA-pfmh-jvpm-mfww), high). `/authorize` returns its pre-generated code to the caller in the login-UI URL, and every way back from the login detour accepts a caller-supplied `state`: social login (`/oauth_login` → `/oauth_callback`), and the `login`, `signup`, `session`, verify-OTP and passkey paths. An attacker could start `/authorize` with their own PKCE values, send a victim a link carrying that `state`, and after the victim's ordinary sign-in redeem the code for the victim's tokens. Exact `--redirect-uris` did not prevent it, because the attacker never needed the redirect. Every path now issues the pending code only to the browser that started `/authorize`, identified by its authorize-binding cookie, as `/verify_email` already did. A sign-in from any other browser still succeeds, but issues no code. Affected 1.1.28 through 2.5.0. Found by `@adityasunny06help-coder`.
+- **Token forgery when an HMAC secondary JWT key has no secret** ([GHSA-cmgr-fmjj-8w7m](https://github.com/authorizerdev/authorizer/security/advisories/GHSA-cmgr-fmjj-8w7m), high). With an HMAC `--jwt-secondary-type` and no `--jwt-secondary-secret`, signatures for that key were verified with an empty secret, which anyone can sign with. Forged tokens were accepted where no server-side record is also checked: `validate_jwt_token` with `id_token`, `id_token_hint` on `/authorize`, `/logout` and CIBA, and RFC 8693 subject and actor tokens. Access and refresh tokens, and third parties verifying from the JWKS, were not affected. Verification now refuses an empty HMAC key, and an HMAC secondary without a secret is logged and ignored at start-up. Affected 2.2.1-rc.2 through 2.5.0. Found in an internal review.
+- **A delegated agent token could change the user's credentials** ([GHSA-x74r-v2fv-4cg6](https://github.com/authorizerdev/authorizer/security/advisories/GHSA-x74r-v2fv-4cg6), medium). An RFC 8693 delegated token carrying `authorizer:profile:write` could call `update_profile` to set a first password on a passwordless account, turn MFA off, or change the email or phone number used for recovery. The agent could then sign in as the user, so a 5-minute, scope-limited delegation became a permanent takeover. `update_profile` now refuses password, email, phone number and MFA changes from a delegated caller with `PERMISSION_DENIED` on GraphQL, gRPC, REST and MCP. Descriptive fields stay editable. Affected 2.4.0-rc.15 through 2.5.0, only where an operator granted `authorizer:profile:write` to an agent. Reported by `@HotWater-015`.
+- **Login timing revealed which accounts exist** ([#965](https://github.com/authorizerdev/authorizer/pull/965), moderate). Since 2.4.0 passwords are hashed at bcrypt cost 12, but the decoy check for unknown accounts stayed at cost 10, so an unknown account answered about 4x faster. Unknown accounts, accounts with pre-2.4.0 cost-10 hashes and current accounts now take the same time (about 190 ms each in our measurements). Stored hashes are not changed.
+- **Concurrent first requests created several SAML IdP signing keys for one organization** ([#966](https://github.com/authorizerdev/authorizer/pull/966)). The unauthenticated `/saml/idp/<slug>/metadata` endpoint creates an organization's first key; 8 concurrent first requests created 8 keys. Creation now runs once per organization within a process. Across replicas the newest current key signs, deterministically.
+
+### Added
+
+- **Post-quantum JWT signing with ML-DSA** ([#969](https://github.com/authorizerdev/authorizer/pull/969)). `--jwt-type` and `--jwt-secondary-type` accept `ML-DSA-44`, `ML-DSA-65` and `ML-DSA-87` (FIPS 204, as the JOSE algorithms of [RFC 9964](https://www.rfc-editor.org/rfc/rfc9964)). Keys are a PKCS#8 seed-only private key and a PKIX public key, checked at start-up. The JWKS publishes them as `kty: AKP`, and discovery lists the algorithm. Defaults and every existing algorithm are unchanged. Guide: [Post-quantum signing (ML-DSA)](https://docs.authorizer.dev/core/server-config#post-quantum-signing-ml-dsa).
+- **Start-up warnings for weak JWT signing keys** ([#967](https://github.com/authorizerdev/authorizer/pull/967)). One warning per key: RSA under 2048 bits (NIST SP 800-131A), RSA under 3072 bits and ES256 (NSA CNSA 1.0), with the zero-downtime rotation steps. Nothing is refused. `make dev` now uses a 3072-bit dev key.
+- **Warnings for weak keys used by outside parties** ([#968](https://github.com/authorizerdev/authorizer/pull/968)). Client assertions from trusted issuers and ID tokens from SSO connections signed with RSA under 3072 bits or P-256 are still accepted, but counted in `authorizer_weak_signature_verifications_total{surface,alg}` and logged once per issuer or connection.
+
+### Changed
+
+- **New SAML IdP signing keys are RSA-3072** ([#966](https://github.com/authorizerdev/authorizer/pull/966)), for the first key and every `_rotate_saml_idp_cert`. Existing 2048-bit keys keep signing, with a one-time warning that gives the rotation steps ([Signing key rotation](https://docs.authorizer.dev/enterprise/saml-idp#signing-key-rotation)).
+
+### Fixed
+
+- The reserved OAuth client is no longer seeded when `--client-secret` is empty, instead of storing a hash of the empty string ([#963](https://github.com/authorizerdev/authorizer/pull/963)).
+- README: Weeny Cloud and Simafri one-click deployment options ([#964](https://github.com/authorizerdev/authorizer/pull/964), [#952](https://github.com/authorizerdev/authorizer/pull/952)).
+
+### Upgrade notes
+
+- **Custom login UIs and API clients completing an `/authorize` detour** receive the authorization code only when the request comes from the browser that started `/authorize` (it carries the authorize-binding cookie). The built-in `/app` login page is unaffected. A UI on another site, or a gRPC/REST client finishing the detour, now signs the user in without a code; send the user back through `/authorize` instead. Only the most recent `/authorize` request per browser can complete this way.
+- **Delegated agents** can no longer change a user's password, email, phone number or MFA setting through `update_profile`, even with `authorizer:profile:write`. Those changes need the user's own token.
+- **HMAC secondary key without a secret:** set `--jwt-secondary-secret` to the old secret, or remove `--jwt-secondary-type`. Until then the secondary key is ignored, and tokens signed with it are refused.
+- **Failed logins cost more CPU.** Logins for unknown accounts now do the same bcrypt work as real ones (about 4x the previous cost); size rate limits and CPU with that in mind.
+- **ML-DSA tokens are larger** (about 3.8–6.8 KB), and ML-DSA as `--jwt-type` is refused with `--database-type=dynamodb`, whose index keys are capped at 2048 bytes. Check proxy header limits before switching; see [Post-quantum signing (ML-DSA)](https://docs.authorizer.dev/core/server-config#post-quantum-signing-ml-dsa).
+- **Weak-key warnings** at start-up and from trusted issuers or SSO connections are informational; no key is refused. See [Signing key strength](https://docs.authorizer.dev/core/security#signing-key-strength).
+
 ## [2.5.0] - 2026-12-01
 
 Adds human approval for agent actions: an AI agent can ask a user to approve
