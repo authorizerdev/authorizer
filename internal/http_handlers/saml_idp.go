@@ -37,15 +37,19 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
+	"fmt"
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/crewjam/saml"
 	"github.com/gin-gonic/gin"
 	"github.com/rs/zerolog"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/authorizerdev/authorizer/internal/audit"
 	"github.com/authorizerdev/authorizer/internal/constants"
@@ -756,9 +760,53 @@ func (h *httpProvider) buildIdentityProvider(c *gin.Context, orgID, slug string)
 	}, nil
 }
 
+// samlFirstKeyGroup collapses concurrent first-key creation for one org into a
+// single key generation. The metadata endpoint is unauthenticated, so without
+// it a burst of requests for a key-less org would each generate (and store) an
+// RSA key, an easy way to spend the server's CPU.
+var samlFirstKeyGroup singleflight.Group
+
+// samlFirstKeyTimeout bounds a shared first-key creation. It runs without the
+// request's cancellation, so a hung store would otherwise hold the org's
+// creation slot, and every request that joins it, forever.
+var samlFirstKeyTimeout = 30 * time.Second
+
 // getOrCreateCurrentSAMLKey returns the org's current signing key, lazily
 // generating the first keypair when none exists yet.
 func (h *httpProvider) getOrCreateCurrentSAMLKey(ctx context.Context, orgID, slug string) (*schemas.SAMLIDPKey, error) {
+	if current, err := h.currentSAMLKey(ctx, orgID); err != nil || current != nil {
+		return current, err
+	}
+	// The generation is shared by every waiting request, so it must not be
+	// cancelled because the request that started it went away; each waiter
+	// still gives up when its own request is cancelled.
+	ch := samlFirstKeyGroup.DoChan(orgID, func() (key interface{}, err error) {
+		// singleflight re-raises a panic in this function in a new goroutine
+		// whenever a DoChan caller is waiting, where no recover (gin's
+		// included) can catch it and the process dies. Return it as an error.
+		defer func() {
+			if r := recover(); r != nil {
+				h.Log.Error().Str("org_id", orgID).Interface("panic", r).Msg("panic while creating the first SAML IdP key")
+				key, err = nil, fmt.Errorf("creating the first SAML IdP key: panic: %v", r)
+			}
+		}()
+		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), samlFirstKeyTimeout)
+		defer cancel()
+		return h.createFirstSAMLKey(sctx, orgID, slug)
+	})
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return res.Val.(*schemas.SAMLIDPKey), nil
+	}
+}
+
+// currentSAMLKey returns the org's current signing key, or nil when it has none.
+func (h *httpProvider) currentSAMLKey(ctx context.Context, orgID string) (*schemas.SAMLIDPKey, error) {
 	keys, err := h.StorageProvider.ListSAMLIDPKeys(ctx, orgID)
 	if err != nil {
 		return nil, err
@@ -768,20 +816,42 @@ func (h *httpProvider) getOrCreateCurrentSAMLKey(ctx context.Context, orgID, slu
 	// two current keys behind.
 	var current *schemas.SAMLIDPKey
 	for _, k := range keys {
-		if k.Status == schemas.SAMLIDPKeyStatusCurrent && (current == nil || k.CreatedAt > current.CreatedAt) {
+		if k.Status == schemas.SAMLIDPKeyStatusCurrent && (current == nil || newerSAMLKey(k, current)) {
 			current = k
 		}
 	}
-	if current != nil {
-		return current, nil
+	return current, nil
+}
+
+// newerSAMLKey orders keys newest first. CreatedAt is in seconds, so keys
+// created at the same moment (two replicas racing) tie; the ID breaks the tie
+// the same way on every call and every backend.
+func newerSAMLKey(a, b *schemas.SAMLIDPKey) bool {
+	if a.CreatedAt != b.CreatedAt {
+		return a.CreatedAt > b.CreatedAt
 	}
-	// ponytail: two concurrent first-hits on a key-less org could both insert a
-	// "current" key (no cross-DB unique index). Harmless — both are legitimate
-	// org certs and the selection above is deterministic. Add a partial unique
-	// index on (org_id) where status='current' if this ever matters.
+	return a.ID > b.ID
+}
+
+// createFirstSAMLKey generates and stores an org's first signing key, unless a
+// request that finished just before this one already did.
+func (h *httpProvider) createFirstSAMLKey(ctx context.Context, orgID, slug string) (*schemas.SAMLIDPKey, error) {
+	if current, err := h.currentSAMLKey(ctx, orgID); err != nil || current != nil {
+		return current, err
+	}
+	// samlFirstKeyGroup is per process: replicas behind a load balancer can
+	// still each insert a "current" key (no cross-DB unique index). Harmless —
+	// both are legitimate org certs and currentSAMLKey's selection is
+	// deterministic. Add a partial unique index on (org_id) where
+	// status='current' if this ever matters.
 	priv, certPEM, err := crypto.NewSAMLSigningKeypair("Authorizer SAML IdP " + slug)
 	if err != nil {
 		return nil, err
+	}
+	// Generation takes ~150ms; an admin rotation may have added a key
+	// meanwhile. Use it rather than adding a second "current" key.
+	if current, err := h.currentSAMLKey(ctx, orgID); err != nil || current != nil {
+		return current, err
 	}
 	enc, err := crypto.EncryptAES(h.ClientSecret, priv)
 	if err != nil {
@@ -810,7 +880,26 @@ func (h *httpProvider) parseSigningKey(k *schemas.SAMLIDPKey) (*rsa.PrivateKey, 
 	if err != nil {
 		return nil, nil, err
 	}
+	if bits := priv.N.BitLen(); shouldWarnWeakSAMLKey(k.ID, bits) {
+		h.Log.Warn().Str("org_id", k.OrgID).Str("key_id", k.ID).Int("bits", bits).
+			Msg("SAML IdP signing key is below 3072 bits, the RSA minimum in NSA's CNSA 1.0 suite. It keeps working. " +
+				"To replace it, call _rotate_saml_idp_cert for this org, have each service provider re-import the IdP metadata, " +
+				"then retire the old key with _retire_saml_idp_key.")
+	}
 	return priv, cert, nil
+}
+
+// weakSAMLKeyWarned holds the IDs of signing keys already warned about, so
+// each key below crypto.SAMLSigningKeyBits is logged once per process rather
+// than on every assertion. Bounded by the number of stored keys.
+var weakSAMLKeyWarned sync.Map
+
+func shouldWarnWeakSAMLKey(keyID string, bits int) bool {
+	if bits >= crypto.SAMLSigningKeyBits {
+		return false
+	}
+	_, seen := weakSAMLKeyWarned.LoadOrStore(keyID, struct{}{})
+	return !seen
 }
 
 // resolveSAMLIDPOrg looks up an enabled org by slug and returns its ID.
@@ -885,10 +974,20 @@ func pemCertB64(certPEM string) string {
 // publishedSAMLKeys returns the keys published in IdP metadata: current + active
 // (never retired).
 func publishedSAMLKeys(keys []*schemas.SAMLIDPKey) []*schemas.SAMLIDPKey {
+	// The signing ("current") cert is listed first: service providers that
+	// take only one certificate from metadata usually take the first, and not
+	// every storage backend returns keys newest-first. Current keys are in
+	// currentSAMLKey's order, so with two the signing one is still first.
 	out := make([]*schemas.SAMLIDPKey, 0, len(keys))
-	for _, k := range keys {
-		if k.Status == schemas.SAMLIDPKeyStatusCurrent || k.Status == schemas.SAMLIDPKeyStatusActive {
-			out = append(out, k)
+	for _, status := range []string{schemas.SAMLIDPKeyStatusCurrent, schemas.SAMLIDPKeyStatusActive} {
+		start := len(out)
+		for _, k := range keys {
+			if k.Status == status {
+				out = append(out, k)
+			}
+		}
+		if status == schemas.SAMLIDPKeyStatusCurrent {
+			sort.SliceStable(out[start:], func(i, j int) bool { return newerSAMLKey(out[start+i], out[start+j]) })
 		}
 	}
 	return out

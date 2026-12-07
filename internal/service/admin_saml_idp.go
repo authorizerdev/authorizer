@@ -250,15 +250,19 @@ func (p *provider) RotateSAMLIDPCert(ctx context.Context, meta RequestMetadata, 
 	if _, err := p.StorageProvider.GetOrganizationByID(ctx, orgID); err != nil {
 		return nil, nil, NotFound(fmt.Sprintf("organization not found: %s", orgID))
 	}
-	keys, err := p.StorageProvider.ListSAMLIDPKeys(ctx, orgID)
-	if err != nil {
-		return nil, nil, err
-	}
+	// Generate first (an RSA-3072 key takes ~150ms), then read the key list,
+	// so the demotion below acts on the list as it is now rather than as it
+	// was before generation. A first-key request for this org racing the
+	// rotation could otherwise insert a "current" key that is never demoted.
 	privPEM, certPEM, err := crypto.NewSAMLSigningKeypair("Authorizer SAML IdP " + orgID)
 	if err != nil {
 		return nil, nil, err
 	}
 	enc, err := crypto.EncryptAES(p.ClientSecret, privPEM)
+	if err != nil {
+		return nil, nil, err
+	}
+	keys, err := p.StorageProvider.ListSAMLIDPKeys(ctx, orgID)
 	if err != nil {
 		return nil, nil, err
 	}
