@@ -5,6 +5,22 @@ All notable changes to Authorizer will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.2] - 2026-12-07
+
+Fixes phone verification after a user changes their own phone number.
+
+### Fixed
+
+- **A changed phone number kept its "verified" mark** ([#976](https://github.com/authorizerdev/authorizer/pull/976)). `update_profile` changed the number but kept `phone_number_verified_at`, so a user could present a number they had never verified as verified. With phone verification on (`--enable-phone-verification` and SMS configured), the mark is now cleared, and the next phone login sends the new number an OTP, as after signup or an admin change through `_update_user`. With phone verification off, the mark is left as it was, because signup marks numbers verified at once in that mode.
+
+### Documentation
+
+- The agent-identity guide now states that `authorizer:profile:write` never covers credentials: a delegated token cannot change the password, email, phone number or MFA setting ([Agent identity](https://docs.authorizer.dev/enterprise/agent-identity), from [GHSA-x74r-v2fv-4cg6](https://github.com/authorizerdev/authorizer/security/advisories/GHSA-x74r-v2fv-4cg6) in 2.5.1).
+
+### Upgrade notes
+
+- **With phone verification on**, users who change their phone number must verify the new number with an SMS code on their next phone login. Nothing changes when phone verification is off.
+
 ## [2.5.1] - 2026-12-07
 
 Adds opt-in post-quantum JWT signing with ML-DSA (RFC 9964), start-up and
