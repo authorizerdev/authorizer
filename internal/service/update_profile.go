@@ -99,6 +99,13 @@ func (p *provider) UpdateProfile(ctx context.Context, meta RequestMetadata, para
 			return nil, nil, InvalidArgument("user with given phone number already exists")
 		}
 		user.PhoneNumber = params.PhoneNumber
+		// A new number has not been verified. With phone verification on, the
+		// next phone login sends it an OTP, as after signup or an admin change.
+		// With it off, signup marks numbers verified at once, so the mark is
+		// left alone and phone logins keep working without SMS.
+		if p.Config.EnablePhoneVerification && p.Config.IsSMSServiceEnabled {
+			user.PhoneNumberVerifiedAt = nil
+		}
 	}
 
 	if params.Picture != nil && refs.StringValue(user.Picture) != refs.StringValue(params.Picture) {
