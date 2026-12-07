@@ -9,6 +9,7 @@ import (
 	"golang.org/x/oauth2"
 
 	"github.com/authorizerdev/authorizer/internal/audit"
+	"github.com/authorizerdev/authorizer/internal/codestate"
 	"github.com/authorizerdev/authorizer/internal/constants"
 	"github.com/authorizerdev/authorizer/internal/cookie"
 	"github.com/authorizerdev/authorizer/internal/metrics"
@@ -109,12 +110,22 @@ func (h *httpProvider) OAuthLoginHandler() gin.HandlerFunc {
 			})
 			return
 		}
+		// `state` is caller-supplied: anyone can send a victim a link naming
+		// the state of an /authorize request THEY made, whose code they already
+		// hold. Record whether this browser is the one that made it; only then
+		// may the callback issue that code (GHSA-pfmh-jvpm-mfww). Peek only —
+		// the callback consumes the entry.
+		authorizeBound := false
+		if raw, _ := h.MemoryStoreProvider.GetState(state); codestate.HasCode(raw) {
+			authorizeBound = authorizeStateBoundToBrowser(c, codestate.DecodeAuthorize(raw))
+		}
 		statePayload, err := marshalOAuthState(oauthStatePayload{
-			Provider:    provider,
-			State:       state,
-			RedirectURI: redirectURI,
-			Roles:       roles,
-			Scope:       strings.Join(scope, " "),
+			Provider:       provider,
+			State:          state,
+			RedirectURI:    redirectURI,
+			Roles:          roles,
+			Scope:          strings.Join(scope, " "),
+			AuthorizeBound: authorizeBound,
 		})
 		if err != nil {
 			log.Debug().Err(err).Msg("Error encoding oauth state")

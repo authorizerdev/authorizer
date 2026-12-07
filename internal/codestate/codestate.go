@@ -18,8 +18,11 @@
 package codestate
 
 import (
+	"crypto/subtle"
 	"net/url"
 	"strings"
+
+	"github.com/authorizerdev/authorizer/internal/crypto"
 )
 
 const delimiter = "@@"
@@ -144,6 +147,21 @@ func DecodeAuthorize(raw string) Authorize {
 		a.BrowserBinding, _ = url.QueryUnescape(parts[6])
 	}
 	return a
+}
+
+// BoundToBrowser reports whether presented — the authorize-binding cookie of
+// the request completing the detour — is the value /authorize set in the
+// browser that started it. The state alone cannot answer this: it is echoed to
+// whoever ran /authorize (the login-UI URL even carries the code), and every
+// completion path accepts a caller-supplied state, so without this check a
+// login finished in ANY browser activates a code the initiator already holds
+// (GHSA-pfmh-jvpm-mfww). Blobs from older builds carry no binding and are
+// never bound.
+func (a Authorize) BoundToBrowser(presented string) bool {
+	if a.BrowserBinding == "" || presented == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(crypto.HashSessionValue(presented)), []byte(a.BrowserBinding)) == 1
 }
 
 // HasCode reports whether the blob carried a code flow (as opposed to the

@@ -2,7 +2,6 @@ package http_handlers
 
 import (
 	"context"
-	"crypto/subtle"
 	"net/http"
 	"net/url"
 	"strings"
@@ -360,11 +359,7 @@ func (h *httpProvider) VerifyEmailHandler() gin.HandlerFunc {
 // whose digest /authorize stored in the state (cookie.SetAuthorizeBinding).
 // States without a binding (older builds) are never bound.
 func authorizeStateBoundToBrowser(c *gin.Context, as codestate.Authorize) bool {
-	presented := cookie.GetAuthorizeBinding(c)
-	if as.BrowserBinding == "" || presented == "" {
-		return false
-	}
-	return subtle.ConstantTimeCompare([]byte(crypto.HashSessionValue(presented)), []byte(as.BrowserBinding)) == 1
+	return as.BoundToBrowser(cookie.GetAuthorizeBinding(c))
 }
 
 func generateRedirectURL(url string, res map[string]interface{}) string {

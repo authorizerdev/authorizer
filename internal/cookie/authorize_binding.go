@@ -16,13 +16,15 @@ const authorizeBindingCookieMaxAge = 15 * 60
 // SetAuthorizeBinding binds an /authorize request that detours through the
 // login UI to the browser that made it.
 //
-// Most ways back from that detour authenticate the browser itself (a password
-// login, an existing session, a social callback checked against
-// SetOAuthState). A magic link does not: magic_link_login is unauthenticated
-// and accepts any `state`, and the link is clicked wherever the mailbox owner
-// opens it. /verify_email therefore issues an authorization code only when the
-// clicking browser presents this cookie and its digest matches the one stored
-// in the authorize state (codestate.Authorize.BrowserBinding).
+// Every way back from that detour takes a caller-supplied `state`, and whoever
+// ran /authorize already holds that state's code (the login-UI URL carries it).
+// Authenticating the USER (a password, a social callback checked against
+// SetOAuthState, a magic link) says nothing about whether this is the browser
+// that made the /authorize request, so every path that issues the pending code
+// — /verify_email, /oauth_login→/oauth_callback, and the login/signup/session
+// service methods — issues it only when this cookie's digest matches the one
+// stored in the authorize state (codestate.Authorize.BoundToBrowser,
+// GHSA-pfmh-jvpm-mfww).
 //
 // SameSite=Lax regardless of --app-cookie-same-site: the click arrives as a
 // top-level cross-site GET navigation from a mail client or webmail, which Lax
@@ -50,7 +52,16 @@ func BuildAuthorizeBindingCookie(value string, appCookieSecure bool) *http.Cooki
 // GetAuthorizeBinding reads the authorize-binding cookie off the request, or
 // "" when absent. The value is URL-safe, so no unescaping is needed.
 func GetAuthorizeBinding(gc *gin.Context) string {
-	c, err := gc.Request.Cookie(constants.AuthorizeBindingCookieName)
+	return GetAuthorizeBindingFromRequest(gc.Request)
+}
+
+// GetAuthorizeBindingFromRequest is GetAuthorizeBinding for callers holding
+// only the *http.Request (the service layer). Returns "" for a nil request.
+func GetAuthorizeBindingFromRequest(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	c, err := r.Cookie(constants.AuthorizeBindingCookieName)
 	if err != nil {
 		return ""
 	}

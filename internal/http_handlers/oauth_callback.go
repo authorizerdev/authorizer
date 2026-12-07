@@ -467,6 +467,13 @@ func (h *httpProvider) OAuthCallbackHandler() gin.HandlerFunc {
 			// the same request. The pending entry is still consumed above so
 			// it cannot be redeemed later.
 			code, codeChallenge = "", ""
+		case code != "" && !statePayload.AuthorizeBound:
+			// The /authorize request was made in another browser, and its
+			// initiator already holds this code and its PKCE verifier. Sign
+			// this user in, but issue no code (GHSA-pfmh-jvpm-mfww). The entry
+			// was consumed above, so the code can never be activated.
+			log.Debug().Str("client_id", authorizeClientID).Msg("authorize request was not started in this browser; not issuing a code")
+			code, codeChallenge, nonce, authorizeRedirectURI, authorizeClientID = "", "", "", "", ""
 		case code != "":
 			// Deprecated: an /authorize request completed by social login
 			// without returning through /authorize. Consent is not applied on

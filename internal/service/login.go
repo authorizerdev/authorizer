@@ -754,13 +754,17 @@ func (p *provider) Login(ctx context.Context, meta RequestMetadata, params *mode
 		if authorizeState != "" {
 			// One owner for this positional format — see internal/codestate.
 			if codestate.HasCode(authorizeState) {
-				as := codestate.DecodeAuthorize(authorizeState)
-				code = as.Code
-				codeChallenge = as.Challenge
-				oidcNonce = as.Nonce
-				authorizeRedirectURI = as.RedirectURI
-				authorizeResource = as.Resource
-				authorizeClientID = as.ClientID
+				// A code is bound only for the browser that made the
+				// /authorize request: the state is caller-supplied and its
+				// initiator already holds the code (GHSA-pfmh-jvpm-mfww).
+				if as := codestate.DecodeAuthorize(authorizeState); as.BoundToBrowser(cookie.GetAuthorizeBindingFromRequest(meta.Request)) {
+					code = as.Code
+					codeChallenge = as.Challenge
+					oidcNonce = as.Nonce
+					authorizeRedirectURI = as.RedirectURI
+					authorizeResource = as.Resource
+					authorizeClientID = as.ClientID
+				}
 			} else {
 				nonce = authorizeState
 			}

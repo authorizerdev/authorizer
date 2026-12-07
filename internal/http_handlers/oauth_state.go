@@ -67,6 +67,13 @@ type oauthStatePayload struct {
 	RedirectURI string `json:"redirect_uri"`
 	Roles       string `json:"roles"`
 	Scope       string `json:"scope"`
+	// AuthorizeBound records that /oauth_login ran in the browser that made
+	// the /authorize request named by State (it presented that request's
+	// binding cookie). The callback issues that request's code only when this
+	// is set: the oauth state cookie then carries the binding through to the
+	// callback, which cannot check the binding cookie itself because Apple
+	// returns as a cross-site POST that a Lax cookie does not survive.
+	AuthorizeBound bool `json:"authorize_bound,omitempty"`
 }
 
 // newOAuthStateHandle returns the opaque value sent to the provider as `state`.
