@@ -2,7 +2,6 @@ package service
 
 import (
 	"strings"
-	"sync"
 	"time"
 
 	"context"
@@ -272,25 +271,12 @@ func (p *provider) setMFASessionWithPurpose(meta RequestMetadata, side *Response
 	return nil
 }
 
-// loginDummyBcryptHash is a precomputed bcrypt hash used to equalise the
-// response time of the user-not-found path with the real password verification
-// path. Without this, an attacker can distinguish "no such user" from "wrong
-// password" by measuring response latency (no bcrypt vs one bcrypt).
-var (
-	loginDummyBcryptHash []byte
-	loginDummyBcryptOnce sync.Once
-)
-
-// loginPerformDummyPasswordCheck runs a constant-cost bcrypt comparison whose
-// result is intentionally discarded. Call it on the user-not-found / no-password
-// branches so the request still does roughly the same amount of CPU work as a
-// real authentication attempt.
+// loginPerformDummyPasswordCheck runs a decoy bcrypt comparison whose result is
+// intentionally discarded. Call it on the user-not-found / no-password branches
+// so the request does the same bcrypt work as a real authentication attempt;
+// without it, "no such user" answers measurably faster than "wrong password".
 func loginPerformDummyPasswordCheck(password string) {
-	loginDummyBcryptOnce.Do(func() {
-		// generated lazily so cost depends on bcrypt.DefaultCost at runtime
-		loginDummyBcryptHash, _ = bcrypt.GenerateFromPassword([]byte("dummy-password-for-timing"), bcrypt.DefaultCost)
-	})
-	_ = bcrypt.CompareHashAndPassword(loginDummyBcryptHash, []byte(password))
+	performDecoyPasswordCheck(password)
 }
 
 // totpEnrollment is a freshly generated (unverified) TOTP enrollment
@@ -514,7 +500,8 @@ func (p *provider) Login(ctx context.Context, meta RequestMetadata, params *mode
 		loginPerformDummyPasswordCheck(params.Password)
 		err = bcrypt.ErrMismatchedHashAndPassword
 	} else {
-		err = bcrypt.CompareHashAndPassword([]byte(*user.Password), []byte(params.Password))
+		err = compareHashAndPassword([]byte(*user.Password), []byte(params.Password))
+		padPasswordCheck([]byte(*user.Password), params.Password)
 	}
 	if err != nil {
 		log.Debug().Str("reason", "bad_password").Msg("login failed")
