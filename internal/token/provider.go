@@ -10,6 +10,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/authorizerdev/authorizer/internal/config"
+	"github.com/authorizerdev/authorizer/internal/constants"
 	"github.com/authorizerdev/authorizer/internal/crypto"
 	"github.com/authorizerdev/authorizer/internal/memory_store"
 	"github.com/authorizerdev/authorizer/internal/storage"
@@ -153,6 +154,27 @@ func New(cfg *config.Config, deps *Dependencies) (Provider, error) {
 			deps.Log.Debug().Msg("missing jwt public key")
 			return nil, fmt.Errorf("missing jwt public key")
 		}
+	case signingMethodMLDSA44, signingMethodMLDSA65, signingMethodMLDSA87:
+		// ML-DSA keys are checked here rather than at the first login: the
+		// key formats are new to most operators (OpenSSL's default private
+		// key form is not readable by Go), so fail fast with the fix.
+		if err := validateMLDSAKeys(cfg.JWTType, cfg.JWTPrivateKey, cfg.JWTPublicKey); err != nil {
+			deps.Log.Debug().Err(err).Msg("invalid ML-DSA jwt keys")
+			return nil, err
+		}
+		// DynamoDB stores verification tokens (signup, magic link, password
+		// reset) in an index key, capped at 2048 bytes. An ML-DSA signature
+		// alone is larger, so every such flow would fail after the user row
+		// was written. Refuse at start-up instead.
+		if cfg.DatabaseType == constants.DbTypeDynamoDB {
+			return nil, fmt.Errorf("--jwt-type=%s is not supported with --database-type=dynamodb: ML-DSA tokens exceed DynamoDB's 2048-byte index key limit, which verification tokens are stored under. Use an RSA or ECDSA --jwt-type", cfg.JWTType)
+		}
+	}
+	if crypto.IsMLDSA(cfg.JWTSecondaryType) {
+		if _, err := crypto.ParseMLDSAPublicKeyFromPemStr(cfg.JWTSecondaryType, cfg.JWTSecondaryPublicKey); err != nil {
+			deps.Log.Debug().Err(err).Msg("invalid ML-DSA secondary jwt public key")
+			return nil, fmt.Errorf("invalid --jwt-secondary-public-key: %w", err)
+		}
 	}
 	if crypto.IsHMACA(cfg.JWTSecondaryType) && cfg.JWTSecondarySecret == "" {
 		// The secondary cannot verify anything without its secret (and must
@@ -166,4 +188,27 @@ func New(cfg *config.Config, deps *Dependencies) (Provider, error) {
 		config:       cfg,
 		dependencies: deps,
 	}, nil
+}
+
+// validateMLDSAKeys checks an ML-DSA primary key pair: both parse, both are
+// for alg, and the public key is the private key's.
+func validateMLDSAKeys(alg, privPEM, pubPEM string) error {
+	if privPEM == "" {
+		return fmt.Errorf("missing jwt private key")
+	}
+	if pubPEM == "" {
+		return fmt.Errorf("missing jwt public key")
+	}
+	sk, err := crypto.ParseMLDSAPrivateKeyFromPemStr(alg, privPEM)
+	if err != nil {
+		return fmt.Errorf("invalid --jwt-private-key: %w", err)
+	}
+	pk, err := crypto.ParseMLDSAPublicKeyFromPemStr(alg, pubPEM)
+	if err != nil {
+		return fmt.Errorf("invalid --jwt-public-key: %w", err)
+	}
+	if !sk.PublicKey().Equal(pk) {
+		return fmt.Errorf("--jwt-private-key and --jwt-public-key do not match")
+	}
+	return nil
 }
