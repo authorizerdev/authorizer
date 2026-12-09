@@ -125,6 +125,7 @@ Deploy production ready Authorizer instance using one click deployment options a
 | Pethost | <a target="_blank" href="https://pethost.dev/templates/authorizer/"><img src="https://pethost.dev/button.svg" alt="Deploy on Pethost" /></a> | [docs](https://pethost.dev/templates/authorizer/) |
 | Simafri | <a target="_blank" href="https://www.simafri.com/en/guides/self-host-authorizer/"><img src="https://www.simafri.com/assets/img/self-host-on-simafri.svg" alt="Self-host on Simafri" /></a> | [docs](https://www.simafri.com/en/guides/self-host-authorizer/) |
 | Weeny Cloud | <a target="_blank" href="https://weeny.cloud/deploy/authorizer"><img src="https://weeny.cloud/deploy-on-weeny-cloud.svg" alt="Deploy on Weeny Cloud" /></a> | [docs](https://weeny.cloud/recipes/authorizer) |
+| NodeRings | <a target="_blank" href="https://noderings.com/deploy/authorizer"><img src="https://noderings.com/badges/deploy-on-noderings.svg" alt="Deploy on NodeRings" /></a> | [docs](https://noderings.com/deploy/authorizer) |
 
 
 ### Deploy Authorizer Using Source Code
