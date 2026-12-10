@@ -14,7 +14,13 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protodesc"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
+	"google.golang.org/protobuf/types/descriptorpb"
 
+	authorizerv1 "github.com/authorizerdev/authorizer/gen/go/authorizer/v1"
 	"github.com/authorizerdev/authorizer/internal/config"
 	"github.com/authorizerdev/authorizer/internal/rate_limit"
 )
@@ -163,8 +169,14 @@ func TestRateLimitAppliesOnlyToNoCredentialMethods(t *testing.T) {
 		"/authorizer.v1.AuthorizerService/ForgotPassword",
 		"/authorizer.v1.AuthorizerService/MagicLinkLogin",
 		"/authorizer.v1.AuthorizerAdminService/AdminLogin",
+		"/authorizer.v1.AuthorizerService/Revoke",
 	}
 	notLimited := []string{
+		// public, but annotated (authorizer.v1.rate_limit_exempt)
+		"/authorizer.v1.AuthorizerService/ValidateJwtToken",
+		"/authorizer.v1.AuthorizerService/ValidateSession",
+		"/authorizer.v1.AuthorizerService/Meta",
+		// not public
 		"/authorizer.v1.AuthorizerService/Profile",
 		"/authorizer.v1.AuthorizerService/CheckPermissions",
 		"/authorizer.v1.AuthorizerService/Session",
@@ -206,4 +218,59 @@ func TestRateLimitWithInMemoryProvider(t *testing.T) {
 		}
 	}
 	assert.GreaterOrEqual(t, limited, 7)
+}
+
+// The exemption is read from each method's descriptor: across both services a
+// method is limited exactly when it needs no credential and does not carry
+// (authorizer.v1.rate_limit_exempt). The exempt set is pinned so annotating
+// another RPC is a deliberate, reviewed change.
+func TestRateLimitExemptionComesFromDescriptor(t *testing.T) {
+	exempt := map[string]bool{}
+	for _, svc := range []string{"authorizer.v1.AuthorizerService", "authorizer.v1.AuthorizerAdminService"} {
+		d, err := protoregistry.GlobalFiles.FindDescriptorByName(protoreflect.FullName(svc))
+		require.NoError(t, err)
+		methods := d.(protoreflect.ServiceDescriptor).Methods()
+		for i := 0; i < methods.Len(); i++ {
+			m := methods.Get(i)
+			full := "/" + svc + "/" + string(m.Name())
+			annotated := proto.GetExtension(m.Options(), authorizerv1.E_RateLimitExempt).(bool)
+			assert.Equal(t, annotated, isRateLimitExempt(m), full)
+			assert.Equal(t, isNoCredentialMethod(m) && !annotated, isRateLimitedRPC(full), full)
+			if annotated {
+				exempt[string(m.Name())] = true
+			}
+		}
+	}
+	assert.Equal(t, map[string]bool{"ValidateJwtToken": true, "ValidateSession": true, "Meta": true}, exempt)
+}
+
+// A method is exempt only through the annotation: the same public method
+// descriptor is not exempt without it and is exempt with it.
+func TestRateLimitExemptionRequiresAnnotation(t *testing.T) {
+	build := func(name string, exempt bool) protoreflect.MethodDescriptor {
+		opts := &descriptorpb.MethodOptions{}
+		proto.SetExtension(opts, authorizerv1.E_Public, true)
+		if exempt {
+			proto.SetExtension(opts, authorizerv1.E_RateLimitExempt, true)
+		}
+		fd, err := protodesc.NewFile(&descriptorpb.FileDescriptorProto{
+			Name:        proto.String(name + ".proto"),
+			Package:     proto.String(name),
+			Syntax:      proto.String("proto3"),
+			MessageType: []*descriptorpb.DescriptorProto{{Name: proto.String("Msg")}},
+			Service: []*descriptorpb.ServiceDescriptorProto{{
+				Name: proto.String("S"),
+				Method: []*descriptorpb.MethodDescriptorProto{{
+					Name:       proto.String("M"),
+					InputType:  proto.String("." + name + ".Msg"),
+					OutputType: proto.String("." + name + ".Msg"),
+					Options:    opts,
+				}},
+			}},
+		}, protoregistry.GlobalFiles)
+		require.NoError(t, err)
+		return fd.Services().Get(0).Methods().Get(0)
+	}
+	assert.False(t, isRateLimitExempt(build("rltest_plain", false)))
+	assert.True(t, isRateLimitExempt(build("rltest_exempt", true)))
 }

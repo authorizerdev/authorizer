@@ -356,13 +356,6 @@ func isNoCredentialMethod(method protoreflect.MethodDescriptor) bool {
 			(serviceName == adminServiceName && string(method.Name()) == adminLoginMethodName))
 }
 
-// isNoCredentialRPC is isNoCredentialMethod for a gRPC FullMethod. Unknown
-// methods report false.
-func isNoCredentialRPC(fullMethod string) bool {
-	m, ok := methodDescriptor(fullMethod)
-	return ok && isNoCredentialMethod(m)
-}
-
 func isPublicMethod(method protoreflect.MethodDescriptor) bool {
 	opts := method.Options()
 	if opts == nil {

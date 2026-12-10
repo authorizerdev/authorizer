@@ -83,7 +83,7 @@ func TestGRPCEnforcesPerIPRateLimit(t *testing.T) {
 	c := authorizerv1.NewAuthorizerServiceClient(conn)
 	served, limited := 0, 0
 	for i := 0; i < 30; i++ {
-		_, err := c.Meta(context.Background(), &authorizerv1.MetaRequest{})
+		_, err := c.ForgotPassword(context.Background(), &authorizerv1.ForgotPasswordRequest{Email: "rl_nobody@authorizer.dev"})
 		switch {
 		case err == nil:
 			served++
@@ -165,7 +165,9 @@ func TestGRPCRateLimitDoesNotChargeRESTGateway(t *testing.T) {
 	r.Any("/v1/*path", gin.WrapH(gw))
 	for i := 0; i < 20; i++ {
 		w := httptest.NewRecorder()
-		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/meta", nil))
+		req := httptest.NewRequest(http.MethodPost, "/v1/forgot_password", strings.NewReader(`{"email":"rl_nobody@authorizer.dev"}`))
+		req.Header.Set("Content-Type", "application/json")
+		r.ServeHTTP(w, req)
 		require.Equal(t, http.StatusOK, w.Code, "REST call %d", i)
 	}
 
@@ -173,7 +175,7 @@ func TestGRPCRateLimitDoesNotChargeRESTGateway(t *testing.T) {
 	c := authorizerv1.NewAuthorizerServiceClient(conn)
 	limited := 0
 	for i := 0; i < 10; i++ {
-		if _, err := c.Meta(context.Background(), &authorizerv1.MetaRequest{}); status.Code(err) == codes.ResourceExhausted {
+		if _, err := c.ForgotPassword(context.Background(), &authorizerv1.ForgotPasswordRequest{Email: "rl_nobody@authorizer.dev"}); status.Code(err) == codes.ResourceExhausted {
 			limited++
 		}
 	}
@@ -182,7 +184,9 @@ func TestGRPCRateLimitDoesNotChargeRESTGateway(t *testing.T) {
 
 // Only unauthenticated (`public`) methods are limited. Server-to-server callers
 // presenting a bearer token or the admin secret are not throttled, however
-// often they call, while Login/Signup/ForgotPassword from the same IP are.
+// often they call, nor are public methods annotated rate_limit_exempt
+// (ValidateJwtToken, ValidateSession, Meta), while the other public methods
+// from the same IP are.
 func TestGRPCRateLimitSkipsAuthenticatedMethods(t *testing.T) {
 	cfg := getTestConfig()
 	cfg.RateLimitRPS = 1
@@ -215,8 +219,32 @@ func TestGRPCRateLimitSkipsAuthenticatedMethods(t *testing.T) {
 		require.NoError(t, err, "AdminMeta call %d", i)
 	}
 
-	// The public methods are still limited for this IP.
+	// Public methods annotated (authorizer.v1.rate_limit_exempt) are backend
+	// hot paths: never limited either, even with the public budget spent.
+	for i := 0; i < n; i++ {
+		v, err := c.ValidateJwtToken(context.Background(), &authorizerv1.ValidateJwtTokenRequest{TokenType: "access_token", Token: login.GetAccessToken()})
+		require.NoError(t, err, "ValidateJwtToken call %d", i)
+		require.True(t, v.GetIsValid())
+		_, err = c.ValidateSession(context.Background(), &authorizerv1.ValidateSessionRequest{Cookie: "not-a-session"})
+		require.NotEqual(t, codes.ResourceExhausted, status.Code(err), "ValidateSession call %d", i)
+		_, err = c.Meta(context.Background(), &authorizerv1.MetaRequest{})
+		require.NoError(t, err, "Meta call %d", i)
+	}
+
+	// Every other public method is still limited for this IP.
 	publicCalls := map[string]func() error{
+		"MagicLinkLogin": func() error {
+			_, err := c.MagicLinkLogin(context.Background(), &authorizerv1.MagicLinkLoginRequest{Email: email})
+			return err
+		},
+		"AdminLogin": func() error {
+			_, err := admin.AdminLogin(context.Background(), &authorizerv1.AdminLoginRequest{AdminSecret: "wrong"})
+			return err
+		},
+		"Revoke": func() error {
+			_, err := c.Revoke(context.Background(), &authorizerv1.RevokeRequest{RefreshToken: "not-a-token"})
+			return err
+		},
 		"Login": func() error {
 			_, err := c.Login(context.Background(), &authorizerv1.LoginRequest{Email: email, Password: "wrong"})
 			return err
@@ -251,7 +279,7 @@ func TestGRPCRateLimitDisabledWithZeroRPS(t *testing.T) {
 	_, conn := startRateLimitedGRPC(t, ts, cfg)
 	c := authorizerv1.NewAuthorizerServiceClient(conn)
 	for i := 0; i < 30; i++ {
-		_, err := c.Meta(context.Background(), &authorizerv1.MetaRequest{})
+		_, err := c.ForgotPassword(context.Background(), &authorizerv1.ForgotPasswordRequest{Email: "rl_nobody@authorizer.dev"})
 		require.NoError(t, err, "call %d", i)
 	}
 }

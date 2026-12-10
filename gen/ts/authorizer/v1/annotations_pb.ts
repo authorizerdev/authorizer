@@ -21,7 +21,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file authorizer/v1/annotations.proto.
  */
 export const file_authorizer_v1_annotations: GenFile = /*@__PURE__*/
-  fileDesc("Ch9hdXRob3JpemVyL3YxL2Fubm90YXRpb25zLnByb3RvEg1hdXRob3JpemVyLnYxIjgKFVBlcm1pc3Npb25SZXF1aXJlbWVudBIQCghyZXNvdXJjZRgBIAEoCRINCgVzY29wZRgCIAEoCSJCCgdNY3BUb29sEg8KB2V4cG9zZWQYASABKAgSEQoJdG9vbF9uYW1lGAIgASgJEhMKC2Rlc3RydWN0aXZlGAMgASgIOnkKFHJlcXVpcmVkX3Blcm1pc3Npb25zEh4uZ29vZ2xlLnByb3RvYnVmLk1ldGhvZE9wdGlvbnMY0YYDIAMoCzIkLmF1dGhvcml6ZXIudjEuUGVybWlzc2lvblJlcXVpcmVtZW50UhNyZXF1aXJlZFBlcm1pc3Npb25zOlMKCG1jcF90b29sEh4uZ29vZ2xlLnByb3RvYnVmLk1ldGhvZE9wdGlvbnMY0oYDIAEoCzIWLmF1dGhvcml6ZXIudjEuTWNwVG9vbFIHbWNwVG9vbDo9CglhdWRpdF9sb2cSHi5nb29nbGUucHJvdG9idWYuTWV0aG9kT3B0aW9ucxjThgMgASgIUghhdWRpdExvZzo4CgZwdWJsaWMSHi5nb29nbGUucHJvdG9idWYuTWV0aG9kT3B0aW9ucxjUhgMgASgIUgZwdWJsaWNiBnByb3RvMw", [file_google_protobuf_descriptor]);
+  fileDesc("Ch9hdXRob3JpemVyL3YxL2Fubm90YXRpb25zLnByb3RvEg1hdXRob3JpemVyLnYxIjgKFVBlcm1pc3Npb25SZXF1aXJlbWVudBIQCghyZXNvdXJjZRgBIAEoCRINCgVzY29wZRgCIAEoCSJCCgdNY3BUb29sEg8KB2V4cG9zZWQYASABKAgSEQoJdG9vbF9uYW1lGAIgASgJEhMKC2Rlc3RydWN0aXZlGAMgASgIOnkKFHJlcXVpcmVkX3Blcm1pc3Npb25zEh4uZ29vZ2xlLnByb3RvYnVmLk1ldGhvZE9wdGlvbnMY0YYDIAMoCzIkLmF1dGhvcml6ZXIudjEuUGVybWlzc2lvblJlcXVpcmVtZW50UhNyZXF1aXJlZFBlcm1pc3Npb25zOlMKCG1jcF90b29sEh4uZ29vZ2xlLnByb3RvYnVmLk1ldGhvZE9wdGlvbnMY0oYDIAEoCzIWLmF1dGhvcml6ZXIudjEuTWNwVG9vbFIHbWNwVG9vbDo9CglhdWRpdF9sb2cSHi5nb29nbGUucHJvdG9idWYuTWV0aG9kT3B0aW9ucxjThgMgASgIUghhdWRpdExvZzo4CgZwdWJsaWMSHi5nb29nbGUucHJvdG9idWYuTWV0aG9kT3B0aW9ucxjUhgMgASgIUgZwdWJsaWM6TAoRcmF0ZV9saW1pdF9leGVtcHQSHi5nb29nbGUucHJvdG9idWYuTWV0aG9kT3B0aW9ucxjVhgMgASgIUg9yYXRlTGltaXRFeGVtcHRiBnByb3RvMw", [file_google_protobuf_descriptor]);
 
 /**
  * PermissionRequirement names one (resource, scope) pair the caller must hold
@@ -127,4 +127,16 @@ export const audit_log: GenExtension<MethodOptions, boolean> = /*@__PURE__*/
  */
 export const public$: GenExtension<MethodOptions, boolean> = /*@__PURE__*/
   extDesc(file_authorizer_v1_annotations, 3);
+
+/**
+ * When true, the gRPC per-IP rate limiter does not charge calls to this
+ * method even though it is `public`. Only for read-only RPCs with no side
+ * effects that guess no user secret and serve as backend hot paths (token
+ * and session validation, server metadata). Has no effect on non-public
+ * methods, which the limiter never charges.
+ *
+ * @generated from extension: bool rate_limit_exempt = 50005;
+ */
+export const rate_limit_exempt: GenExtension<MethodOptions, boolean> = /*@__PURE__*/
+  extDesc(file_authorizer_v1_annotations, 4);
 
