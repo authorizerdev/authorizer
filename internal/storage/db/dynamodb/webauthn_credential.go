@@ -2,7 +2,6 @@ package dynamodb
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sort"
 	"time"
@@ -74,7 +73,7 @@ func (p *provider) GetWebauthnCredentialByID(ctx context.Context, id string) (*s
 		return nil, err
 	}
 	if cred.ID == "" {
-		return nil, errors.New("no document found")
+		return nil, fmt.Errorf("no document found: %w", ErrNotFound)
 	}
 	return &cred, nil
 }
@@ -87,7 +86,7 @@ func (p *provider) GetWebauthnCredentialByCredentialID(ctx context.Context, cred
 		return nil, err
 	}
 	if len(items) == 0 {
-		return nil, errors.New("no document found")
+		return nil, fmt.Errorf("no document found: %w", ErrNotFound)
 	}
 	var cred schemas.WebauthnCredential
 	if err := unmarshalItem(items[0], &cred); err != nil {

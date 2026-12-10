@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 
 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
@@ -55,7 +56,7 @@ func (p *provider) GetEnv(ctx context.Context) (*schemas.Env, error) {
 		}
 	}
 	if env == nil {
-		return env, fmt.Errorf("config not found")
+		return env, fmt.Errorf("config not found: %w", mongo.ErrNoDocuments)
 	}
 	return env, nil
 }

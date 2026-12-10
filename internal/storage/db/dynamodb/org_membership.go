@@ -2,7 +2,6 @@ package dynamodb
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sort"
 	"time"
@@ -89,7 +88,7 @@ func (p *provider) GetOrgMembership(ctx context.Context, orgID, userID string) (
 		return nil, err
 	}
 	if len(items) == 0 {
-		return nil, errors.New("no document found")
+		return nil, fmt.Errorf("no document found: %w", ErrNotFound)
 	}
 	var membership schemas.OrgMembership
 	if err := unmarshalItem(items[0], &membership); err != nil {

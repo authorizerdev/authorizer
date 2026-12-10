@@ -2,7 +2,6 @@ package dynamodb
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -242,7 +241,7 @@ func (p *provider) GetUserByEmail(ctx context.Context, email string) (*schemas.U
 		return nil, err
 	}
 	if len(items) == 0 {
-		return nil, errors.New("no record found")
+		return nil, fmt.Errorf("no record found: %w", ErrNotFound)
 	}
 	var u schemas.User
 	if err := unmarshalItem(items[0], &u); err != nil {
@@ -262,7 +261,7 @@ func (p *provider) GetUserByExternalID(ctx context.Context, orgID, externalID st
 		return nil, err
 	}
 	if len(items) == 0 {
-		return nil, errors.New("no record found")
+		return nil, fmt.Errorf("no record found: %w", ErrNotFound)
 	}
 	var u schemas.User
 	if err := unmarshalItem(items[0], &u); err != nil {
@@ -312,7 +311,7 @@ func (p *provider) GetUserByPhoneNumber(ctx context.Context, phoneNumber string)
 		return nil, err
 	}
 	if len(items) == 0 {
-		return nil, errors.New("no record found")
+		return nil, fmt.Errorf("no record found: %w", ErrNotFound)
 	}
 	var u schemas.User
 	if err := unmarshalItem(items[0], &u); err != nil {

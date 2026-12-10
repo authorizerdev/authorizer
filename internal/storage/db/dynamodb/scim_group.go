@@ -2,7 +2,6 @@ package dynamodb
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -65,7 +64,7 @@ func (p *provider) GetScimGroupByID(ctx context.Context, id string) (*schemas.Sc
 		return nil, err
 	}
 	if group.ID == "" {
-		return nil, errors.New("no document found")
+		return nil, fmt.Errorf("no document found: %w", ErrNotFound)
 	}
 	return &group, nil
 }
@@ -99,7 +98,7 @@ func (p *provider) GetScimGroupByOrgAndDisplayName(ctx context.Context, orgID, d
 		return nil, err
 	}
 	if !ok {
-		return nil, errors.New("no document found")
+		return nil, fmt.Errorf("no document found: %w", ErrNotFound)
 	}
 	return &found, nil
 }
@@ -126,7 +125,7 @@ func (p *provider) GetScimGroupByOrgAndExternalID(ctx context.Context, orgID, ex
 		return nil, err
 	}
 	if !ok {
-		return nil, errors.New("no document found")
+		return nil, fmt.Errorf("no document found: %w", ErrNotFound)
 	}
 	return &found, nil
 }

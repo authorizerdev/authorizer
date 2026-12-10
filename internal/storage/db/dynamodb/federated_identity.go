@@ -2,7 +2,6 @@ package dynamodb
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
@@ -47,7 +46,7 @@ func (p *provider) GetFederatedIdentity(ctx context.Context, orgID, issuer, subj
 		return nil, err
 	}
 	if len(items) == 0 {
-		return nil, errors.New("no document found")
+		return nil, fmt.Errorf("no document found: %w", ErrNotFound)
 	}
 	var identity schemas.FederatedIdentity
 	if err := unmarshalItem(items[0], &identity); err != nil {

@@ -5,7 +5,9 @@ import (
 	"go/parser"
 	"go/token"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -46,6 +48,8 @@ var allowedNilNil = map[string]string{
 func TestNotFoundContractIsUniform(t *testing.T) {
 	// method -> backend -> returns (nil, nil) somewhere in its body
 	seen := map[string]map[string]bool{}
+	// "file:line: text" of every not-found error IsNotFound cannot recognise.
+	var unrecognised []string
 
 	for _, backend := range backends {
 		files, err := filepath.Glob(filepath.Join("db", backend, "*.go"))
@@ -64,6 +68,7 @@ func TestNotFoundContractIsUniform(t *testing.T) {
 			if err != nil {
 				t.Fatalf("parse %s: %v", path, err)
 			}
+			unrecognised = append(unrecognised, bareNotFoundErrors(fset, f)...)
 			for _, decl := range f.Decls {
 				fn, ok := decl.(*ast.FuncDecl)
 				if !ok || fn.Recv == nil || fn.Body == nil {
@@ -118,6 +123,19 @@ func TestNotFoundContractIsUniform(t *testing.T) {
 		}
 	}
 
+	// Rule 1 also requires the error to be RECOGNISABLE: storage.IsNotFound
+	// only matches each backend's driver sentinel (or the backend's own
+	// ErrNotFound). A not-found built from a bare errors.New / fmt.Errorf
+	// without %w is an error IsNotFound cannot see, so callers report the
+	// absent row as an outage (500) — or, worse, a membership probe tells
+	// "absent" from "present" by the status code. Sixteen DynamoDB getters did
+	// exactly this.
+	for _, u := range unrecognised {
+		t.Errorf("%s: not-found error does not wrap the backend's not-found sentinel, so "+
+			"storage.IsNotFound cannot recognise it. Wrap it: fmt.Errorf(\"...: %%w\", ErrNotFound) "+
+			"(or the driver's sentinel).", u)
+	}
+
 	if shared == 0 {
 		t.Fatal("found no methods implemented by all backends — the check would vacuously pass")
 	}
@@ -142,4 +160,59 @@ func returnsNilNil(body *ast.BlockStmt) bool {
 		return false
 	})
 	return found
+}
+
+// notFoundText matches error text that announces an absent row ("no document
+// found", "user not found", misspellings included).
+var notFoundText = regexp.MustCompile(`(?i)(not\s+found|no\s+\w+\s+found)`)
+
+// bareNotFoundErrors returns "file:line: text" for every errors.New(...) or
+// fmt.Errorf(...) whose literal message reads as "not found" but which does not
+// wrap anything (%w) — an error storage.IsNotFound can never recognise. Only
+// function bodies are inspected: a package-level `var ErrNotFound =
+// errors.New(...)` IS the sentinel, not a use of one.
+func bareNotFoundErrors(fset *token.FileSet, f *ast.File) []string {
+	var out []string
+	for _, decl := range f.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Body == nil {
+			continue
+		}
+		out = append(out, bareNotFoundErrorsIn(fset, fn.Body)...)
+	}
+	return out
+}
+
+func bareNotFoundErrorsIn(fset *token.FileSet, body *ast.BlockStmt) []string {
+	var out []string
+	ast.Inspect(body, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok || len(call.Args) == 0 {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		pkg, ok := sel.X.(*ast.Ident)
+		if !ok {
+			return true
+		}
+		if !(pkg.Name == "errors" && sel.Sel.Name == "New") && !(pkg.Name == "fmt" && sel.Sel.Name == "Errorf") {
+			return true
+		}
+		lit, ok := call.Args[0].(*ast.BasicLit)
+		if !ok || lit.Kind != token.STRING {
+			return true
+		}
+		text, err := strconv.Unquote(lit.Value)
+		if err != nil {
+			return true
+		}
+		if notFoundText.MatchString(text) && !strings.Contains(text, "%w") {
+			out = append(out, fset.Position(lit.Pos()).String()+": "+strconv.Quote(text))
+		}
+		return true
+	})
+	return out
 }
