@@ -70,13 +70,7 @@ func (p *provider) resolveWebauthnSetupCaller(ctx context.Context, meta RequestM
 		}
 	}
 
-	gate := resolveMFAGate(
-		effectiveMFAEnabled(p.Config, user),
-		p.Config.EnforceMFA,
-		p.authenticatorVerified(ctx, user.ID),
-		user.HasSkippedMFASetupAt != nil,
-	)
-	if gate != mfaGateOfferAll && gate != mfaGateBlockEnroll {
+	if !p.mfaSessionMayEnrollFactor(ctx, user) {
 		return nil, false, FailedPrecondition("cannot set up a passkey in the current state")
 	}
 	return user, true, nil
