@@ -50,8 +50,10 @@ type Dependencies struct {
 	TokenResolver interceptors.TokenResolver
 	// RateLimitProvider applies the HTTP surface's per-IP limit
 	// (--rate-limit-rps/--rate-limit-burst/--rate-limit-fail-closed) to network
-	// gRPC callers. Pass the same provider the HTTP middleware uses so a client
-	// has one budget across both surfaces. nil disables gRPC rate limiting.
+	// gRPC callers of the methods that need no credential (proto `public`).
+	// Authenticated methods are not limited. Pass the same provider the HTTP
+	// middleware uses so a client has one budget for those methods across both
+	// surfaces. nil disables gRPC rate limiting.
 	// In-process calls (REST gateway, MCP bridge) are never charged here: the
 	// HTTP middleware already charged them. See interceptors.RateLimit.
 	RateLimitProvider rate_limit.Provider
@@ -87,18 +89,17 @@ func New(addr string, deps *Dependencies) (*Server, error) {
 		opts = append(opts, grpc.Creds(inprocess.ServerCredentials(tlsCreds)))
 	}
 
-	rateLimitUnary, rateLimitStream := interceptors.RateLimit(deps.RateLimitProvider, deps.Config, deps.Log)
 	srv := grpc.NewServer(append(opts,
-		grpc.ChainStreamInterceptor(rateLimitStream),
 		grpc.ChainUnaryInterceptor(
 			interceptors.Recovery(deps.Log),
 			interceptors.Logging(deps.Log),
 			// Records authorizer_api_operations_total{protocol,operation,status}
 			// for every RPC (covers both gRPC and REST-via-gateway).
 			interceptors.Metrics(),
-			// Per-IP limit, after logging/metrics (rejections are still
-			// observed, as on HTTP) and before any auth or handler work.
-			rateLimitUnary,
+			// Per-IP limit on unauthenticated (`public`) RPCs, after
+			// logging/metrics (rejections are still observed, as on HTTP) and
+			// before any auth or handler work.
+			interceptors.RateLimit(deps.RateLimitProvider, deps.Config, deps.Log),
 			interceptors.Auth(deps.TokenProvider, deps.Log, deps.TokenResolver),
 			validate,
 			// Innermost: wraps the handler directly so it can translate typed

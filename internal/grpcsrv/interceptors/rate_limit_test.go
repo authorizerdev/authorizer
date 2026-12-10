@@ -67,7 +67,7 @@ func rlCfg(rps int, failClosed bool) *config.Config {
 func TestRateLimitRejectsOverBudgetWithResourceExhausted(t *testing.T) {
 	log := zerolog.Nop()
 	lim := &fakeLimiter{budget: 2}
-	u, _ := RateLimit(lim, rlCfg(1, false), &log)
+	u := RateLimit(lim, rlCfg(1, false), &log)
 	ctx := tcpPeer("198.51.100.7")
 	for i := 0; i < 2; i++ {
 		ran, err := callUnary(t, u, ctx, rlMethod)
@@ -83,7 +83,7 @@ func TestRateLimitRejectsOverBudgetWithResourceExhausted(t *testing.T) {
 func TestRateLimitBucketsDifferentIPsIndependently(t *testing.T) {
 	log := zerolog.Nop()
 	lim := &fakeLimiter{budget: 1}
-	u, _ := RateLimit(lim, rlCfg(1, false), &log)
+	u := RateLimit(lim, rlCfg(1, false), &log)
 	_, err := callUnary(t, u, tcpPeer("198.51.100.1"), rlMethod)
 	require.NoError(t, err)
 	_, err = callUnary(t, u, tcpPeer("198.51.100.1"), rlMethod)
@@ -96,7 +96,7 @@ func TestRateLimitBucketsDifferentIPsIndependently(t *testing.T) {
 func TestRateLimitIgnoresForwardedMetadataFromUntrustedPeer(t *testing.T) {
 	log := zerolog.Nop()
 	lim := &fakeLimiter{budget: 100}
-	u, _ := RateLimit(lim, rlCfg(1, false), &log)
+	u := RateLimit(lim, rlCfg(1, false), &log)
 	ctx := metadata.NewIncomingContext(tcpPeer("198.51.100.9"), metadata.Pairs("x-forwarded-for", "203.0.113.50"))
 	_, err := callUnary(t, u, ctx, rlMethod)
 	require.NoError(t, err)
@@ -107,14 +107,14 @@ func TestRateLimitDisabledLikeHTTP(t *testing.T) {
 	log := zerolog.Nop()
 	t.Run("rps_zero", func(t *testing.T) {
 		lim := &fakeLimiter{budget: 0}
-		u, _ := RateLimit(lim, rlCfg(0, true), &log)
+		u := RateLimit(lim, rlCfg(0, true), &log)
 		ran, err := callUnary(t, u, tcpPeer("198.51.100.3"), rlMethod)
 		require.NoError(t, err)
 		assert.True(t, ran)
 		assert.Empty(t, lim.calls)
 	})
 	t.Run("nil_provider", func(t *testing.T) {
-		u, _ := RateLimit(nil, rlCfg(1, true), &log)
+		u := RateLimit(nil, rlCfg(1, true), &log)
 		ran, err := callUnary(t, u, tcpPeer("198.51.100.3"), rlMethod)
 		require.NoError(t, err)
 		assert.True(t, ran)
@@ -125,13 +125,13 @@ func TestRateLimitBackendErrorHonoursFailClosed(t *testing.T) {
 	log := zerolog.Nop()
 	boom := errors.New("redis down")
 	t.Run("fail_open", func(t *testing.T) {
-		u, _ := RateLimit(&fakeLimiter{err: boom}, rlCfg(1, false), &log)
+		u := RateLimit(&fakeLimiter{err: boom}, rlCfg(1, false), &log)
 		ran, err := callUnary(t, u, tcpPeer("198.51.100.4"), rlMethod)
 		require.NoError(t, err)
 		assert.True(t, ran)
 	})
 	t.Run("fail_closed", func(t *testing.T) {
-		u, _ := RateLimit(&fakeLimiter{err: boom}, rlCfg(1, true), &log)
+		u := RateLimit(&fakeLimiter{err: boom}, rlCfg(1, true), &log)
 		ran, err := callUnary(t, u, tcpPeer("198.51.100.4"), rlMethod)
 		assert.False(t, ran)
 		assert.Equal(t, codes.Unavailable, status.Code(err))
@@ -142,7 +142,7 @@ func TestRateLimitBackendErrorHonoursFailClosed(t *testing.T) {
 func TestRateLimitExemptsInProcessCalls(t *testing.T) {
 	log := zerolog.Nop()
 	lim := &fakeLimiter{budget: 0}
-	u, _ := RateLimit(lim, rlCfg(1, true), &log)
+	u := RateLimit(lim, rlCfg(1, true), &log)
 	ctx := peer.NewContext(context.Background(), &peer.Peer{Addr: rlBufconnAddr{}})
 	for i := 0; i < 5; i++ {
 		ran, err := callUnary(t, u, ctx, rlMethod)
@@ -152,33 +152,43 @@ func TestRateLimitExemptsInProcessCalls(t *testing.T) {
 	assert.Empty(t, lim.calls)
 }
 
-func TestRateLimitExemptsHealthChecks(t *testing.T) {
+// Authenticated methods are never charged, so server-to-server callers that
+// present a token or the admin secret are unaffected; only the methods Auth
+// lets through without a credential are limited.
+func TestRateLimitAppliesOnlyToNoCredentialMethods(t *testing.T) {
 	log := zerolog.Nop()
-	lim := &fakeLimiter{budget: 0}
-	u, _ := RateLimit(lim, rlCfg(1, true), &log)
-	ran, err := callUnary(t, u, tcpPeer("198.51.100.5"), "/grpc.health.v1.Health/Check")
-	require.NoError(t, err)
-	assert.True(t, ran)
-}
-
-type fakeStream struct {
-	grpc.ServerStream
-	ctx context.Context
-}
-
-func (s fakeStream) Context() context.Context { return s.ctx }
-
-func TestRateLimitStreamInterceptor(t *testing.T) {
-	log := zerolog.Nop()
-	lim := &fakeLimiter{budget: 1}
-	_, s := RateLimit(lim, rlCfg(1, false), &log)
-	info := &grpc.StreamServerInfo{FullMethod: "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo"}
-	ss := fakeStream{ctx: tcpPeer("198.51.100.6")}
-	ran := 0
-	h := func(any, grpc.ServerStream) error { ran++; return nil }
-	require.NoError(t, s(nil, ss, info, h))
-	assert.Equal(t, codes.ResourceExhausted, status.Code(s(nil, ss, info, h)))
-	assert.Equal(t, 1, ran)
+	limited := []string{
+		"/authorizer.v1.AuthorizerService/Login",
+		"/authorizer.v1.AuthorizerService/Signup",
+		"/authorizer.v1.AuthorizerService/ForgotPassword",
+		"/authorizer.v1.AuthorizerService/MagicLinkLogin",
+		"/authorizer.v1.AuthorizerAdminService/AdminLogin",
+	}
+	notLimited := []string{
+		"/authorizer.v1.AuthorizerService/Profile",
+		"/authorizer.v1.AuthorizerService/CheckPermissions",
+		"/authorizer.v1.AuthorizerService/Session",
+		"/authorizer.v1.AuthorizerAdminService/AdminMeta",
+		"/authorizer.v1.AuthorizerAdminService/Users",
+		"/grpc.health.v1.Health/Check",
+		"/grpc.reflection.v1.ServerReflection/ServerReflectionInfo",
+		"/unknown.Service/Method",
+	}
+	for _, m := range limited {
+		lim := &fakeLimiter{budget: 0}
+		u := RateLimit(lim, rlCfg(1, false), &log)
+		ran, err := callUnary(t, u, tcpPeer("198.51.100.20"), m)
+		assert.False(t, ran, m)
+		assert.Equal(t, codes.ResourceExhausted, status.Code(err), m)
+	}
+	for _, m := range notLimited {
+		lim := &fakeLimiter{budget: 0}
+		u := RateLimit(lim, rlCfg(1, true), &log)
+		ran, err := callUnary(t, u, tcpPeer("198.51.100.21"), m)
+		require.NoError(t, err, m)
+		assert.True(t, ran, m)
+		assert.Empty(t, lim.calls, m)
+	}
 }
 
 // The real in-memory provider, end to end through the interceptor.
@@ -188,7 +198,7 @@ func TestRateLimitWithInMemoryProvider(t *testing.T) {
 	p, err := rate_limit.New(cfg, &rate_limit.Dependencies{Log: &log})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = p.Close() })
-	u, _ := RateLimit(p, cfg, &log)
+	u := RateLimit(p, cfg, &log)
 	limited := 0
 	for i := 0; i < 10; i++ {
 		if _, err := callUnary(t, u, tcpPeer("198.51.100.8"), rlMethod); status.Code(err) == codes.ResourceExhausted {

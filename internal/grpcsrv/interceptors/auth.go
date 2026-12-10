@@ -116,9 +116,7 @@ func Auth(tp token.Provider, log *zerolog.Logger, resolve TokenResolver) grpc.Un
 		if resolverIsSoleAuthority && serviceName == adminServiceName {
 			return nil, status.Error(codes.Unauthenticated, "unauthorized")
 		}
-		if isPublicMethod(methodDesc) &&
-			(serviceName == publicServiceName ||
-				(serviceName == adminServiceName && string(methodDesc.Name()) == adminLoginMethodName)) {
+		if isNoCredentialMethod(methodDesc) {
 			// `public` means authentication is OPTIONAL. It has never meant that
 			// AUTHORIZATION is skipped, but returning here before resolving any
 			// credential made it mean exactly that: enforceDelegatedScope was
@@ -345,6 +343,24 @@ func lookupMethodDescriptor(fullMethod string) (protoreflect.MethodDescriptor, b
 		}
 	}
 	return nil, false
+}
+
+// isNoCredentialMethod reports whether Auth lets method through without a
+// credential: a `public`-annotated method of the public service, or the admin
+// auth-bootstrap RPC (AdminLogin). It is the single source of truth for "this
+// RPC is reachable unauthenticated"; Auth and the rate limiter both use it.
+func isNoCredentialMethod(method protoreflect.MethodDescriptor) bool {
+	serviceName := string(method.Parent().FullName())
+	return isPublicMethod(method) &&
+		(serviceName == publicServiceName ||
+			(serviceName == adminServiceName && string(method.Name()) == adminLoginMethodName))
+}
+
+// isNoCredentialRPC is isNoCredentialMethod for a gRPC FullMethod. Unknown
+// methods report false.
+func isNoCredentialRPC(fullMethod string) bool {
+	m, ok := methodDescriptor(fullMethod)
+	return ok && isNoCredentialMethod(m)
 }
 
 func isPublicMethod(method protoreflect.MethodDescriptor) bool {
