@@ -240,10 +240,11 @@ func (p *provider) SignUp(ctx context.Context, meta RequestMetadata, params *mod
 		// report it with the same wording the phone pre-check uses instead of
 		// a masked 500. A lost race on the email keeps the anti-enumeration
 		// answer of the email pre-check.
-		if p.Config.EnableEmailVerification && p.userIdentifierTaken(ctx, email, "") {
+		emailTaken, phoneTaken := identifierConflict(err)
+		if p.Config.EnableEmailVerification && (emailTaken || p.userIdentifierTaken(ctx, email, "")) {
 			return &model.AuthResponse{Message: signupVerificationSentMessage}, nil, nil
 		}
-		if p.userIdentifierTaken(ctx, email, phoneNumber) {
+		if emailTaken || phoneTaken || p.userIdentifierTaken(ctx, email, phoneNumber) {
 			return nil, nil, InvalidArgument("signup failed. please check your credentials or try a different method")
 		}
 		return nil, nil, err

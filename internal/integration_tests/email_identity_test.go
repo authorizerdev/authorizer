@@ -229,3 +229,67 @@ func TestOwnEmailInAnotherCaseIsNotAChange(t *testing.T) {
 		require.Error(t, err, "another account's address in another case is taken")
 	})
 }
+
+// TestCaseVariantOnlyLegacyAddressIsRefused: an address an older release
+// stored only as case variants (two accounts, neither lower-case, so the
+// upgrade cannot normalise either) still cannot be taken by a signup, a
+// profile email change or an admin email change, and each is refused with the
+// service's usual conflict answer rather than an internal error.
+func TestCaseVariantOnlyLegacyAddressIsRefused(t *testing.T) {
+	cfg := getTestConfig()
+	ts := initTestSetup(t, cfg)
+	req, ctx := createContext(ts)
+	pw := "Password@123"
+
+	local := "variants_" + uuid.NewString()[:8]
+	lower := local + "@authorizer.dev"
+	stored := map[string]string{} // user id -> address as an older release stored it
+	for i, form := range []string{"V" + local[1:] + "@Authorizer.dev", strings.ToUpper(lower)} {
+		e := "placeholder" + uuid.NewString()[:8] + "@authorizer.dev"
+		res, err := ts.GraphQLProvider.SignUp(ctx, &model.SignUpRequest{Email: &e, Password: pw, ConfirmPassword: pw})
+		require.NoError(t, err, "seed %d", i)
+		stored[res.User.ID] = form
+	}
+	db, err := gorm.Open(sqlitedialect.Open(cfg.DatabaseURL+"?_pragma=busy_timeout(5000)"), &gorm.Config{})
+	require.NoError(t, err)
+	for id, form := range stored {
+		require.NoError(t, db.Exec("UPDATE authorizer_users SET email = ? WHERE id = ?", form, id).Error)
+	}
+	require.NoError(t, db.Exec("DELETE FROM authorizer_session_tokens WHERE user_id LIKE ?", "__authorizer_migration__%").Error)
+	if sqlDB, err := db.DB(); err == nil {
+		_ = sqlDB.Close()
+	}
+	restarted, err := storage.New(cfg, &storage.Dependencies{Log: ts.Logger})
+	require.NoError(t, err)
+	_ = restarted.Close()
+	for id, form := range stored {
+		u, err := ts.StorageProvider.GetUserByID(ctx, id)
+		require.NoError(t, err)
+		require.Equal(t, form, refs.StringValue(u.Email), "colliding rows are left as stored")
+	}
+
+	for _, variant := range []string{lower, "vAr" + local[3:] + "@AUTHORIZER.dev"} {
+		v := variant
+		_, err := ts.GraphQLProvider.SignUp(ctx, &model.SignUpRequest{Email: &v, Password: pw, ConfirmPassword: pw})
+		require.Error(t, err, "signup of %q", v)
+		assert.Contains(t, err.Error(), "signup failed", "refused like any taken address, not as an internal error")
+	}
+
+	otherEmail := "variants_other_" + uuid.NewString()[:8] + "@authorizer.dev"
+	other, err := ts.GraphQLProvider.SignUp(ctx, &model.SignUpRequest{Email: &otherEmail, Password: pw, ConfirmPassword: pw})
+	require.NoError(t, err)
+	login, err := ts.GraphQLProvider.Login(ctx, &model.LoginRequest{Email: &otherEmail, Password: pw})
+	require.NoError(t, err)
+	req.Header.Set("Authorization", "Bearer "+refs.StringValue(login.AccessToken))
+	_, err = ts.GraphQLProvider.UpdateProfile(ctx, &model.UpdateProfileRequest{Email: refs.NewStringRef(lower)})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "already exists")
+
+	h, err := newAdminSessionToken(ts)
+	require.NoError(t, err)
+	req.Header.Set("Authorization", "")
+	req.Header.Set("Cookie", constants.AdminCookieName+"="+h)
+	_, err = ts.GraphQLProvider.UpdateUser(ctx, &model.UpdateUserRequest{ID: other.User.ID, Email: refs.NewStringRef(strings.ToUpper(lower))})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "already exists")
+}

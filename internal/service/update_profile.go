@@ -315,6 +315,13 @@ func (p *provider) UpdateProfile(ctx context.Context, meta RequestMetadata, para
 	_, err = p.StorageProvider.UpdateUser(ctx, user)
 	if err != nil {
 		log.Debug().Err(err).Msg("Failed to update user")
+		// The pre-checks above race with concurrent writers and do not see
+		// an address held only in another letter case; storage refuses both.
+		if emailTaken, phoneTaken := identifierConflict(err); emailTaken {
+			return nil, nil, InvalidArgument("user with this email address already exists")
+		} else if phoneTaken {
+			return nil, nil, InvalidArgument("user with given phone number already exists")
+		}
 		return nil, nil, err
 	}
 	p.AuditProvider.LogEvent(applyDelegationActor(tokenData.ActorID, audit.Event{
