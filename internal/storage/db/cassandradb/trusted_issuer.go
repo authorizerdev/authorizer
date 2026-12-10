@@ -121,7 +121,7 @@ func (p *provider) GetTrustedIssuerByIssuerURL(ctx context.Context, issuerURL st
 func (p *provider) GetTrustedIssuerByOrgIDAndKind(ctx context.Context, orgID, kind string) (*schemas.TrustedIssuer, error) {
 	var issuer schemas.TrustedIssuer
 	query := fmt.Sprintf("SELECT %s FROM %s WHERE org_id = ? AND kind = ? LIMIT 1 ALLOW FILTERING", trustedIssuerColumns, KeySpace+"."+schemas.Collections.TrustedIssuer)
-	err := scanTrustedIssuer(p.db.Query(query, orgID, kind).Consistency(gocql.One).Scan, &issuer)
+	err := scanTrustedIssuer(firstRow(p.db.Query(query, orgID, kind).Consistency(gocql.One)), &issuer)
 	if err != nil {
 		return nil, err
 	}

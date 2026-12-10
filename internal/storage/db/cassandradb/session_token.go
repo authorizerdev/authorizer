@@ -47,7 +47,7 @@ func (p *provider) GetSessionTokenByUserIDAndKey(ctx context.Context, userId, ke
 	var token schemas.SessionToken
 	query := fmt.Sprintf(`SELECT id, user_id, key_name, token_value, expires_at, created_at, updated_at FROM %s WHERE user_id = ? AND key_name = ? LIMIT 1 ALLOW FILTERING`,
 		KeySpace+"."+schemas.Collections.SessionToken)
-	err := p.db.Query(query, userId, key).Consistency(gocql.One).Scan(&token.ID, &token.UserID, &token.KeyName, &token.Token, &token.ExpiresAt, &token.CreatedAt, &token.UpdatedAt)
+	err := firstRow(p.db.Query(query, userId, key).Consistency(gocql.One))(&token.ID, &token.UserID, &token.KeyName, &token.Token, &token.ExpiresAt, &token.CreatedAt, &token.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -215,7 +215,7 @@ func (p *provider) GetMFASessionByUserIDAndKey(ctx context.Context, userId, key 
 	var session schemas.MFASession
 	query := fmt.Sprintf(`SELECT id, user_id, key_name, expires_at, created_at, updated_at FROM %s WHERE user_id = ? AND key_name = ? LIMIT 1 ALLOW FILTERING`,
 		KeySpace+"."+schemas.Collections.MFASession)
-	err := p.db.Query(query, userId, key).Consistency(gocql.One).Scan(&session.ID, &session.UserID, &session.KeyName, &session.ExpiresAt, &session.CreatedAt, &session.UpdatedAt)
+	err := firstRow(p.db.Query(query, userId, key).Consistency(gocql.One))(&session.ID, &session.UserID, &session.KeyName, &session.ExpiresAt, &session.CreatedAt, &session.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}

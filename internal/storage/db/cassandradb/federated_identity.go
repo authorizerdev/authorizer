@@ -45,7 +45,7 @@ func (p *provider) AddFederatedIdentity(ctx context.Context, identity *schemas.F
 func (p *provider) GetFederatedIdentity(ctx context.Context, orgID, issuer, subject string) (*schemas.FederatedIdentity, error) {
 	var identity schemas.FederatedIdentity
 	query := fmt.Sprintf("SELECT %s FROM %s WHERE org_id = ? AND issuer = ? AND subject = ? LIMIT 1 ALLOW FILTERING", federatedIdentityColumns, KeySpace+"."+schemas.Collections.FederatedIdentity)
-	if err := scanFederatedIdentity(p.db.Query(query, orgID, issuer, subject).Consistency(gocql.One).Scan, &identity); err != nil {
+	if err := scanFederatedIdentity(firstRow(p.db.Query(query, orgID, issuer, subject).Consistency(gocql.One)), &identity); err != nil {
 		return nil, err
 	}
 	return &identity, nil
