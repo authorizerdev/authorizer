@@ -145,14 +145,10 @@ func (p *provider) CreateOrgSAMLConnection(ctx context.Context, meta RequestMeta
 		return nil, nil, err
 	}
 
-	p.AuditProvider.LogEvent(audit.Event{
+	p.logAdminEvent(ctx, meta, audit.Event{
 		Action:       constants.AuditOrgSAMLConnectionCreatedEvent,
-		Protocol:     meta.Protocol,
-		ActorType:    constants.AuditActorTypeAdmin,
 		ResourceType: constants.AuditResourceTypeOrgSAMLConnection,
 		ResourceID:   issuer.ID,
-		IPAddress:    meta.IPAddress,
-		UserAgent:    meta.UserAgent,
 	})
 	return asAPIOrgSAMLConnection(issuer), nil, nil
 }
@@ -286,14 +282,10 @@ func (p *provider) UpdateOrgSAMLConnection(ctx context.Context, meta RequestMeta
 		log.Debug().Err(err).Msg("failed UpdateTrustedIssuer (sso_saml)")
 		return nil, nil, err
 	}
-	p.AuditProvider.LogEvent(audit.Event{
+	p.logAdminEvent(ctx, meta, audit.Event{
 		Action:       constants.AuditOrgSAMLConnectionUpdatedEvent,
-		Protocol:     meta.Protocol,
-		ActorType:    constants.AuditActorTypeAdmin,
 		ResourceType: constants.AuditResourceTypeOrgSAMLConnection,
 		ResourceID:   updated.ID,
-		IPAddress:    meta.IPAddress,
-		UserAgent:    meta.UserAgent,
 	})
 	return asAPIOrgSAMLConnection(updated), nil, nil
 }
@@ -338,14 +330,10 @@ func (p *provider) DeleteOrgSAMLConnection(ctx context.Context, meta RequestMeta
 		log.Debug().Err(err).Msg("failed DeleteTrustedIssuer (sso_saml)")
 		return nil, nil, err
 	}
-	p.AuditProvider.LogEvent(audit.Event{
+	p.logAdminEvent(ctx, meta, audit.Event{
 		Action:       constants.AuditOrgSAMLConnectionDeletedEvent,
-		Protocol:     meta.Protocol,
-		ActorType:    constants.AuditActorTypeAdmin,
 		ResourceType: constants.AuditResourceTypeOrgSAMLConnection,
 		ResourceID:   issuer.ID,
-		IPAddress:    meta.IPAddress,
-		UserAgent:    meta.UserAgent,
 	})
 	return &model.Response{Message: "SAML connection deleted"}, nil, nil
 }
