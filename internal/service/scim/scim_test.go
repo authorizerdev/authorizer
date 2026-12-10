@@ -34,8 +34,6 @@ type fakeStore struct {
 	membershipRecs map[string]*schemas.OrgMembership
 	groups         map[string]*schemas.ScimGroup // by id
 	deletedTok     []string                      // user ids passed to DeleteAllSessionTokensByUserID
-	disabledOrgs   map[string]bool               // org ids that read back Enabled=false; any other id is an enabled org
-	orgDomains     map[string]string             // verified domain -> owning org id
 }
 
 func newFakeStore() *fakeStore {
@@ -45,8 +43,6 @@ func newFakeStore() *fakeStore {
 		memberships:    map[string]bool{},
 		membershipRecs: map[string]*schemas.OrgMembership{},
 		groups:         map[string]*schemas.ScimGroup{},
-		disabledOrgs:   map[string]bool{},
-		orgDomains:     map[string]string{},
 	}
 }
 
@@ -976,12 +972,8 @@ func TestPatchUser_SharedUserIdentifiersAreImmutable(t *testing.T) {
 		assert.Equal(t, "Sam", *store.users[u.ID].GivenName)
 	})
 
-	// The new address keeps its verification only inside a domain the org has
-	// verified; outside one it is an unproven IdP assertion and is cleared (see
-	// TestPatchUser_EmailChangeRequiresOrgOwnership).
-	t.Run("backward compatible: single-org user email change within a verified domain keeps verification", func(t *testing.T) {
+	t.Run("backward compatible: single-org user email change keeps verification", func(t *testing.T) {
 		p, store, _ := newSvc(t)
-		store.orgDomains["corp.com"] = "org-a"
 		u, _, err := p.CreateUser(ctx, "org-a", User{UserName: "solo@corp.com", Active: true})
 		require.NoError(t, err)
 		verified := int64(1)

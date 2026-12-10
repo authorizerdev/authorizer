@@ -16,14 +16,37 @@ import (
 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
 )
 
+// orgFakeState is the organization / verified-domain state of a fakeStore. It
+// lives beside the fake rather than in it so scim_test.go stays untouched.
+type orgFakeState struct {
+	disabled map[string]bool   // org ids that read back Enabled=false; any other id is an enabled org
+	domains  map[string]string // verified domain -> owning org id
+}
+
+var (
+	orgFakeMu     sync.Mutex
+	orgFakeStates = map[*fakeStore]*orgFakeState{}
+)
+
+func orgState(f *fakeStore) *orgFakeState {
+	orgFakeMu.Lock()
+	defer orgFakeMu.Unlock()
+	st, ok := orgFakeStates[f]
+	if !ok {
+		st = &orgFakeState{disabled: map[string]bool{}, domains: map[string]string{}}
+		orgFakeStates[f] = st
+	}
+	return st
+}
+
 func (f *fakeStore) GetOrganizationByID(_ context.Context, id string) (*schemas.Organization, error) {
-	return &schemas.Organization{ID: id, Name: id, Enabled: !f.disabledOrgs[id]}, nil
+	return &schemas.Organization{ID: id, Name: id, Enabled: !orgState(f).disabled[id]}, nil
 }
 
 // GetOrgDomainByDomain reports an unknown domain with the SQL backend's
 // not-found error, the canonical form storage.IsNotFound recognises.
 func (f *fakeStore) GetOrgDomainByDomain(_ context.Context, domain string) (*schemas.OrgDomain, error) {
-	if orgID, ok := f.orgDomains[domain]; ok {
+	if orgID, ok := orgState(f).domains[domain]; ok {
 		return &schemas.OrgDomain{ID: domain, Domain: domain, OrgID: orgID, VerifiedAt: 1}, nil
 	}
 	return nil, gorm.ErrRecordNotFound
@@ -71,11 +94,11 @@ func TestAuthenticate_DisabledOrganizationRejected(t *testing.T) {
 	seedEndpoint(t, store, "ep-a", "org-a", "s3cr3t", true)
 	ctx := context.Background()
 
-	store.disabledOrgs["org-a"] = true
+	orgState(store).disabled["org-a"] = true
 	_, err := p.Authenticate(ctx, "ep-a.s3cr3t")
 	assert.ErrorIs(t, err, ErrUnauthorized, "a disabled org's SCIM token must stop working")
 
-	store.disabledOrgs["org-a"] = false
+	orgState(store).disabled["org-a"] = false
 	org, err := p.Authenticate(ctx, "ep-a.s3cr3t")
 	require.NoError(t, err, "re-enabling the org restores its SCIM token")
 	assert.Equal(t, "org-a", org)
@@ -129,14 +152,14 @@ func TestPatchUser_EmailChangeRequiresOrgOwnership(t *testing.T) {
 		assert.ErrorIs(t, err, ErrUnmanagedIdentifier)
 	})
 
-	t.Run("SCIM-provisioned account: email may change, verification cleared outside the org's domains, sessions revoked", func(t *testing.T) {
+	t.Run("SCIM-provisioned account: email may change anywhere, verification unchanged, sessions revoked", func(t *testing.T) {
 		p, store, mem := newSvc(t)
 		seedMember(store, "org-a", "u1", "bob@acme.test", signupMethodSCIM)
 		_, err := p.PatchUser(ctx, "org-a", "u1", patchEmail("bob@other.test"))
 		require.NoError(t, err)
 		u := store.users["u1"]
 		assert.Equal(t, "bob@other.test", refs.StringValue(u.Email))
-		assert.Nil(t, u.EmailVerifiedAt, "an IdP-asserted address outside the org's verified domains is not verified")
+		assert.NotNil(t, u.EmailVerifiedAt, "an account the org created keeps its verification state, as before")
 		assert.Contains(t, mem.deleted, "u1", "sessions must be revoked on an email change")
 		assert.Contains(t, store.deletedTok, "u1")
 	})
@@ -150,7 +173,7 @@ func TestPatchUser_EmailChangeRequiresOrgOwnership(t *testing.T) {
 
 	t.Run("new address inside a verified domain keeps verification", func(t *testing.T) {
 		p, store, mem := newSvc(t)
-		store.orgDomains["acme.test"] = "org-a"
+		orgState(store).domains["acme.test"] = "org-a"
 		seedMember(store, "org-a", "u1", "bob@acme.test", signupMethodSCIM)
 		_, err := p.PatchUser(ctx, "org-a", "u1", patchEmail("robert@ACME.test"))
 		require.NoError(t, err)
@@ -160,19 +183,31 @@ func TestPatchUser_EmailChangeRequiresOrgOwnership(t *testing.T) {
 		assert.Contains(t, mem.deleted, "u1")
 	})
 
-	t.Run("non-SCIM account whose email is in the org's verified domain may change", func(t *testing.T) {
-		p, store, _ := newSvc(t)
-		store.orgDomains["acme.test"] = "org-a"
+	t.Run("in-domain account moved outside the org's verified domains loses verification", func(t *testing.T) {
+		p, store, mem := newSvc(t)
+		orgState(store).domains["acme.test"] = "org-a"
 		seedMember(store, "org-a", "u1", "bob@acme.test", constants.AuthRecipeMethodBasicAuth)
 		_, err := p.PatchUser(ctx, "org-a", "u1", patchEmail("bob@acme-new.test"))
 		require.NoError(t, err)
+		assert.Equal(t, "bob@acme-new.test", refs.StringValue(store.users["u1"].Email))
 		assert.Nil(t, store.users["u1"].EmailVerifiedAt)
+		assert.Contains(t, mem.deleted, "u1")
+	})
+
+	t.Run("in-domain account moved within the org's verified domains keeps verification", func(t *testing.T) {
+		p, store, _ := newSvc(t)
+		orgState(store).domains["acme.test"] = "org-a"
+		orgState(store).domains["acme-eu.test"] = "org-a"
+		seedMember(store, "org-a", "u1", "bob@acme.test", constants.AuthRecipeMethodBasicAuth)
+		_, err := p.PatchUser(ctx, "org-a", "u1", patchEmail("bob@acme-eu.test"))
+		require.NoError(t, err)
+		assert.NotNil(t, store.users["u1"].EmailVerifiedAt)
 	})
 
 	t.Run("another org's verified domain and a subdomain do not count", func(t *testing.T) {
 		p, store, _ := newSvc(t)
-		store.orgDomains["acme.test"] = "org-b"
-		store.orgDomains["corp.test"] = "org-a"
+		orgState(store).domains["acme.test"] = "org-b"
+		orgState(store).domains["corp.test"] = "org-a"
 		seedMember(store, "org-a", "u1", "bob@acme.test", constants.AuthRecipeMethodBasicAuth)
 		seedMember(store, "org-a", "u2", "eve@sub.corp.test", constants.AuthRecipeMethodBasicAuth)
 		_, err := p.PatchUser(ctx, "org-a", "u1", patchEmail("x@evil.test"))
@@ -239,7 +274,7 @@ func TestDeprovision_GlobalAccountOnlyForManagedUsers(t *testing.T) {
 
 	t.Run("in-domain sole member: global account deactivated", func(t *testing.T) {
 		p, store, _ := newSvc(t)
-		store.orgDomains["acme.test"] = "org-a"
+		orgState(store).domains["acme.test"] = "org-a"
 		seedMember(store, "org-a", "u1", "bob@acme.test", constants.AuthRecipeMethodBasicAuth)
 		_, err := p.SetActive(ctx, "org-a", "u1", false)
 		require.NoError(t, err)
@@ -249,7 +284,7 @@ func TestDeprovision_GlobalAccountOnlyForManagedUsers(t *testing.T) {
 
 func TestEmailInVerifiedOrgDomain(t *testing.T) {
 	_, store, _ := newSvc(t)
-	store.orgDomains["acme.test"] = "org-a"
+	orgState(store).domains["acme.test"] = "org-a"
 	ctx := context.Background()
 	cases := map[string]bool{
 		"bob@acme.test":      true,

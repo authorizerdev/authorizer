@@ -996,10 +996,12 @@ func (p *provider) patchUser(ctx context.Context, orgID, userID string, patch Us
 				if err := p.requireIdentifierOwnership(ctx, orgID, &original); err != nil {
 					return nil, err
 				}
-				// The IdP asserts the new address; it has not been proven here.
-				// It stays verified only inside a domain this org has proven it
-				// controls.
-				if !p.inVerifiedOrgDomain(ctx, orgID, email) {
+				// An account the org created through SCIM keeps its verification
+				// state, as before. An account the org manages only because its
+				// address is in one of the org's verified domains loses that basis
+				// when moved outside them: the new address is an unproven IdP
+				// assertion, so it is no longer verified.
+				if !scimProvisioned(&original) && !p.inVerifiedOrgDomain(ctx, orgID, email) {
 					user.EmailVerifiedAt = nil
 				}
 				emailChanged = true

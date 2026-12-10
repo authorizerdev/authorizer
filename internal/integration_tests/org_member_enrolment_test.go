@@ -186,6 +186,14 @@ func TestOrgAdminEnrolmentIsBoundToVerifiedDomains(t *testing.T) {
 		})
 		require.Equal(t, http.StatusCreated, resp.StatusCode)
 		id := body["id"].(string)
+		// Mark it verified so the test can show an org-created account keeps its
+		// verification state across an email change (unchanged behaviour).
+		created, err := ts.StorageProvider.GetUserByID(ctx, id)
+		require.NoError(t, err)
+		verifiedAt := time.Now().Unix()
+		created.EmailVerifiedAt = &verifiedAt
+		_, err = ts.StorageProvider.UpdateUser(ctx, created)
+		require.NoError(t, err)
 		newMail := "moved-" + uuid.NewString() + "@elsewhere.test"
 		resp, _ = scimDo(t, base, http.MethodPatch, "/scim/v2/Users/"+id, ep.Token, map[string]any{
 			"Operations": []map[string]any{{"op": "replace", "path": "userName", "value": newMail}},
@@ -194,7 +202,7 @@ func TestOrgAdminEnrolmentIsBoundToVerifiedDomains(t *testing.T) {
 		u, err := ts.StorageProvider.GetUserByID(ctx, id)
 		require.NoError(t, err)
 		assert.Equal(t, newMail, refs.StringValue(u.Email))
-		assert.Nil(t, u.EmailVerifiedAt, "an address outside the org's verified domains is not verified")
+		assert.NotNil(t, u.EmailVerifiedAt, "an account the org created keeps its verification state")
 
 		resp, _ = scimDo(t, base, http.MethodPatch, "/scim/v2/Users/"+id, ep.Token, map[string]any{
 			"Operations": []map[string]any{{"op": "replace", "path": "active", "value": false}},
@@ -204,6 +212,23 @@ func TestOrgAdminEnrolmentIsBoundToVerifiedDomains(t *testing.T) {
 		require.NoError(t, err)
 		assert.False(t, u.IsActive)
 		assert.NotNil(t, u.RevokedTimestamp)
+	})
+
+	t.Run("in-domain account enrolled by an org-admin: moving it outside the org's domains clears verification", func(t *testing.T) {
+		userID, _, _ := signupAt(domainA)
+		asUser(adminTok)
+		_, err := ts.GraphQLProvider.AddOrgMember(ctx, &model.AddOrgMemberRequest{OrgID: orgA.ID, UserID: userID})
+		require.NoError(t, err)
+
+		newMail := "out-" + uuid.NewString() + "@elsewhere.test"
+		resp, _ := scimDo(t, base, http.MethodPatch, "/scim/v2/Users/"+userID, ep.Token, map[string]any{
+			"Operations": []map[string]any{{"op": "replace", "path": "userName", "value": newMail}},
+		})
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		u, err := ts.StorageProvider.GetUserByID(ctx, userID)
+		require.NoError(t, err)
+		assert.Equal(t, newMail, refs.StringValue(u.Email))
+		assert.Nil(t, u.EmailVerifiedAt, "the org vouched for the address only through its verified domain")
 	})
 
 	t.Run("in-domain account enrolled by an org-admin: email change keeps verification inside the domain and revokes sessions", func(t *testing.T) {
