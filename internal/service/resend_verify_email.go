@@ -9,6 +9,7 @@ import (
 	"github.com/authorizerdev/authorizer/internal/audit"
 	"github.com/authorizerdev/authorizer/internal/constants"
 	"github.com/authorizerdev/authorizer/internal/graph/model"
+	"github.com/authorizerdev/authorizer/internal/refs"
 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
 	"github.com/authorizerdev/authorizer/internal/token"
 	"github.com/authorizerdev/authorizer/internal/utils"
@@ -24,7 +25,9 @@ import (
 func (p *provider) ResendVerifyEmail(ctx context.Context, meta RequestMetadata, params *model.ResendVerifyEmailRequest) (*model.Response, *ResponseSideEffects, error) {
 	log := p.Log.With().Str("func", "ResendVerifyEmail").Logger()
 
-	params.Email = strings.ToLower(params.Email)
+	// Trimmed, not lower-cased: storage resolves the address case-insensitively,
+	// and an older account stored in mixed case is only found by its exact form.
+	params.Email = strings.TrimSpace(params.Email)
 
 	log = log.With().Str("email", params.Email).Str("identifier", params.Identifier).Logger()
 	if !validators.IsValidEmail(params.Email) {
@@ -51,6 +54,8 @@ func (p *provider) ResendVerifyEmail(ctx context.Context, meta RequestMetadata, 
 		log.Debug().Err(err).Str("reason", "user_not_found").Msg("resend verify email silently dropped")
 		return genericResponse, nil, nil
 	}
+	// Use the account's stored address from here on, whatever case was typed.
+	params.Email = refs.StringValue(user.Email)
 
 	hostname := meta.HostURL
 	// The redirect the new link lands on. Reuse the pending request's when

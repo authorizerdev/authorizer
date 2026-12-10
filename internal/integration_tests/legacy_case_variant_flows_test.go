@@ -1,0 +1,259 @@
+package integration_tests
+
+import (
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+
+	"github.com/authorizerdev/authorizer/internal/config"
+	"github.com/authorizerdev/authorizer/internal/constants"
+	"github.com/authorizerdev/authorizer/internal/crypto"
+	"github.com/authorizerdev/authorizer/internal/graph/model"
+	"github.com/authorizerdev/authorizer/internal/refs"
+	"github.com/authorizerdev/authorizer/internal/storage"
+	"github.com/authorizerdev/authorizer/internal/storage/db/sql/sqlitedialect"
+	"github.com/authorizerdev/authorizer/internal/storage/schemas"
+)
+
+// emailFlowConfig enables every email-driven flow these tests exercise. The
+// SMTP host is unreachable on purpose: sends run in the background and their
+// failure does not affect the response.
+func emailFlowConfig() *config.Config {
+	cfg := getTestConfig()
+	cfg.EnableMagicLinkLogin = true
+	cfg.EnableEmailVerification = true
+	cfg.IsEmailServiceEnabled = true
+	cfg.EnableEmailOTP = true
+	cfg.EnableMFA = true
+	cfg.SMTPHost = "localhost"
+	cfg.SMTPPort = 1025
+	cfg.SMTPSenderEmail = "test@authorizer.dev"
+	cfg.SMTPSenderName = "Test"
+	cfg.SMTPLocalName = "Test"
+	cfg.SMTPSkipTLSVerification = true
+	return cfg
+}
+
+// seedCaseVariantLegacyPair stores two accounts the way an older release could
+// have: two case variants of one address and no lower-case row. The startup
+// migration cannot normalise either without a collision, so both stay exactly
+// as stored. Returns user id -> stored address.
+func seedCaseVariantLegacyPair(t *testing.T, ts *testSetup, cfg *config.Config) (lower string, stored map[string]string) {
+	t.Helper()
+	_, ctx := createContext(ts)
+	local := "legacyflow_" + uuid.NewString()[:8]
+	lower = local + "@authorizer.dev"
+	stored = map[string]string{}
+	for i, form := range []string{"L" + local[1:] + "@Authorizer.dev", strings.ToUpper(lower)} {
+		u, err := ts.StorageProvider.AddUser(ctx, &schemas.User{
+			Email:         refs.NewStringRef("placeholder" + uuid.NewString()[:8] + "@authorizer.dev"),
+			SignupMethods: constants.AuthRecipeMethodBasicAuth,
+			Roles:         "user",
+		})
+		require.NoError(t, err, "seed %d", i)
+		stored[u.ID] = form
+	}
+	db, err := gorm.Open(sqlitedialect.Open(cfg.DatabaseURL+"?_pragma=busy_timeout(5000)"), &gorm.Config{})
+	require.NoError(t, err)
+	for id, form := range stored {
+		require.NoError(t, db.Exec("UPDATE authorizer_users SET email = ?, email_verified_at = NULL WHERE id = ?", form, id).Error)
+	}
+	require.NoError(t, db.Exec("DELETE FROM authorizer_session_tokens WHERE user_id LIKE ?", "__authorizer_migration__%").Error)
+	if sqlDB, err := db.DB(); err == nil {
+		_ = sqlDB.Close()
+	}
+	restarted, err := storage.New(cfg, &storage.Dependencies{Log: ts.Logger})
+	require.NoError(t, err)
+	_ = restarted.Close()
+	for id, form := range stored {
+		u, err := ts.StorageProvider.GetUserByID(ctx, id)
+		require.NoError(t, err)
+		require.Equal(t, form, refs.StringValue(u.Email), "colliding legacy rows stay as stored")
+	}
+	return lower, stored
+}
+
+// TestMagicLinkLoginForCaseVariantLegacyAccount: a legacy account whose
+// address could not be normalised must get its magic link when the address is
+// typed exactly as stored. Lower-casing the input first found no account, fell
+// into the signup branch, had the new account refused by storage, and then
+// dereferenced the nil user.
+func TestMagicLinkLoginForCaseVariantLegacyAccount(t *testing.T) {
+	cfg := emailFlowConfig()
+	ts := initTestSetup(t, cfg)
+	_, ctx := createContext(ts)
+	lower, stored := seedCaseVariantLegacyPair(t, ts, cfg)
+
+	for id, form := range stored {
+		res, err := ts.GraphQLProvider.MagicLinkLogin(ctx, &model.MagicLinkLoginRequest{Email: form})
+		require.NoError(t, err, "magic link for %q", form)
+		require.NotNil(t, res)
+		vr, err := ts.StorageProvider.GetVerificationRequestByEmail(ctx, form, constants.VerificationTypeMagicLinkLogin)
+		require.NoError(t, err, "a magic link must be issued to %q", form)
+		assert.Equal(t, form, vr.Email, "the request is keyed by the account's stored address")
+		_, err = ts.StorageProvider.GetUserByID(ctx, id)
+		require.NoError(t, err)
+	}
+
+	// The lower-case form matches neither account exactly. Storage refuses to
+	// create a third account for it; the caller gets the same generic answer as
+	// any other address, never an error or a crash.
+	res, err := ts.GraphQLProvider.MagicLinkLogin(ctx, &model.MagicLinkLoginRequest{Email: lower})
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	_, err = ts.StorageProvider.GetUserByEmail(ctx, lower)
+	if err == nil {
+		u, _ := ts.StorageProvider.GetUserByEmail(ctx, lower)
+		_, known := stored[u.ID]
+		assert.True(t, known, "no new account may be created for a case variant of a legacy address")
+	}
+}
+
+// TestConcurrentMagicLinkSignupCreatesOneAccount: parallel magic-link
+// requests for a new address race to create it. Storage lets exactly one win;
+// the losers must answer normally instead of crashing on the refused create.
+func TestConcurrentMagicLinkSignupCreatesOneAccount(t *testing.T) {
+	rec := newEventRecorder(t)
+	cfg := emailFlowConfig()
+	cfg.Env = constants.E2EEnv // lets webhook delivery reach the loopback recorder
+	ts := initTestSetup(t, cfg)
+	_, ctx := createContext(ts)
+	h, err := newAdminSessionToken(ts)
+	require.NoError(t, err)
+	ts.GinContext.Request.Header.Set("Cookie", constants.AdminCookieName+"="+h)
+	desc := "user.created recorder"
+	_, err = ts.GraphQLProvider.AddWebhook(ctx, &model.AddWebhookRequest{
+		EventName: constants.UserCreatedWebhookEvent, Endpoint: rec.srv.URL, Enabled: true, EventDescription: &desc,
+	})
+	require.NoError(t, err)
+	ts.GinContext.Request.Header.Del("Cookie")
+	email := "magic_race_" + uuid.NewString()[:8] + "@authorizer.dev"
+
+	const n = 8
+	var wg sync.WaitGroup
+	errs := make([]error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					errs[i] = assert.AnError
+					t.Errorf("magic link request %d panicked: %v", i, r)
+				}
+			}()
+			_, errs[i] = ts.GraphQLProvider.MagicLinkLogin(ctx, &model.MagicLinkLoginRequest{Email: email})
+		}(i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		assert.NoError(t, err, "request %d", i)
+	}
+	u, err := ts.StorageProvider.GetUserByEmail(ctx, email)
+	require.NoError(t, err)
+	db, err := gorm.Open(sqlitedialect.Open(cfg.DatabaseURL+"?_pragma=busy_timeout(5000)"), &gorm.Config{})
+	require.NoError(t, err)
+	var count int64
+	require.NoError(t, db.Raw("SELECT COUNT(*) FROM authorizer_users WHERE lower(email) = ?", email).Scan(&count).Error)
+	if sqlDB, err := db.DB(); err == nil {
+		_ = sqlDB.Close()
+	}
+	assert.Equal(t, int64(1), count, "exactly one account for %s (got id %s)", email, u.ID)
+
+	// Only the request that created the account may announce it. A refused
+	// create used to carry on with the unsaved user and emit user.created for
+	// an account that does not exist.
+	require.Positive(t, rec.countOf(constants.UserCreatedWebhookEvent))
+	time.Sleep(1500 * time.Millisecond) // let any further deliveries land
+	assert.Equal(t, 1, rec.countOf(constants.UserCreatedWebhookEvent), "user.created exactly once")
+}
+
+// TestResendVerifyEmailForCaseVariantLegacyAccount: an unverified legacy
+// account whose address could not be normalised must be able to ask for a
+// new verification link by typing its address exactly as stored.
+func TestResendVerifyEmailForCaseVariantLegacyAccount(t *testing.T) {
+	cfg := emailFlowConfig()
+	ts := initTestSetup(t, cfg)
+	_, ctx := createContext(ts)
+	_, stored := seedCaseVariantLegacyPair(t, ts, cfg)
+
+	for _, form := range stored {
+		_, err := ts.GraphQLProvider.ResendVerifyEmail(ctx, &model.ResendVerifyEmailRequest{
+			Email:      form,
+			Identifier: constants.VerificationTypeBasicAuthSignup,
+		})
+		require.NoError(t, err)
+		vr, err := ts.StorageProvider.GetVerificationRequestByEmail(ctx, form, constants.VerificationTypeBasicAuthSignup)
+		require.NoError(t, err, "a verification link must be issued to %q", form)
+		assert.Equal(t, form, vr.Email)
+	}
+}
+
+// TestResendOTPForCaseVariantLegacyAccount: a legacy account whose address
+// could not be normalised has its OTP stored under that exact address; a
+// resend requested with that address must find the account and the OTP.
+func TestResendOTPForCaseVariantLegacyAccount(t *testing.T) {
+	cfg := emailFlowConfig()
+	ts := initTestSetup(t, cfg)
+	_, ctx := createContext(ts)
+	_, stored := seedCaseVariantLegacyPair(t, ts, cfg)
+
+	for id, form := range stored {
+		u, err := ts.StorageProvider.GetUserByID(ctx, id)
+		require.NoError(t, err)
+		u.IsMultiFactorAuthEnabled = refs.NewBoolRef(true)
+		_, err = ts.StorageProvider.UpdateUser(ctx, u)
+		require.NoError(t, err)
+		old := crypto.HashOTP("111111", cfg.JWTSecret)
+		_, err = ts.StorageProvider.UpsertOTP(ctx, &schemas.OTP{
+			Email:     form,
+			Otp:       old,
+			ExpiresAt: time.Now().Add(5 * time.Minute).Unix(),
+		})
+		require.NoError(t, err)
+
+		res, err := ts.GraphQLProvider.ResendOTP(ctx, &model.ResendOTPRequest{Email: refs.NewStringRef(form)})
+		require.NoError(t, err, "resend for %q", form)
+		require.NotNil(t, res)
+		row, err := ts.StorageProvider.GetOTPByEmail(ctx, form)
+		require.NoError(t, err)
+		assert.Equal(t, form, row.Email)
+		assert.NotEqual(t, old, row.Otp, "a fresh code must replace the old one for %q", form)
+	}
+}
+
+// TestInviteMembersSkipsCaseVariantLegacyAddress: inviting an address held
+// only by legacy case-variant accounts must skip it like any existing address,
+// not fail the whole invite with an internal error, and must still invite the
+// other addresses in the same request.
+func TestInviteMembersSkipsCaseVariantLegacyAddress(t *testing.T) {
+	cfg := emailFlowConfig()
+	ts := initTestSetup(t, cfg)
+	lower, stored := seedCaseVariantLegacyPair(t, ts, cfg)
+	req, ctx := createContext(ts)
+	fresh := "invite_fresh_" + uuid.NewString()[:8] + "@authorizer.dev"
+
+	h, err := newAdminSessionToken(ts)
+	require.NoError(t, err)
+	req.Header.Set("Cookie", constants.AdminCookieName+"="+h)
+	res, err := ts.GraphQLProvider.InviteMembers(ctx, &model.InviteMemberRequest{
+		Emails:      []string{lower, fresh},
+		RedirectURI: refs.NewStringRef("http://localhost:3000/"),
+	})
+	require.NoError(t, err, "a held address is skipped, not an internal error")
+	require.NotNil(t, res)
+	invited := map[string]bool{}
+	for _, u := range res.Users {
+		invited[strings.ToLower(refs.StringValue(u.Email))] = true
+		_, legacy := stored[u.ID]
+		assert.False(t, legacy, "a legacy account must not be returned as newly invited")
+	}
+	assert.True(t, invited[fresh], "the other address in the request is still invited")
+	assert.False(t, invited[lower], "the held address is not invited again")
+}

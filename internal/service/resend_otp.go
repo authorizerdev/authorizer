@@ -24,7 +24,9 @@ import (
 //
 // Permissions: none.
 func (p *provider) ResendOTP(ctx context.Context, meta RequestMetadata, params *model.ResendOTPRequest) (*model.Response, *ResponseSideEffects, error) {
-	email := strings.ToLower(strings.Trim(refs.StringValue(params.Email), " "))
+	// Trimmed, not lower-cased: storage resolves the address case-insensitively,
+	// and an older account stored in mixed case is only found by its exact form.
+	email := strings.TrimSpace(refs.StringValue(params.Email))
 	phoneNumber := strings.Trim(refs.StringValue(params.PhoneNumber), " ")
 	log := p.Log.With().Str("func", "ResendOTP").Str("email", email).Str("phone_number", phoneNumber).Logger()
 	side := &ResponseSideEffects{}
@@ -59,7 +61,7 @@ func (p *provider) ResendOTP(ctx context.Context, meta RequestMetadata, params *
 			return nil, nil, InvalidArgument("email or phone number is required")
 		}
 		// Drive the rest of the flow off the resolved account, preferring email.
-		email = strings.ToLower(strings.Trim(refs.StringValue(user.Email), " "))
+		email = strings.TrimSpace(refs.StringValue(user.Email))
 		phoneNumber = strings.Trim(refs.StringValue(user.PhoneNumber), " ")
 		if email != "" {
 			phoneNumber = ""
@@ -80,6 +82,8 @@ func (p *provider) ResendOTP(ctx context.Context, meta RequestMetadata, params *
 				Message: "If an account exists, an OTP has been sent",
 			}, nil, nil
 		}
+		// Look up the OTP and send to the account's stored address.
+		email = refs.StringValue(user.Email)
 	} else {
 		isSMSServiceEnabled = p.Config.IsSMSServiceEnabled
 		if !isSMSServiceEnabled {
