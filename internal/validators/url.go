@@ -10,10 +10,8 @@ import (
 // Standard ports (80/443) and absent ports are omitted so that
 // "https://example.com" and "https://example.com:443" both normalise to "example.com".
 //
-// It deliberately discards the scheme. That is right for the questions it is
-// still used for — "is this entry a wildcard?" and matching an allowlist entry
-// that names no scheme — and wrong for an entry that does name one: see
-// originParts.
+// It deliberately discards the scheme; originMatches applies the one scheme
+// rule (an https entry admits only https) separately.
 func normalizeOrigin(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if explicitScheme(raw) == "" {
@@ -44,29 +42,6 @@ func explicitScheme(raw string) string {
 	return ""
 }
 
-// originParts splits raw into its explicit scheme ("" when it names none) and
-// its host[:port].
-//
-// Without a scheme the host[:port] is normalizeOrigin's, unchanged. With one,
-// only THAT scheme's default port is dropped, so the pair is a real origin
-// (RFC 6454 §4): https://h and https://h:443 are one origin, while https://h:80
-// and http://h:443 are not https://h.
-func originParts(raw string) (scheme, hostport string) {
-	scheme = explicitScheme(raw)
-	if scheme == "" {
-		return "", normalizeOrigin(raw)
-	}
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil {
-		return scheme, normalizeOrigin(raw)
-	}
-	host, port := u.Hostname(), u.Port()
-	if port == "" || (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
-		return scheme, host
-	}
-	return scheme, host + ":" + port
-}
-
 // IsWildcardOrigin reports whether one configured allowlist entry means "any
 // host". It is THE single definition of that question: internal/http_handlers'
 // CORS and CSRF middleware and cmd's startup warning all call it, because when
@@ -87,11 +62,19 @@ func IsWildcardOrigin(configured string) bool {
 // originMatches reports whether candidate — a URL or origin as received — is
 // permitted by one configured allowlist entry.
 //
-// An entry that names a scheme admits only that scheme. Comparing host[:port]
-// alone let "https://app.example.com" admit http://app.example.com as well, so
-// a network attacker on the cleartext origin received redirect-borne tokens and
-// passed credentialed CORS. An entry with no scheme ("app.example.com",
+// An https entry admits only https. Comparing host[:port] alone let
+// "https://app.example.com" admit http://app.example.com as well, so a network
+// attacker on the cleartext origin received redirect-borne tokens and passed
+// credentialed CORS. The scheme is compared case-insensitively (RFC 3986 §3.1).
+//
+// An http entry keeps admitting https on the same host and port: that is an
+// upgrade, not a downgrade, and a site that moved to https usually still has
+// its old http entry configured. An entry with no scheme ("app.example.com",
 // "*.example.com") keeps its existing meaning: any http(s) origin on that host.
+//
+// Host and port are compared exactly as before the scheme check existed
+// (normalizeOrigin: the default ports 80 and 443 both drop), so the only
+// candidates this rule turns away are non-https ones under an https entry.
 //
 // An exact origin is compared as a STRING. It used to be spliced into a regex:
 // `https://login.acme.com` became `^login.acme.com$`, in which every "." matches
@@ -117,12 +100,10 @@ func originMatches(configured, candidate string) bool {
 		return false
 	}
 
-	scheme, pattern := originParts(configured)
-	if scheme == "" {
-		return hostMatches(pattern, normalizeOrigin(candidate))
+	if explicitScheme(configured) == "https" && explicitScheme(candidate) != "https" {
+		return false
 	}
-	candidateScheme, candidateHostPort := originParts(candidate)
-	return candidateScheme == scheme && hostMatches(pattern, candidateHostPort)
+	return hostMatches(normalizeOrigin(configured), normalizeOrigin(candidate))
 }
 
 // hostMatches reports whether candidate host[:port] matches the allowlist
