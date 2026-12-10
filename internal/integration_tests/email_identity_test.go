@@ -121,7 +121,9 @@ func TestLegacyMixedCaseEmailUserKeepsWorking(t *testing.T) {
 	userID := res.User.ID
 
 	// Rewrite the row to what 2.5.2 stored: the address exactly as typed.
-	db, err := gorm.Open(sqlitedialect.Open(cfg.DatabaseURL), &gorm.Config{})
+	// Same busy timeout as the provider: the server's own background writes
+	// (sessions, audit events) may briefly hold the write lock.
+	db, err := gorm.Open(sqlitedialect.Open(cfg.DatabaseURL+"?_pragma=busy_timeout(5000)"), &gorm.Config{})
 	require.NoError(t, err)
 	require.NoError(t, db.Exec("UPDATE authorizer_users SET email = ? WHERE id = ?", stored, userID).Error)
 	if sqlDB, err := db.DB(); err == nil {
