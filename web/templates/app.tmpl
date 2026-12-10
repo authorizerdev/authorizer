@@ -10,7 +10,7 @@
 		<link rel="icon" type="image/png" sizes="32x32" href="/app/favicon_io/favicon-32x32.png">
 		<link rel="icon" type="image/png" sizes="16x16" href="/app/favicon_io/favicon-16x16.png">
     <link rel="stylesheet" href="/app/build/index.css">
-    <script>
+    <script nonce="{{.csp_nonce}}">
      window.__authorizer__ = {{.data | json}};
     </script>
   </head>
