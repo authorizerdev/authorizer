@@ -3,6 +3,8 @@ package storage
 import (
 	"context"
 	"errors"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,20 +18,43 @@ import (
 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
 )
 
-// scanCounter counts the full user listing the identifier migration does, and
-// can make it fail.
+func TestMain(m *testing.M) {
+	// Tests drive the migration directly; New must not race them with a
+	// background run. TestStartupDoesNotWaitForMigration turns it back on.
+	autoMigrateUserIdentifiers = false
+	// Several pages even on a small test table.
+	migrationPageSize = 50
+	os.Exit(m.Run())
+}
+
+// scansPerRun is the number of full user scans one completed migration makes:
+// two passes of two steps (claim, normalise).
+const scansPerRun = 4
+
+// scanCounter counts the full user scans the identifier migration starts, can
+// make them fail, and can run a hook when a scan has read its last page.
 type scanCounter struct {
 	Provider
 	scans atomic.Int32
 	fail  atomic.Bool
+	// afterScan runs once, when the first complete scan has returned its
+	// last page.
+	afterScan func()
+	once      sync.Once
 }
 
-func (c *scanCounter) ListUsersWithUnnormalizedEmail(ctx context.Context) ([]*schemas.User, error) {
-	c.scans.Add(1)
-	if c.fail.Load() {
-		return nil, errors.New("listing failed")
+func (c *scanCounter) ListUsersWithUnnormalizedEmail(ctx context.Context, cursor string, limit int) ([]*schemas.User, string, error) {
+	if cursor == "" {
+		c.scans.Add(1)
 	}
-	return c.Provider.ListUsersWithUnnormalizedEmail(ctx)
+	if c.fail.Load() {
+		return nil, "", errors.New("listing failed")
+	}
+	users, next, err := c.Provider.ListUsersWithUnnormalizedEmail(ctx, cursor, limit)
+	if err == nil && next == "" && c.afterScan != nil {
+		c.once.Do(c.afterScan)
+	}
+	return users, next, err
 }
 
 func resetMigrationState(ctx context.Context, p Provider) {
@@ -50,11 +75,30 @@ func migrationDone(ctx context.Context, t *testing.T, p Provider) bool {
 	return true
 }
 
-// TestUserIdentifierMigrationRunsOnce: the startup migration scans the users
-// table once per database, not on every start; with several instances starting
+func migrationLocked(ctx context.Context, t *testing.T, p Provider) bool {
+	t.Helper()
+	r := migrationRow(userIdentifiersMigration + ":lock")
+	_, err := p.GetSessionTokenByUserIDAndKey(ctx, r.UserID, r.KeyName)
+	if IsNotFound(err) {
+		return false
+	}
+	require.NoError(t, err)
+	return true
+}
+
+// shortenMigrationTimings makes a migration run take milliseconds.
+func shortenMigrationTimings(t *testing.T, recheck, lease time.Duration) {
+	prevRecheck, prevLease := migrationRecheckDelay, migrationLease
+	migrationRecheckDelay, migrationLease = recheck, lease
+	t.Cleanup(func() { migrationRecheckDelay, migrationLease = prevRecheck, prevLease })
+}
+
+// TestUserIdentifierMigrationRunsOnce: the migration scans the users table
+// once per database, not on every start; with several instances starting
 // together exactly one runs it; an instance that died holding the lock is
 // taken over; and a migration that did not finish runs again.
 func TestUserIdentifierMigrationRunsOnce(t *testing.T) {
+	shortenMigrationTimings(t, 20*time.Millisecond, 15*time.Minute)
 	for _, dbType := range getTestDBTypes() {
 		t.Run(dbType, func(t *testing.T) {
 			_, raw := identityTestProvider(t, dbType)
@@ -67,12 +111,13 @@ func TestUserIdentifierMigrationRunsOnce(t *testing.T) {
 				resetMigrationState(ctx, raw)
 				c.scans.Store(0)
 				migrateUserIdentifiers(ctx, c, &logger)
-				assert.EqualValues(t, 1, c.scans.Load())
+				assert.EqualValues(t, scansPerRun, c.scans.Load())
 				assert.True(t, migrationDone(ctx, t, raw))
+				assert.False(t, migrationLocked(ctx, t, raw), "the lock is released")
 				for i := 0; i < 3; i++ {
 					migrateUserIdentifiers(ctx, c, &logger)
 				}
-				assert.EqualValues(t, 1, c.scans.Load(), "a completed migration must not scan again")
+				assert.EqualValues(t, scansPerRun, c.scans.Load(), "a completed migration must not scan again")
 			})
 
 			t.Run("concurrent starts run it once", func(t *testing.T) {
@@ -87,7 +132,7 @@ func TestUserIdentifierMigrationRunsOnce(t *testing.T) {
 					}()
 				}
 				wg.Wait()
-				assert.EqualValues(t, 1, c.scans.Load())
+				assert.EqualValues(t, scansPerRun, c.scans.Load())
 				assert.True(t, migrationDone(ctx, t, raw))
 			})
 
@@ -114,7 +159,7 @@ func TestUserIdentifierMigrationRunsOnce(t *testing.T) {
 				require.NoError(t, err)
 				require.True(t, ok)
 				migrateUserIdentifiers(ctx, c, &logger)
-				assert.EqualValues(t, 1, c.scans.Load())
+				assert.EqualValues(t, scansPerRun, c.scans.Load())
 				assert.True(t, migrationDone(ctx, t, raw))
 			})
 
@@ -124,11 +169,232 @@ func TestUserIdentifierMigrationRunsOnce(t *testing.T) {
 				c.fail.Store(true)
 				migrateUserIdentifiers(ctx, c, &logger)
 				assert.False(t, migrationDone(ctx, t, raw))
+				assert.False(t, migrationLocked(ctx, t, raw), "the lock is released")
 				c.fail.Store(false)
 				migrateUserIdentifiers(ctx, c, &logger)
-				assert.EqualValues(t, 2, c.scans.Load())
+				assert.EqualValues(t, 1+scansPerRun, c.scans.Load())
 				assert.True(t, migrationDone(ctx, t, raw))
 			})
+
+			t.Run("a cancelled run stops and releases its lock", func(t *testing.T) {
+				shortenMigrationTimings(t, time.Hour, 15*time.Minute)
+				resetMigrationState(ctx, raw)
+				c.scans.Store(0)
+				runCtx, cancel := context.WithCancel(ctx)
+				finished := make(chan struct{})
+				go func() {
+					defer close(finished)
+					migrateUserIdentifiers(runCtx, c, &logger)
+				}()
+				require.Eventually(t, func() bool { return c.scans.Load() == 2 }, 10*time.Second, 10*time.Millisecond,
+					"the first pass runs")
+				cancel()
+				select {
+				case <-finished:
+				case <-time.After(5 * time.Second):
+					t.Fatal("the run did not stop when its context was cancelled")
+				}
+				assert.False(t, migrationDone(ctx, t, raw))
+				assert.False(t, migrationLocked(ctx, t, raw), "the lock is released")
+			})
+		})
+	}
+}
+
+// TestUserIdentifierMigrationRenewsItsLock: a run that lasts longer than the
+// lease keeps its lock, so another instance starting meanwhile does not take
+// it over and run the migration a second time.
+func TestUserIdentifierMigrationRenewsItsLock(t *testing.T) {
+	// The lock's timestamp has one-second resolution, so the lease must span
+	// a few seconds.
+	shortenMigrationTimings(t, 6*time.Second, 3*time.Second)
+	for _, dbType := range getTestDBTypes() {
+		t.Run(dbType, func(t *testing.T) {
+			_, raw := identityTestProvider(t, dbType)
+			ctx := context.Background()
+			logger := zerolog.New(zerolog.NewTestWriter(t)).Level(zerolog.WarnLevel)
+			resetMigrationState(ctx, raw)
+			t.Cleanup(func() { resetMigrationState(ctx, raw) })
+
+			first := &scanCounter{Provider: raw}
+			finished := make(chan struct{})
+			go func() {
+				defer close(finished)
+				migrateUserIdentifiers(ctx, first, &logger)
+			}()
+			// Well past the lease, while the first run waits for its second
+			// pass.
+			time.Sleep(3 * migrationLease / 2)
+			second := &scanCounter{Provider: raw}
+			migrateUserIdentifiers(ctx, second, &logger)
+			assert.EqualValues(t, 0, second.scans.Load(), "a renewed lock must not be taken over")
+
+			select {
+			case <-finished:
+			case <-time.After(30 * time.Second):
+				t.Fatal("the first run did not finish")
+			}
+			assert.EqualValues(t, scansPerRun, first.scans.Load())
+			assert.True(t, migrationDone(ctx, t, raw))
+		})
+	}
+}
+
+// TestUserIdentifierMigrationSecondPass: a mixed-case row an older release
+// writes after the first pass (a replica not yet upgraded, during a rolling
+// upgrade) is normalised by the second pass before completion is recorded.
+func TestUserIdentifierMigrationSecondPass(t *testing.T) {
+	shortenMigrationTimings(t, 50*time.Millisecond, 15*time.Minute)
+	for _, dbType := range getTestDBTypes() {
+		t.Run(dbType, func(t *testing.T) {
+			p, raw := identityTestProvider(t, dbType)
+			ctx := context.Background()
+			logger := zerolog.New(zerolog.NewTestWriter(t)).Level(zerolog.WarnLevel)
+			resetMigrationState(ctx, raw)
+			t.Cleanup(func() { resetMigrationState(ctx, raw) })
+
+			local := uniqueLocal("late")
+			mixed := "L" + local[1:] + "@Example.com"
+			var late *schemas.User
+			c := &scanCounter{Provider: raw}
+			c.afterScan = func() {
+				var err error
+				late, err = raw.AddUser(ctx, newTestUser(refs.NewStringRef(mixed), nil))
+				require.NoError(t, err)
+			}
+			migrateUserIdentifiers(ctx, c, &logger)
+			require.NotNil(t, late)
+			t.Cleanup(func() { _ = p.DeleteUser(ctx, late) })
+			require.True(t, migrationDone(ctx, t, raw))
+
+			got, err := p.GetUserByID(ctx, late.ID)
+			require.NoError(t, err)
+			assert.Equal(t, strings.ToLower(mixed), refs.StringValue(got.Email), "the late row is normalised")
+			byLower, err := p.GetUserByEmail(ctx, strings.ToLower(mixed))
+			require.NoError(t, err)
+			assert.Equal(t, late.ID, byLower.ID)
+			dup, err := p.AddUser(ctx, newTestUser(refs.NewStringRef(strings.ToUpper(mixed)), nil))
+			if err == nil {
+				_ = p.DeleteUser(ctx, dup)
+			}
+			require.ErrorIs(t, err, ErrUserEmailTaken)
+		})
+	}
+}
+
+// TestStartupDoesNotWaitForMigration: New returns without running the
+// migration, which proceeds in the background, and Close stops it promptly,
+// releasing its lock.
+func TestStartupDoesNotWaitForMigration(t *testing.T) {
+	shortenMigrationTimings(t, time.Hour, 15*time.Minute)
+	for _, dbType := range getTestDBTypes() {
+		t.Run(dbType, func(t *testing.T) {
+			p, raw := identityTestProvider(t, dbType)
+			ctx := context.Background()
+			resetMigrationState(ctx, raw)
+			t.Cleanup(func() { resetMigrationState(ctx, raw) })
+			local := uniqueLocal("bg")
+			mixed := "B" + local[1:] + "@Example.com"
+			legacy, err := raw.AddUser(ctx, newTestUser(refs.NewStringRef(mixed), nil))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = p.DeleteUser(ctx, legacy) })
+
+			autoMigrateUserIdentifiers = true
+			t.Cleanup(func() { autoMigrateUserIdentifiers = false })
+			bg, _ := identityTestProvider(t, dbType)
+			autoMigrateUserIdentifiers = false
+			assert.False(t, migrationDone(ctx, t, raw), "New must not run the migration before returning")
+
+			require.Eventually(t, func() bool {
+				u, err := raw.GetUserByID(ctx, legacy.ID)
+				return err == nil && refs.StringValue(u.Email) == strings.ToLower(mixed)
+			}, 30*time.Second, 50*time.Millisecond, "the first pass runs in the background")
+			assert.True(t, migrationLocked(ctx, t, raw), "the run holds its lock until the second pass")
+
+			start := time.Now()
+			require.NoError(t, bg.Close())
+			assert.Less(t, time.Since(start), 5*time.Second, "Close stops the migration promptly")
+			assert.False(t, migrationLocked(ctx, t, raw), "Close releases the lock")
+			assert.False(t, migrationDone(ctx, t, raw), "an interrupted run records nothing")
+		})
+	}
+}
+
+// TestUserIdentifierMigrationMovesPendingOTP: an email OTP stored by an older
+// release under a user's mixed-case address is found by the user's normalised
+// address once the migration has normalised the user.
+func TestUserIdentifierMigrationMovesPendingOTP(t *testing.T) {
+	for _, dbType := range getTestDBTypes() {
+		t.Run(dbType, func(t *testing.T) {
+			p, raw := identityTestProvider(t, dbType)
+			ctx := context.Background()
+			logger := zerolog.New(zerolog.NewTestWriter(t)).Level(zerolog.WarnLevel)
+			local := uniqueLocal("otp")
+			mixed := "O" + local[1:] + "@Example.com"
+			lower := strings.ToLower(mixed)
+			u, err := raw.AddUser(ctx, newTestUser(refs.NewStringRef(mixed), nil))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = p.DeleteUser(ctx, u) })
+			pending, err := raw.UpsertOTP(ctx, &schemas.OTP{Email: mixed, Otp: "digest-" + local, ExpiresAt: time.Now().Add(5 * time.Minute).Unix()})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = raw.DeleteOTP(ctx, pending) })
+
+			require.True(t, migrateUserIdentifiersOnce(ctx, raw, &logger))
+
+			got, err := p.GetUserByID(ctx, u.ID)
+			require.NoError(t, err)
+			require.Equal(t, lower, refs.StringValue(got.Email))
+			otp, err := p.GetOTPByEmail(ctx, refs.StringValue(got.Email))
+			require.NoError(t, err, "the pending OTP is found by the user's normalised address")
+			t.Cleanup(func() { _ = raw.DeleteOTP(ctx, otp) })
+			assert.Equal(t, "digest-"+local, otp.Otp)
+			assert.Equal(t, lower, otp.Email)
+			otp, err = p.GetOTPByEmail(ctx, mixed)
+			require.NoError(t, err, "and by the address as the user typed it")
+			assert.Equal(t, "digest-"+local, otp.Otp)
+		})
+	}
+}
+
+// TestListUsersWithUnnormalizedEmailPages: paging through the users table
+// returns every un-normalised row exactly once and terminates.
+func TestListUsersWithUnnormalizedEmailPages(t *testing.T) {
+	for _, dbType := range getTestDBTypes() {
+		t.Run(dbType, func(t *testing.T) {
+			p, raw := identityTestProvider(t, dbType)
+			ctx := context.Background()
+			want := map[string]bool{}
+			for i := 0; i < 7; i++ {
+				local := uniqueLocal("page")
+				u, err := raw.AddUser(ctx, newTestUser(refs.NewStringRef("P"+local[1:]+"@Example.com"), nil))
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = p.DeleteUser(ctx, u) })
+				want[refs.StringValue(u.Email)] = true
+				// A normalised row is never listed.
+				n, err := raw.AddUser(ctx, newTestUser(refs.NewStringRef(local+"-n@example.com"), nil))
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = p.DeleteUser(ctx, n) })
+			}
+			seen := map[string]int{}
+			cursor := ""
+			for pages := 0; ; pages++ {
+				require.Less(t, pages, 100000, "paging must terminate")
+				users, next, err := raw.ListUsersWithUnnormalizedEmail(ctx, cursor, 3)
+				require.NoError(t, err)
+				require.LessOrEqual(t, len(users), 3)
+				for _, u := range users {
+					require.True(t, schemas.EmailNeedsNormalization(u.Email))
+					seen[refs.StringValue(u.Email)]++
+				}
+				if next == "" {
+					break
+				}
+				require.NotEqual(t, cursor, next)
+				cursor = next
+			}
+			for e := range want {
+				assert.Equal(t, 1, seen[e], "%s listed exactly once", e)
+			}
 		})
 	}
 }

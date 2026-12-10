@@ -104,6 +104,8 @@ var (
 type identityGuard struct {
 	Provider
 	log *zerolog.Logger
+	// stopMigration stops the background email migration New started, if any.
+	stopMigration func()
 }
 
 func newIdentityGuard(next Provider, log *zerolog.Logger) *identityGuard {
@@ -406,6 +408,14 @@ func normalizeUserInPlace(u *schemas.User) {
 		ph := strings.TrimSpace(*u.PhoneNumber)
 		u.PhoneNumber = &ph
 	}
+}
+
+// Close stops the background email migration, then closes the backend.
+func (g *identityGuard) Close() error {
+	if g.stopMigration != nil {
+		g.stopMigration()
+	}
+	return g.Provider.Close()
 }
 
 // AddUser stores the email normalised and claims the email and phone number

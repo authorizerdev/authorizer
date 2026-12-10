@@ -201,31 +201,47 @@ func (p *provider) GetUserByPhoneNumber(ctx context.Context, phoneNumber string)
 	return user, nil
 }
 
-// ListUsersWithUnnormalizedEmail returns the id and email of every user whose
-// stored email is not in schemas.NormalizeEmail form (rows written before
-// emails were normalised). Only those two fields are read, and the rule is
+// ListUsersWithUnnormalizedEmail reads one page of at most limit users after
+// cursor ("" for the first page) and returns the id and email of each user in
+// it whose stored email is not in schemas.NormalizeEmail form (rows written
+// before emails were normalised), plus the cursor of the next page ("" once
+// the table is exhausted). Only those two fields are read, and the rule is
 // applied in Go so every backend — and every SQL collation — agrees on it.
-// It reads the whole users table: startup migration only, never a request path.
-func (p *provider) ListUsersWithUnnormalizedEmail(ctx context.Context) ([]*schemas.User, error) {
+// Background migration only, never a request path.
+func (p *provider) ListUsersWithUnnormalizedEmail(ctx context.Context, cursor string, limit int) ([]*schemas.User, string, error) {
 	userCollection := p.db.Collection(schemas.Collections.User, options.Collection())
-	cursor, err := userCollection.Find(ctx, bson.M{"email": bson.M{"$type": "string"}},
-		options.Find().SetProjection(bson.M{"_id": 1, "email": 1}))
-	if err != nil {
-		return nil, err
+	filter := bson.M{"email": bson.M{"$type": "string"}}
+	if cursor != "" {
+		filter["_id"] = bson.M{"$gt": cursor}
 	}
-	defer func() { _ = cursor.Close(ctx) }()
+	cur, err := userCollection.Find(ctx, filter, options.Find().
+		SetProjection(bson.M{"_id": 1, "email": 1}).
+		SetSort(bson.D{{Key: "_id", Value: 1}}).
+		SetLimit(int64(limit)))
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { _ = cur.Close(ctx) }()
 	var out []*schemas.User
-	for cursor.Next(ctx) {
+	last, n := "", 0
+	for cur.Next(ctx) {
 		var row struct {
 			ID    string  `bson:"_id"`
 			Email *string `bson:"email"`
 		}
-		if err := cursor.Decode(&row); err != nil {
-			return nil, err
+		if err := cur.Decode(&row); err != nil {
+			return nil, "", err
 		}
+		last, n = row.ID, n+1
 		if schemas.EmailNeedsNormalization(row.Email) {
 			out = append(out, &schemas.User{ID: row.ID, Email: row.Email})
 		}
 	}
-	return out, cursor.Err()
+	if err := cur.Err(); err != nil {
+		return nil, "", err
+	}
+	if n < limit {
+		last = ""
+	}
+	return out, last, nil
 }

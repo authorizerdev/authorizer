@@ -321,25 +321,27 @@ func (p *provider) GetUserByPhoneNumber(ctx context.Context, phoneNumber string)
 	return &u, nil
 }
 
-// ListUsersWithUnnormalizedEmail returns the id and email of every user whose
-// stored email is not in schemas.NormalizeEmail form (rows written before
-// emails were normalised). Only those two fields are read, and the rule is
+// ListUsersWithUnnormalizedEmail reads one page of at most limit users after
+// cursor ("" for the first page) and returns the id and email of each user in
+// it whose stored email is not in schemas.NormalizeEmail form (rows written
+// before emails were normalised), plus the cursor of the next page ("" once
+// the table is exhausted). Only those two fields are read, and the rule is
 // applied in Go so every backend — and every SQL collation — agrees on it.
-// It reads the whole users table: startup migration only, never a request path.
-func (p *provider) ListUsersWithUnnormalizedEmail(ctx context.Context) ([]*schemas.User, error) {
-	items, err := p.scanProjectedAll(ctx, schemas.Collections.User, []string{"id", "email"})
+// Background migration only, never a request path.
+func (p *provider) ListUsersWithUnnormalizedEmail(ctx context.Context, cursor string, limit int) ([]*schemas.User, string, error) {
+	items, next, err := p.scanProjectedPage(ctx, schemas.Collections.User, []string{"id", "email"}, "id", cursor, limit)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	var out []*schemas.User
 	for _, it := range items {
 		var u schemas.User
 		if err := unmarshalItem(it, &u); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		if schemas.EmailNeedsNormalization(u.Email) {
 			out = append(out, &schemas.User{ID: u.ID, Email: u.Email})
 		}
 	}
-	return out, nil
+	return out, next, nil
 }
