@@ -45,6 +45,19 @@ func (p *provider) MagicLinkLogin(ctx context.Context, meta RequestMetadata, par
 		return nil, nil, InvalidArgument(`invalid email address`)
 	}
 
+	// Validate redirect_uri on every request, not only when it is stored for
+	// the emailed link: clients navigate to it once this call succeeds. An
+	// empty value means "not supplied", as before. Checked before any user is
+	// created or updated. The server's own origin is always accepted (the "*"
+	// rule: http(s) on this host only): the hosted login UI sends its own /app
+	// URL here, and an allow-list written for CORS often omits the server.
+	if redirectURI := refs.StringValue(params.RedirectURI); redirectURI != "" &&
+		!validators.IsValidRedirectURI(redirectURI, p.Config.AllowedOrigins, meta.HostURL) &&
+		!validators.IsValidRedirectURI(redirectURI, []string{"*"}, meta.HostURL) {
+		log.Debug().Msg("Invalid redirect URI")
+		return nil, nil, InvalidArgument("invalid redirect URI")
+	}
+
 	inputRoles := []string{}
 	user := &schemas.User{
 		Email: refs.NewStringRef(params.Email),

@@ -81,12 +81,20 @@ func (h *httpProvider) AppHandler() gin.HandlerFunc {
 			}
 		}
 
+		cspNonce, err := h.setSPAShellCSP(c, "")
+		if err != nil {
+			log.Error().Err(err).Msg("Failed to generate CSP nonce")
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "internal server error"})
+			return
+		}
+
 		orgName := h.Config.OrganizationName
 		orgLogo := h.Config.OrganizationLogo
 		// Always revalidate the SPA shell so cached pointers to obsolete
 		// content-hashed chunks don't survive a deploy.
 		c.Header("Cache-Control", "no-cache, must-revalidate")
 		c.HTML(http.StatusOK, "app.tmpl", gin.H{
+			"csp_nonce": cspNonce,
 			"data": map[string]interface{}{
 				"authorizerURL":    hostname,
 				"redirectURL":      redirectURI,

@@ -295,9 +295,9 @@ func validateFgaSubject(user string) error {
 }
 
 // toContextualTuples converts client-supplied contextual tuples. These are
-// request-scoped only (never persisted) and are safe to accept from any
-// authenticated caller, but the count is capped so a single check cannot
-// carry an unbounded payload.
+// request-scoped only (never persisted), and the count is capped so a single
+// check cannot carry an unbounded payload. Which tuples a caller may send at
+// all is decided by checkContextualTupleScope.
 func toContextualTuples(in []*model.FgaTupleInput) ([]engine.ContextualTuple, error) {
 	if len(in) == 0 {
 		return nil, nil

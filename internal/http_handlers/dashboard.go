@@ -14,8 +14,16 @@ import (
 // chunks the new build no longer publishes, breaking the app.
 func (h *httpProvider) DashboardHandler() gin.HandlerFunc {
 	return func(c *gin.Context) {
+		// The email template editor loads its script from Unlayer.
+		cspNonce, err := h.setSPAShellCSP(c, "https://editor.unlayer.com")
+		if err != nil {
+			h.Log.Error().Err(err).Msg("Failed to generate CSP nonce")
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "internal server error"})
+			return
+		}
 		c.Header("Cache-Control", "no-cache, must-revalidate")
 		c.HTML(http.StatusOK, "dashboard.tmpl", gin.H{
+			"csp_nonce": cspNonce,
 			"data": map[string]interface{}{
 				"isOnboardingCompleted": true,
 				// Same branding the /app login UI uses (--organization-name /
