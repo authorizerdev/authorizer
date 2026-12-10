@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/authorizerdev/authorizer/internal/constants"
 	"github.com/authorizerdev/authorizer/internal/refs"
 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
 )
@@ -348,7 +349,11 @@ func TestUserIdentifierMigrationMovesPendingOTP(t *testing.T) {
 			require.NoError(t, err, "the pending OTP is found by the user's normalised address")
 			t.Cleanup(func() { _ = raw.DeleteOTP(ctx, otp) })
 			assert.Equal(t, "digest-"+local, otp.Otp)
-			assert.Equal(t, lower, otp.Email)
+			if !caseInsensitiveEmails(dbType) {
+				// Under a case-insensitive collation the row already matches
+				// both forms and is left as stored.
+				assert.Equal(t, lower, otp.Email)
+			}
 			otp, err = p.GetOTPByEmail(ctx, mixed)
 			require.NoError(t, err, "and by the address as the user typed it")
 			assert.Equal(t, "digest-"+local, otp.Otp)
@@ -428,4 +433,10 @@ func TestUnmigratedRowBlocksItsOwnForm(t *testing.T) {
 			require.ErrorIs(t, err, ErrUserEmailTaken)
 		})
 	}
+}
+
+// caseInsensitiveEmails reports whether dbType compares emails
+// case-insensitively by default (its SQL collation).
+func caseInsensitiveEmails(dbType string) bool {
+	return dbType == constants.DbTypeMysql || dbType == constants.DbTypeMariaDB || dbType == constants.DbTypeSqlserver
 }

@@ -9,12 +9,23 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/authorizerdev/authorizer/internal/constants"
 	"github.com/authorizerdev/authorizer/internal/refs"
 )
 
 // sessionTokenColumnMax is the width of authorizer_session_tokens.user_id and
 // key_name on the SQL backends (varchar(255)).
 const sessionTokenColumnMax = 255
+
+// skipShortEmailColumn skips a test of 254-character addresses on the
+// backends whose users.email column is narrower (GORM gives an indexed string
+// varchar(191) on MySQL and MariaDB): they never stored such an address.
+func skipShortEmailColumn(t *testing.T, dbType string) {
+	t.Helper()
+	if dbType == constants.DbTypeMysql || dbType == constants.DbTypeMariaDB {
+		t.Skip("users.email is varchar(191) on " + dbType)
+	}
+}
 
 // maxLengthEmail returns a unique, valid email address of the maximum length
 // (254 characters: a 64-character local part and a 189-character domain).
@@ -55,6 +66,7 @@ func TestIdentifierClaimKeyIsFixedLength(t *testing.T) {
 func TestMaxLengthEmailIdentity(t *testing.T) {
 	for _, dbType := range getTestDBTypes() {
 		t.Run(dbType, func(t *testing.T) {
+			skipShortEmailColumn(t, dbType)
 			p, _ := identityTestProvider(t, dbType)
 			ctx := context.Background()
 
@@ -91,6 +103,7 @@ func TestMaxLengthEmailIdentity(t *testing.T) {
 func TestUserIdentifierMigrationHandlesMaxLengthEmails(t *testing.T) {
 	for _, dbType := range getTestDBTypes() {
 		t.Run(dbType, func(t *testing.T) {
+			skipShortEmailColumn(t, dbType)
 			p, raw := identityTestProvider(t, dbType)
 			ctx := context.Background()
 			logger := zerolog.New(zerolog.NewTestWriter(t)).Level(zerolog.WarnLevel)
