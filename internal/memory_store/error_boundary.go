@@ -134,6 +134,11 @@ func (p *errorBoundary) IncrementCache(key string, ttlSeconds int64) (int64, err
 	return r0, wrapErr(err)
 }
 
+func (p *errorBoundary) IncrementCacheBy(key string, delta int64, ttlSeconds int64) (int64, error) {
+	r0, err := p.next.IncrementCacheBy(key, delta, ttlSeconds)
+	return r0, wrapErr(err)
+}
+
 func (p *errorBoundary) GetAllData() (map[string]string, error) {
 	r0, err := p.next.GetAllData()
 	return r0, wrapErr(err)

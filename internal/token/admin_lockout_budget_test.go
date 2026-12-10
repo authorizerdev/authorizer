@@ -32,11 +32,11 @@ func (s *rttStore) GetCache(k string) (string, error) {
 	return s.Provider.GetCache(k)
 }
 
-func (s *rttStore) IncrementCache(k string, ttl int64) (int64, error) {
+func (s *rttStore) IncrementCacheBy(k string, delta, ttl int64) (int64, error) {
 	time.Sleep(time.Millisecond)
 	s.increments.Add(1)
 	s.lastTTL.Store(ttl)
-	return s.Provider.IncrementCache(k, ttl)
+	return s.Provider.IncrementCacheBy(k, delta, ttl)
 }
 
 // failingStore fails every counter operation, to exercise the store-fault path.
@@ -46,8 +46,11 @@ var errStoreDown = errors.New("store down")
 
 func (failingStore) GetCache(string) (string, error)             { return "", errStoreDown }
 func (failingStore) IncrementCache(string, int64) (int64, error) { return 0, errStoreDown }
-func (failingStore) DeleteCacheByPrefix(string) error            { return errStoreDown }
-func (failingStore) SetCache(string, string, int64) error        { return errStoreDown }
+func (failingStore) IncrementCacheBy(string, int64, int64) (int64, error) {
+	return 0, errStoreDown
+}
+func (failingStore) DeleteCacheByPrefix(string) error     { return errStoreDown }
+func (failingStore) SetCache(string, string, int64) error { return errStoreDown }
 
 // Parallel wrong guesses from one address must never be answered more than the
 // budget allows, however many are in flight at once.

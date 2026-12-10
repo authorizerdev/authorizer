@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -32,9 +33,9 @@ func (s *slowStore) GetCache(k string) (string, error) {
 	return s.Provider.GetCache(k)
 }
 
-func (s *slowStore) IncrementCache(k string, ttl int64) (int64, error) {
+func (s *slowStore) IncrementCacheBy(k string, delta, ttl int64) (int64, error) {
 	time.Sleep(s.d)
-	return s.Provider.IncrementCache(k, ttl)
+	return s.Provider.IncrementCacheBy(k, delta, ttl)
 }
 
 func (s *slowStore) SetCache(k, v string, ttl int64) error {
@@ -187,10 +188,10 @@ func TestAdminSecretTyposThenCorrectBurst(t *testing.T) {
 }
 
 // orderingStore answers every request's first read before releasing any of
-// them, so every first read sees an empty bucket, and then holds any further
-// read until the n-1 wrong guesses have all been counted. That is the
-// most favourable schedule a guesser can hope for: the correct guess is decided
-// last.
+// them, so every first read sees an empty bucket, and then holds the correct
+// guess's decision (the zero-delta call) until the n-1 wrong guesses have all
+// been counted. That is the most favourable schedule a guesser can hope for:
+// the correct guess is decided last.
 type orderingStore struct {
 	memory_store.Provider
 	n          int64
@@ -203,9 +204,9 @@ type orderingStore struct {
 }
 
 func (s *orderingStore) GetCache(k string) (string, error) {
-	if r := s.reads.Add(1); r <= s.n {
-		// A first read: answered now, released only once all n have been.
-		v, err := s.Provider.GetCache(k)
+	r := s.reads.Add(1)
+	v, err := s.Provider.GetCache(k)
+	if r <= s.n {
 		if r == s.n {
 			s.once.Do(func() { close(s.arrived) })
 		}
@@ -213,17 +214,19 @@ func (s *orderingStore) GetCache(k string) (string, error) {
 		case <-s.arrived:
 		case <-time.After(5 * time.Second):
 		}
-		return v, err
 	}
-	select {
-	case <-s.counted:
-	case <-time.After(5 * time.Second):
-	}
-	return s.Provider.GetCache(k)
+	return v, err
 }
 
-func (s *orderingStore) IncrementCache(k string, ttl int64) (int64, error) {
-	v, err := s.Provider.IncrementCache(k, ttl)
+func (s *orderingStore) IncrementCacheBy(k string, delta, ttl int64) (int64, error) {
+	if delta == 0 {
+		select {
+		case <-s.counted:
+		case <-time.After(5 * time.Second):
+		}
+		return s.Provider.IncrementCacheBy(k, delta, ttl)
+	}
+	v, err := s.Provider.IncrementCacheBy(k, delta, ttl)
 	if s.increments.Add(1) == s.n-1 {
 		s.countOnce.Do(func() { close(s.counted) })
 	}
@@ -272,4 +275,73 @@ func TestAdminSecretCorrectGuessInBatchIsDecidedAfterWrongOnes(t *testing.T) {
 	assert.False(t, correctValid.Load(), "the correct guess must not be accepted after the budget was spent")
 	assert.True(t, correctLocked.Load())
 	assert.Equal(t, int64(adminSecretMaxFailedAttempts), answeredWrong.Load())
+}
+
+// recordingLockStore records every call VerifyAdminSecret makes, by method and
+// key. spendAfterFirstRead fills the bucket right after the first read, as
+// concurrent wrong guesses landing between step 1 and step 2 would.
+type recordingLockStore struct {
+	memory_store.Provider
+	calls               []string
+	spendAfterFirstRead bool
+	reads               int
+}
+
+func (s *recordingLockStore) GetCache(k string) (string, error) {
+	s.calls = append(s.calls, "GetCache "+k)
+	v, err := s.Provider.GetCache(k)
+	s.reads++
+	if s.spendAfterFirstRead && s.reads == 1 {
+		_ = s.Provider.SetCache(k, strconv.Itoa(adminSecretMaxFailedAttempts), adminSecretLockoutWindowSeconds)
+	}
+	return v, err
+}
+
+func (s *recordingLockStore) IncrementCache(k string, ttl int64) (int64, error) {
+	s.calls = append(s.calls, "IncrementCache "+k)
+	return s.Provider.IncrementCache(k, ttl)
+}
+
+func (s *recordingLockStore) IncrementCacheBy(k string, delta, ttl int64) (int64, error) {
+	s.calls = append(s.calls, "IncrementCacheBy "+k)
+	return s.Provider.IncrementCacheBy(k, delta, ttl)
+}
+
+func (s *recordingLockStore) SetCache(k, v string, ttl int64) error {
+	s.calls = append(s.calls, "SetCache "+k)
+	return s.Provider.SetCache(k, v, ttl)
+}
+
+// When the bucket is spent between the first read and the decision, a correct
+// and a wrong candidate get the same answer through the same store calls, so
+// neither the answer nor the work done to reach it (and so its latency) tells
+// them apart.
+func TestAdminSecretLockedCorrectAndWrongDoIdenticalStoreWork(t *testing.T) {
+	for name, newP := range map[string]func(*testing.T, string) *provider{
+		"in-memory": newLockoutProvider,
+		"db":        newDBLockoutProvider,
+	} {
+		t.Run(name, func(t *testing.T) {
+			run := func(ip, candidate string) ([]string, bool, bool) {
+				p := newP(t, lockoutTestSecret)
+				store := &recordingLockStore{Provider: p.dependencies.MemoryStoreProvider, spendAfterFirstRead: true}
+				p.dependencies.MemoryStoreProvider = store
+				valid, locked := p.VerifyAdminSecret(ip, candidate)
+				// Keys differ only by bucket; compare the shape.
+				calls := make([]string, len(store.calls))
+				for i, c := range store.calls {
+					calls[i] = strings.Replace(c, ip, "<ip>", 1)
+				}
+				return calls, valid, locked
+			}
+			correctCalls, cValid, cLocked := run("198.51.100.70", lockoutTestSecret)
+			wrongCalls, wValid, wLocked := run("198.51.100.71", "wrong-guess")
+
+			assert.False(t, cValid)
+			assert.True(t, cLocked)
+			assert.False(t, wValid)
+			assert.True(t, wLocked)
+			assert.Equal(t, wrongCalls, correctCalls)
+		})
+	}
 }

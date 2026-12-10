@@ -274,7 +274,8 @@ func (p *provider) getCacheLocked(key string) (string, error) {
 // expired, and refreshes its TTL.
 //
 // ponytail: read-modify-write against the shared table, serialized only within
-// this process (cacheKeyLocks, shared with SetCache and GetCache). Two replicas incrementing in the same instant can read the same
+// this process (cacheKeyLocks, shared with SetCache and GetCache). Two
+// replicas incrementing in the same instant can read the same
 // prior value and one increment is lost, so a counter can UNDERCOUNT under exact
 // concurrency. That is deliberate and strictly bounded: the previous
 // process-local map made counts not aggregate at all, so N replicas granted N x
@@ -284,6 +285,13 @@ func (p *provider) getCacheLocked(key string) (string, error) {
 // the upgrade path here is a compare-and-set or native increment in the storage
 // layer, which is a per-provider change across all 6 backends.
 func (p *provider) IncrementCache(key string, ttlSeconds int64) (int64, error) {
+	return p.IncrementCacheBy(key, 1, ttlSeconds)
+}
+
+// IncrementCacheBy is IncrementCache adding delta, under the same per-key write
+// lock; see memory_store.Provider for the zero-delta contract. A zero delta on
+// a positive counter rewrites the row exactly as a positive delta does.
+func (p *provider) IncrementCacheBy(key string, delta int64, ttlSeconds int64) (int64, error) {
 	lock := cacheKeyLock(key)
 	lock.Lock()
 	defer lock.Unlock()
@@ -292,12 +300,16 @@ func (p *provider) IncrementCache(key string, ttlSeconds int64) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	var next int64 = 1
+	var prior int64
 	if current != "" {
 		if parsed, pErr := strconv.ParseInt(current, 10, 64); pErr == nil {
-			next = parsed + 1
+			prior = parsed
 		}
 	}
+	if delta == 0 && prior == 0 {
+		return 0, nil
+	}
+	next := prior + delta
 	if err := p.setCacheLocked(key, strconv.FormatInt(next, 10), ttlSeconds); err != nil {
 		return 0, err
 	}

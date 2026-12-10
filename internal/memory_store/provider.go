@@ -127,6 +127,18 @@ type Provider interface {
 	// non-atomic read-modify-write lets concurrent requests all observe the
 	// same pre-increment count and bypass the limit.
 	IncrementCache(key string, ttlSeconds int64) (int64, error)
+	// IncrementCacheBy is IncrementCache adding delta (>= 0) instead of 1, with
+	// the same atomicity and the same TTL refresh. IncrementCache(k, ttl) is
+	// IncrementCacheBy(k, 1, ttl).
+	//
+	// A zero delta exists so a caller can read a counter through the SAME
+	// operation that changes it: against a positive counter it performs the
+	// identical read-modify-write (and TTL refresh) as a positive delta, so the
+	// two cannot be told apart by the work done. Against an absent, expired or
+	// zero counter it is a plain read that creates nothing and returns 0 —
+	// there is nothing to refresh, and creating a row there would add a write
+	// to every call.
+	IncrementCacheBy(key string, delta int64, ttlSeconds int64) (int64, error)
 
 	// GetAllData returns all the data from the session store
 	// This is used for testing purposes only

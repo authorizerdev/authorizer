@@ -60,19 +60,20 @@ const (
 //     counter: hammering a locked bucket must not keep pushing its expiry out,
 //     so the lockout ends adminSecretLockoutWindowSeconds after the last
 //     attempt that was actually counted.
-//  2. After the comparison, the DECISION. A wrong secret increments the
-//     counter atomically and is refused as locked when the new value exceeds
-//     adminSecretMaxFailedAttempts, so however many wrong guesses are in
-//     flight at once, at most adminSecretMaxFailedAttempts are ever answered
-//     "wrong". A correct secret re-reads the counter and is refused as locked
-//     when it has reached the budget.
+//  2. After the comparison, the DECISION: one atomic IncrementCacheBy, adding
+//     1 for a wrong secret and 0 for a correct one. A wrong secret is refused
+//     as locked when the new value exceeds adminSecretMaxFailedAttempts, so
+//     however many wrong guesses are in flight at once, at most
+//     adminSecretMaxFailedAttempts are ever answered "wrong". A correct secret
+//     is refused as locked when the value has reached the budget. Both
+//     candidates make the same store call on the same key, so a refusal does
+//     the same work — and takes the same time — whichever it refused.
 //
 // The second step is what keeps the budget meaningful under concurrency. The
 // question that matters is not how many guesses were compared but how many
-// could have been ANSWERED "correct". A correct guess is answered only by its
-// step-2 read, and every wrong guess is counted by its step-2 increment; each
-// happens one store round trip after the request's step-1 read, whichever the
-// candidate was, so the store orders them by arrival and not by correctness.
+// could have been ANSWERED "correct". Every guess, right or wrong, is decided
+// by its own step-2 call, made one store round trip after its step-1 read, so
+// the store orders the decisions by arrival and not by correctness.
 // A correct guess is therefore accepted only when fewer than
 // adminSecretMaxFailedAttempts wrong guesses were counted before it — the same
 // budget as sequential guessing. Deciding a correct guess on the step-1 read
@@ -147,24 +148,30 @@ func (p *provider) VerifyAdminSecret(clientIP, candidate string) (valid bool, lo
 		return p.adminSecretLocked(attempts, clientIP)
 	}
 
-	if subtle.ConstantTimeCompare([]byte(candidate), []byte(p.config.AdminSecret)) != 1 {
-		// Step 2, wrong secret: count it. The returned value is this guess's own
-		// position in the window, decided atomically by the store.
-		attempts, err := store.IncrementCache(lockKey, adminSecretLockoutWindowSeconds)
-		if err != nil {
-			p.dependencies.Log.Debug().Err(err).Msg("Failed to increment admin-secret failed-attempt counter")
-			return false, false
-		}
-		if attempts > adminSecretMaxFailedAttempts {
-			return p.adminSecretLocked(attempts, clientIP)
-		}
-		return false, false
-	}
+	valid = subtle.ConstantTimeCompare([]byte(candidate), []byte(p.config.AdminSecret)) == 1
 
-	// Step 2, correct secret: decided against the wrong guesses counted so far.
-	attempts := p.adminSecretAttempts(lockKey)
-	if attempts >= adminSecretMaxFailedAttempts {
+	// Step 2: one atomic store operation decides, and it is the SAME operation
+	// for both candidates — a wrong secret adds 1, a correct one adds 0 — so a
+	// refusal costs the same store work, and takes the same time, whichever
+	// candidate it refused. (Reading the counter for a correct secret and
+	// incrementing it for a wrong one gave them different latencies once the
+	// bucket was spent, and latency then answered every guess in flight.)
+	var delta int64 = 1
+	if valid {
+		delta = 0
+	}
+	attempts, err := store.IncrementCacheBy(lockKey, delta, adminSecretLockoutWindowSeconds)
+	if err != nil {
+		p.dependencies.Log.Debug().Err(err).Msg("Failed to update admin-secret failed-attempt counter")
+		attempts = 0
+	}
+	// Failures counted BEFORE this attempt: a wrong secret is refused when it
+	// would be failure number max+1, a correct one when max failures are in.
+	if attempts-delta >= adminSecretMaxFailedAttempts {
 		return p.adminSecretLocked(attempts, clientIP)
+	}
+	if !valid {
+		return false, false
 	}
 	if attempts > 0 {
 		// Clear the budget. An exact-key write, not DeleteCacheByPrefix: a
