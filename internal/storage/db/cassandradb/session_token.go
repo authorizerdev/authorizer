@@ -45,7 +45,7 @@ func (p *provider) AddSessionToken(ctx context.Context, token *schemas.SessionTo
 // GetSessionTokenByUserIDAndKey retrieves a session token by user ID and key
 func (p *provider) GetSessionTokenByUserIDAndKey(ctx context.Context, userId, key string) (*schemas.SessionToken, error) {
 	var token schemas.SessionToken
-	query := fmt.Sprintf(`SELECT id, user_id, key_name, token_value, expires_at, created_at, updated_at FROM %s WHERE user_id = ? AND key_name = ? LIMIT 1 ALLOW FILTERING`,
+	query := fmt.Sprintf(`SELECT id, user_id, key_name, token_value, expires_at, created_at, updated_at FROM %s WHERE user_id = ? AND key_name = ? ALLOW FILTERING`,
 		KeySpace+"."+schemas.Collections.SessionToken)
 	err := firstRow(p.db.Query(query, userId, key).Consistency(gocql.One))(&token.ID, &token.UserID, &token.KeyName, &token.Token, &token.ExpiresAt, &token.CreatedAt, &token.UpdatedAt)
 	if err != nil {
@@ -213,7 +213,7 @@ func (p *provider) AddMFASession(ctx context.Context, session *schemas.MFASessio
 // GetMFASessionByUserIDAndKey retrieves an MFA session by user ID and key
 func (p *provider) GetMFASessionByUserIDAndKey(ctx context.Context, userId, key string) (*schemas.MFASession, error) {
 	var session schemas.MFASession
-	query := fmt.Sprintf(`SELECT id, user_id, key_name, expires_at, created_at, updated_at FROM %s WHERE user_id = ? AND key_name = ? LIMIT 1 ALLOW FILTERING`,
+	query := fmt.Sprintf(`SELECT id, user_id, key_name, expires_at, created_at, updated_at FROM %s WHERE user_id = ? AND key_name = ? ALLOW FILTERING`,
 		KeySpace+"."+schemas.Collections.MFASession)
 	err := firstRow(p.db.Query(query, userId, key).Consistency(gocql.One))(&session.ID, &session.UserID, &session.KeyName, &session.ExpiresAt, &session.CreatedAt, &session.UpdatedAt)
 	if err != nil {

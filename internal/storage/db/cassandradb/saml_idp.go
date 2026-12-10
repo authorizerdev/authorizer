@@ -93,7 +93,7 @@ func (p *provider) GetSAMLServiceProviderByID(ctx context.Context, id string) (*
 // (orgID, entityID) pair — the AuthnRequest-Issuer → trusted-ACS binding.
 func (p *provider) GetSAMLServiceProviderByOrgAndEntityID(ctx context.Context, orgID, entityID string) (*schemas.SAMLServiceProvider, error) {
 	var sp schemas.SAMLServiceProvider
-	query := fmt.Sprintf("SELECT %s FROM %s WHERE org_id = ? AND entity_id = ? LIMIT 1 ALLOW FILTERING", samlServiceProviderColumns, KeySpace+"."+schemas.Collections.SAMLServiceProvider)
+	query := fmt.Sprintf("SELECT %s FROM %s WHERE org_id = ? AND entity_id = ? ALLOW FILTERING", samlServiceProviderColumns, KeySpace+"."+schemas.Collections.SAMLServiceProvider)
 	err := scanSAMLServiceProvider(firstRow(p.db.Query(query, orgID, entityID).Consistency(gocql.One)), &sp)
 	if err != nil {
 		return nil, err
