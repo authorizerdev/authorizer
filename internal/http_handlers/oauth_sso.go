@@ -7,7 +7,8 @@ package http_handlers
 //
 // SECURITY MODEL (design §4.4 / §5.2):
 //   - PKCE (S256), unguessable `state`, and `nonce` are sent to the upstream and
-//     verified on return. `state` is single-use (GetAndRemoveState) — CSRF/replay.
+//     verified on return. `state` is single-use (GetAndRemoveState) — CSRF/replay
+//     — and bound to the initiating browser by the SSO state cookie (login CSRF).
 //   - Mix-up defense (G3 / RFC 9207): the returned ID token's `iss` MUST equal the
 //     issuer the dispatching connection discovered (stored in the per-state flow);
 //     an `iss` query parameter, when present, must match too. A response bound to
@@ -27,6 +28,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -54,6 +56,7 @@ import (
 	"github.com/authorizerdev/authorizer/internal/metrics"
 	"github.com/authorizerdev/authorizer/internal/parsers"
 	"github.com/authorizerdev/authorizer/internal/refs"
+	"github.com/authorizerdev/authorizer/internal/service"
 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
 	"github.com/authorizerdev/authorizer/internal/token"
 	"github.com/authorizerdev/authorizer/internal/utils"
@@ -184,6 +187,8 @@ func (h *httpProvider) SSOLoginHandler() gin.HandlerFunc {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "internal server error"})
 			return
 		}
+		// Bind the flow to this browser; the callback requires it back.
+		cookie.SetSSOState(c, state, h.Config.AppCookieSecure)
 
 		scopes := strings.TrimSpace(conn.SSOScopes)
 		if scopes == "" {
@@ -230,6 +235,17 @@ func (h *httpProvider) SSOCallbackHandler() gin.HandlerFunc {
 			ssoFail(c, &log, "invalid_state", "missing or invalid state")
 			return
 		}
+		// Prove the browser finishing this flow is the one that started it (login
+		// CSRF, RFC 9700 §4.7) — the state alone only proves SOME browser did.
+		// Checked BEFORE the state is consumed, so a forged callback cannot burn
+		// a legitimate pending login; and a mismatch leaves this browser's own
+		// binding cookie in place for the same reason.
+		if subtle.ConstantTimeCompare([]byte(cookie.GetSSOState(c)), []byte(state)) != 1 {
+			metrics.RecordSecurityEvent("sso_state_not_bound", slug)
+			ssoFail(c, &log, "invalid_state", "login was not started in this browser")
+			return
+		}
+		cookie.DeleteSSOState(c, h.Config.AppCookieSecure)
 		// Single-use: atomically fetch and delete. A replayed callback finds nothing.
 		raw, err := h.MemoryStoreProvider.GetAndRemoveState(ssoFlowPrefix + state)
 		if err != nil && !errors.Is(err, goredis.Nil) {
@@ -310,7 +326,18 @@ func (h *httpProvider) SSOCallbackHandler() gin.HandlerFunc {
 			return
 		}
 
-		if err := h.issueSSOSession(c, &flow, user, isSignUp); err != nil {
+		roles := h.ssoSessionRoles(ctx, flow.OrgID, user)
+		withheld, err := h.applySSOMFAGate(c, flow.AppRedirect, user, roles)
+		if err != nil {
+			log.Debug().Err(err).Msg("MFA gate rejected sso login")
+			ssoFail(c, &log, "sso_mfa_failed", publicErrorMessage(&log, err))
+			return
+		}
+		if withheld {
+			return
+		}
+
+		if err := h.issueSSOSession(c, &flow, user, roles, isSignUp); err != nil {
 			log.Debug().Err(err).Msg("failed to issue session")
 			ssoFail(c, &log, "sso_session_failed", "could not establish session")
 			return
@@ -598,7 +625,10 @@ type federatedProfile struct {
 //   - a first-time principal whose email collides with ANY existing account is
 //     rejected fail-closed — never silently linked (account-takeover defense);
 //   - a partial provisioning (user created, federated-identity insert failed) is
-//     rolled back by deleting the orphaned user so a retry is clean.
+//     rolled back by deleting the orphaned user so a retry is clean;
+//   - a new account's email is marked verified only when the upstream attests
+//     it AND its domain is one of this org's verified domains
+//     (emailDomainVerifiedByOrg).
 func (h *httpProvider) jitProvisionFederatedUser(ctx context.Context, orgID, issuer, subject string, profile federatedProfile) (*schemas.User, bool, error) {
 	subject = strings.TrimSpace(subject)
 	if subject == "" {
@@ -646,7 +676,14 @@ func (h *httpProvider) jitProvisionFederatedUser(ctx context.Context, orgID, iss
 	}
 	if email != "" {
 		user.Email = refs.NewStringRef(email)
-		if profile.EmailVerified {
+		// The IdP's own attestation is necessary but not sufficient. An org's
+		// IdP is configured by that org's admin and can assert ANY address, so
+		// it is trusted to vouch only for addresses in a domain THIS org has
+		// verified. Anything else is provisioned unverified: the login still
+		// succeeds, but the account is not a verified identity for that
+		// address, so it cannot be presented as one to relying apps or be
+		// picked up by a later social login for the same address.
+		if profile.EmailVerified && h.emailDomainVerifiedByOrg(ctx, orgID, email) {
 			user.EmailVerifiedAt = &now
 		}
 	}
@@ -693,14 +730,82 @@ func (h *httpProvider) jitProvisionFederatedUser(ctx context.Context, orgID, iss
 	return user, true, nil
 }
 
+// emailDomainVerifiedByOrg reports whether email's domain is one of orgID's
+// verified domains, by the exact-domain rule in service.EmailDomainVerifiedOrg:
+// a verified "corp.example" does not cover "eu.corp.example" — each subdomain an
+// org wants its IdP to vouch for must be verified on its own, and a pending
+// (unproven) claim never matches. Any lookup failure reports false, which
+// leaves the account unverified rather than blocking the login.
+func (h *httpProvider) emailDomainVerifiedByOrg(ctx context.Context, orgID, email string) bool {
+	if orgID == "" {
+		return false
+	}
+	domainOrg, err := service.EmailDomainVerifiedOrg(ctx, h.StorageProvider, email)
+	if err != nil {
+		h.Log.Debug().Err(err).Msg("org domain lookup failed during SSO provisioning; provisioning email as unverified")
+		return false
+	}
+	return domainOrg == orgID
+}
+
+// applySSOMFAGate runs the MFA gate every other interactive login path applies
+// (password, passkey, social login, magic link) before an org SSO login (OIDC
+// or SAML) mints a session. An upstream IdP login is one factor, like a social
+// login: it does not satisfy the user's own enrolled second factor,
+// --enforce-mfa, or an MFA lock.
+//
+// Only MFA the user is required to pass is applied (their own verified
+// factor, --enforce-mfa enrolment, an MFA lock). The skippable first-time
+// enrolment offer that password and social logins show is not: a user with
+// nothing required signs straight in, as org SSO always has.
+//
+// Same outcome shape as OAuthCallbackHandler: a gate error (e.g. MFA locked) is
+// returned for the caller to refuse the login; a withheld outcome sets the MFA
+// session cookie and redirects to the app with mfa_required=1 (and no session
+// cookie, no state), which the login UI completes through verify_otp /
+// passkey. withheld=true means the response is written.
+//
+// roles are the roles the direct SSO session would carry (ssoSessionRoles).
+// They ride the MFA session, so the token issued once MFA completes carries
+// this org's SCIM-group-derived roles too.
+func (h *httpProvider) applySSOMFAGate(c *gin.Context, appRedirect string, user *schemas.User, roles []string) (bool, error) {
+	side := &service.ResponseSideEffects{}
+	meta := service.RequestMetadata{
+		HostURL:   parsers.GetHost(c),
+		IPAddress: utils.GetIP(c.Request),
+		UserAgent: utils.GetUserAgent(c.Request),
+		Request:   c.Request,
+	}
+	withheld, redirectSuffix, err := h.ServiceProvider.EvaluateMFAGateForSSO(c.Request.Context(), meta, side, user, roles)
+	if err != nil {
+		return false, err
+	}
+	if !withheld {
+		return false, nil
+	}
+	service.ApplyToGin(c, side)
+	redirectURL := appRedirect
+	if strings.Contains(redirectURL, "?") {
+		redirectURL = redirectURL + "&" + redirectSuffix
+	} else {
+		redirectURL = redirectURL + "?" + redirectSuffix
+	}
+	c.Redirect(http.StatusFound, redirectURL)
+	return true, nil
+}
+
+// ssoSessionRoles is the role set an org SSO login mints: the user's roles
+// augmented with any role granted in THIS org through SCIM group membership
+// (issue #692). Additive and org-namespaced — see orgGroupDerivedRoles.
+func (h *httpProvider) ssoSessionRoles(ctx context.Context, orgID string, user *schemas.User) []string {
+	return unionRoles(splitRoles(user.Roles), h.orgGroupDerivedRoles(ctx, orgID, user, h.Log))
+}
+
 // issueSSOSession mints the Authorizer session/tokens, sets the session cookie,
-// records the session, and redirects to the app's redirect_uri.
-func (h *httpProvider) issueSSOSession(c *gin.Context, flow *ssoFlowState, user *schemas.User, isSignUp bool) error {
+// records the session, and redirects to the app's redirect_uri. roles come from
+// ssoSessionRoles.
+func (h *httpProvider) issueSSOSession(c *gin.Context, flow *ssoFlowState, user *schemas.User, roles []string, isSignUp bool) error {
 	hostname := parsers.GetHost(c)
-	// Org-scoped mint point: augment the user's roles with any role granted in
-	// THIS org through SCIM group membership (issue #692). Additive and
-	// org-namespaced — see orgGroupDerivedRoles.
-	roles := unionRoles(splitRoles(user.Roles), h.orgGroupDerivedRoles(c.Request.Context(), flow.OrgID, user, h.Log))
 	authToken, err := h.TokenProvider.CreateAuthToken(c, &token.AuthTokenConfig{
 		User:        user,
 		Roles:       roles,

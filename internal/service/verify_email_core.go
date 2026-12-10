@@ -149,6 +149,12 @@ func (p *provider) ConsumeEmailVerificationToken(ctx context.Context, hostname, 
 		}
 	}
 
+	// The link proved control of the mailbox. An address change is left out:
+	// the caller already holds the account, so it is no takeover of it.
+	if verificationRequest.Identifier != constants.VerificationTypeUpdateEmail {
+		p.pruneUnvouchedFederatedIdentities(ctx, RequestMetadata{HostURL: hostname}, user)
+	}
+
 	redirectURI, _ := claim["redirect_uri"].(string)
 
 	log.Debug().Str("email", refs.StringValue(user.Email)).Msg("Email verified successfully")

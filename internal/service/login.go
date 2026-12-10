@@ -163,7 +163,11 @@ func (p *provider) carriedMFARoles(mfaSession string, user *schemas.User) ([]str
 	if err != nil {
 		return nil, err
 	}
-	return p.resolveCarriedRoles(user, requested, carried)
+	roles, err := p.resolveCarriedRoles(user, requested, carried)
+	if err != nil {
+		return nil, err
+	}
+	return p.withMFAGrantedRoles(mfaSession, user, roles)
 }
 
 // dropMFARoles clears the roles carried with mfaSession so a captured cookie
@@ -215,9 +219,16 @@ func (p *provider) setMFASession(meta RequestMetadata, side *ResponseSideEffects
 // that was just sent, never by an endpoint that requires a verified first
 // factor (skip_mfa_setup, lock_mfa, *_mfa_setup, webauthn registration).
 func (p *provider) setMFASessionWithPurpose(meta RequestMetadata, side *ResponseSideEffects, userID, purpose string, expiresAt int64, roles []string, scope ...string) error {
+	_, err := p.armMFASession(meta, side, userID, purpose, expiresAt, roles, scope...)
+	return err
+}
+
+// armMFASession is setMFASessionWithPurpose returning the new session id, for
+// callers that carry more state keyed by it (see carryMFAGrantedRoles).
+func (p *provider) armMFASession(meta RequestMetadata, side *ResponseSideEffects, userID, purpose string, expiresAt int64, roles []string, scope ...string) (string, error) {
 	mfaSession := uuid.NewString()
 	if err := p.MemoryStoreProvider.SetMfaSession(userID, mfaSession, purpose, expiresAt); err != nil {
-		return err
+		return "", err
 	}
 	// Carry the caller's requested scope across the MFA interruption.
 	//
@@ -259,16 +270,16 @@ func (p *provider) setMFASessionWithPurpose(meta RequestMetadata, side *Response
 	if roles != nil && ttl > 0 {
 		blob, err := json.Marshal(roles)
 		if err != nil {
-			return err
+			return "", err
 		}
 		if err := p.MemoryStoreProvider.SetCache(mfaRolesKey(mfaSession), string(blob), ttl); err != nil {
-			return err
+			return "", err
 		}
 	}
 	for _, c := range cookie.BuildMfaSessionCookies(meta.HostURL, mfaSession, p.Config.AppCookieSecure, expiresAt) {
 		side.AddCookie(c)
 	}
-	return nil
+	return mfaSession, nil
 }
 
 // loginPerformDummyPasswordCheck runs a decoy bcrypt comparison whose result is

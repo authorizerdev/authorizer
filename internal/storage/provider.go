@@ -480,6 +480,12 @@ type Provider interface {
 	// GetFederatedIdentity fetches the identity for a (orgID, issuer, subject)
 	// triple. Returns an error when no matching row exists.
 	GetFederatedIdentity(ctx context.Context, orgID, issuer, subject string) (*schemas.FederatedIdentity, error)
+	// ListFederatedIdentitiesByUserID returns every federated identity mapped
+	// to userID, in no particular order. Empty is (nil, nil).
+	ListFederatedIdentitiesByUserID(ctx context.Context, userID string) ([]*schemas.FederatedIdentity, error)
+	// DeleteFederatedIdentity removes one federated identity, unlinking that
+	// upstream principal from the user.
+	DeleteFederatedIdentity(ctx context.Context, identity *schemas.FederatedIdentity) error
 
 	// ScimEndpoint methods (per-org inbound SCIM 2.0 connection credential).
 

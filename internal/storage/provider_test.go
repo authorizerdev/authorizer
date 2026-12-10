@@ -2431,6 +2431,39 @@ func testOrgOIDCAndFederatedOperations(t *testing.T, ctx context.Context, provid
 	// A different subject at the same (org, issuer) is a distinct identity.
 	_, err = provider.GetFederatedIdentity(ctx, orgID, issuerURL, "unknown-sub")
 	assert.Error(t, err, "unknown federated identity must not resolve")
+
+	// List by user, then delete one: only that link goes.
+	otherOrg := "org-" + uuid.New().String()
+	_, err = provider.AddFederatedIdentity(ctx, &schemas.FederatedIdentity{
+		OrgID: otherOrg, Issuer: issuerURL, Subject: sub, UserID: userID,
+	})
+	require.NoError(t, err)
+	_, err = provider.AddFederatedIdentity(ctx, &schemas.FederatedIdentity{
+		OrgID: orgID, Issuer: issuerURL, Subject: "sub-" + uuid.New().String(), UserID: "user-" + uuid.New().String(),
+	})
+	require.NoError(t, err)
+	byUser, err := provider.ListFederatedIdentitiesByUserID(ctx, userID)
+	require.NoError(t, err)
+	require.Len(t, byUser, 2, "only the user's own identities are listed on "+dbType)
+	var inOrg *schemas.FederatedIdentity
+	for _, identity := range byUser {
+		assert.Equal(t, userID, identity.UserID)
+		if identity.OrgID == orgID {
+			inOrg = identity
+		}
+	}
+	require.NotNil(t, inOrg)
+	require.NoError(t, provider.DeleteFederatedIdentity(ctx, inOrg))
+	_, err = provider.GetFederatedIdentity(ctx, orgID, issuerURL, sub)
+	assert.True(t, IsNotFound(err), "a deleted federated identity no longer resolves on "+dbType)
+	byUser, err = provider.ListFederatedIdentitiesByUserID(ctx, userID)
+	require.NoError(t, err)
+	require.Len(t, byUser, 1)
+	assert.Equal(t, otherOrg, byUser[0].OrgID)
+
+	none, err := provider.ListFederatedIdentitiesByUserID(ctx, "user-"+uuid.New().String())
+	require.NoError(t, err)
+	assert.Empty(t, none)
 }
 
 // testOrgSAMLOperations exercises the sso_saml TrustedIssuer fields (nullable

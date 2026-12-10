@@ -5,6 +5,7 @@ import (
 
 	"github.com/authorizerdev/authorizer/internal/authorization/engine"
 	"github.com/authorizerdev/authorizer/internal/constants"
+	"github.com/authorizerdev/authorizer/internal/graph/model"
 	"github.com/authorizerdev/authorizer/internal/storage"
 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
 )
@@ -49,7 +50,9 @@ func (h *httpProvider) accountHasState(ctx context.Context, user *schemas.User) 
 		return false, ""
 	}
 
-	if memberships, _, err := h.StorageProvider.ListOrgMembershipsByUser(ctx, user.ID, nil); err != nil {
+	// One row answers "any membership?". The pagination must be non-nil: every
+	// backend's list method dereferences it.
+	if memberships, _, err := h.StorageProvider.ListOrgMembershipsByUser(ctx, user.ID, &model.Pagination{Limit: 1}); err != nil {
 		return true, "org membership lookup failed"
 	} else if len(memberships) > 0 {
 		return true, "org membership"

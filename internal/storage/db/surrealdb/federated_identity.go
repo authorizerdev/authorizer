@@ -28,3 +28,17 @@ func (p *provider) AddFederatedIdentity(ctx context.Context, identity *schemas.F
 func (p *provider) GetFederatedIdentity(ctx context.Context, orgID, issuer, subject string) (*schemas.FederatedIdentity, error) {
 	return getWhere[schemas.FederatedIdentity](ctx, p, schemas.Collections.FederatedIdentity, "org_id = $o AND issuer = $i AND subject = $s", "federated identity", map[string]any{"o": orgID, "i": issuer, "s": subject})
 }
+
+// ListFederatedIdentitiesByUserID returns every federated identity mapped to userID.
+func (p *provider) ListFederatedIdentitiesByUserID(ctx context.Context, userID string) ([]*schemas.FederatedIdentity, error) {
+	rows, err := listNewestFirst[schemas.FederatedIdentity](ctx, p, schemas.Collections.FederatedIdentity, "user_id = $u", map[string]any{"u": userID})
+	if err != nil {
+		return nil, err
+	}
+	return ptrs(rows), nil
+}
+
+// DeleteFederatedIdentity removes a federated identity.
+func (p *provider) DeleteFederatedIdentity(ctx context.Context, identity *schemas.FederatedIdentity) error {
+	return p.deleteByID(ctx, schemas.Collections.FederatedIdentity, identity.ID)
+}

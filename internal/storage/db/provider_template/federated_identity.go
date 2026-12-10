@@ -25,3 +25,13 @@ func (p *provider) AddFederatedIdentity(ctx context.Context, identity *schemas.F
 func (p *provider) GetFederatedIdentity(ctx context.Context, orgID, issuer, subject string) (*schemas.FederatedIdentity, error) {
 	return nil, nil
 }
+
+// ListFederatedIdentitiesByUserID returns every federated identity mapped to userID.
+func (p *provider) ListFederatedIdentitiesByUserID(ctx context.Context, userID string) ([]*schemas.FederatedIdentity, error) {
+	return nil, nil
+}
+
+// DeleteFederatedIdentity removes a federated identity.
+func (p *provider) DeleteFederatedIdentity(ctx context.Context, identity *schemas.FederatedIdentity) error {
+	return nil
+}

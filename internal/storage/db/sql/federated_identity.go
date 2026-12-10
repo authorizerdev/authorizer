@@ -35,3 +35,18 @@ func (p *provider) GetFederatedIdentity(ctx context.Context, orgID, issuer, subj
 	}
 	return &identity, nil
 }
+
+// ListFederatedIdentitiesByUserID returns every federated identity mapped to userID.
+func (p *provider) ListFederatedIdentitiesByUserID(ctx context.Context, userID string) ([]*schemas.FederatedIdentity, error) {
+	var identities []*schemas.FederatedIdentity
+	res := p.db.WithContext(ctx).Where("user_id = ?", userID).Find(&identities)
+	if res.Error != nil {
+		return nil, res.Error
+	}
+	return identities, nil
+}
+
+// DeleteFederatedIdentity removes a federated identity.
+func (p *provider) DeleteFederatedIdentity(ctx context.Context, identity *schemas.FederatedIdentity) error {
+	return p.db.WithContext(ctx).Delete(identity).Error
+}

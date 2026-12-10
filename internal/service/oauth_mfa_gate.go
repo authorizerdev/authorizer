@@ -29,6 +29,37 @@ import (
 // a mfaGateBlockVerify+email_otp/sms_otp hint via ResendOTP, which sends
 // the code and sets the MFA session cookie for the verify step.
 func (p *provider) EvaluateMFAGateForOAuth(ctx context.Context, meta RequestMetadata, side *ResponseSideEffects, user *schemas.User) (bool, string, error) {
+	return p.evaluateExternalLoginMFAGate(ctx, meta, side, user, externalLoginMFAGateOptions{})
+}
+
+// EvaluateMFAGateForSSO is EvaluateMFAGateForOAuth for an org SSO login (OIDC
+// or SAML). It enforces only the MFA a user is REQUIRED to pass: their own
+// verified factor, --enforce-mfa enrolment and an MFA lock. The skippable
+// first-time enrolment offer is not shown, so a user with nothing required
+// signs straight in, as org SSO always has.
+//
+// grantedRoles are the server-derived roles the direct SSO session would carry
+// (the user's roles plus this org's SCIM-group roles). They ride the MFA
+// session so the token minted once MFA completes carries the same roles.
+func (p *provider) EvaluateMFAGateForSSO(ctx context.Context, meta RequestMetadata, side *ResponseSideEffects, user *schemas.User, grantedRoles []string) (bool, string, error) {
+	return p.evaluateExternalLoginMFAGate(ctx, meta, side, user, externalLoginMFAGateOptions{
+		requiredOnly: true,
+		grantedRoles: grantedRoles,
+	})
+}
+
+// externalLoginMFAGateOptions varies evaluateExternalLoginMFAGate per caller.
+// The zero value is the social-login / email-link behaviour.
+type externalLoginMFAGateOptions struct {
+	// requiredOnly lets the skippable first-time offer (mfaGateOfferAll)
+	// through without withholding the session.
+	requiredOnly bool
+	// grantedRoles are carried with the MFA session and added to the token
+	// issued when it completes. See carryMFAGrantedRoles.
+	grantedRoles []string
+}
+
+func (p *provider) evaluateExternalLoginMFAGate(ctx context.Context, meta RequestMetadata, side *ResponseSideEffects, user *schemas.User, opts externalLoginMFAGateOptions) (bool, string, error) {
 	if user.MFALockedAt != nil {
 		return false, "", FailedPrecondition("your account's multi-factor authentication is locked; contact your administrator to regain access")
 	}
@@ -46,10 +77,18 @@ func (p *provider) EvaluateMFAGateForOAuth(ctx context.Context, meta RequestMeta
 	switch gate {
 	case mfaGateNone, mfaGateSkippedSetup:
 		return false, "", nil
+	case mfaGateOfferAll:
+		if opts.requiredOnly {
+			return false, "", nil
+		}
 	}
 
 	expiresAt := time.Now().Add(3 * time.Minute).Unix()
-	if err := p.setMFASession(meta, side, user.ID, expiresAt, nil); err != nil {
+	mfaSession, err := p.armMFASession(meta, side, user.ID, constants.MFASessionPurposeVerified, expiresAt, nil)
+	if err != nil {
+		return false, "", err
+	}
+	if err := p.carryMFAGrantedRoles(mfaSession, opts.grantedRoles, expiresAt); err != nil {
 		return false, "", err
 	}
 
