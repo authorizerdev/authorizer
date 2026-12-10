@@ -199,7 +199,9 @@ func bareNotFoundErrorsIn(fset *token.FileSet, body *ast.BlockStmt) []string {
 		if !ok {
 			return true
 		}
-		if !(pkg.Name == "errors" && sel.Sel.Name == "New") && !(pkg.Name == "fmt" && sel.Sel.Name == "Errorf") {
+		isErrorsNew := pkg.Name == "errors" && sel.Sel.Name == "New"
+		isErrorf := pkg.Name == "fmt" && sel.Sel.Name == "Errorf"
+		if !isErrorsNew && !isErrorf {
 			return true
 		}
 		lit, ok := call.Args[0].(*ast.BasicLit)
