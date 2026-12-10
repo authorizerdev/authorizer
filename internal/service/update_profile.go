@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 
@@ -36,6 +37,9 @@ func (p *provider) UpdateProfile(ctx context.Context, meta RequestMetadata, para
 	tokenData, err := p.callerTokenData(ctx, meta)
 	if err != nil {
 		log.Debug().Err(err).Msg("Failed GetUserIDFromSessionOrAccessToken")
+		if errors.Is(err, token.ErrTemporarilyUnavailable) {
+			return nil, nil, callerError(err)
+		}
 		return nil, nil, Unauthenticated(err.Error())
 	}
 	if tokenData == nil || tokenData.UserID == "" {

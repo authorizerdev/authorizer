@@ -22,7 +22,7 @@ func (p *provider) DeactivateAccount(ctx context.Context, meta RequestMetadata) 
 	tokenData, err := p.callerTokenData(ctx, meta)
 	if err != nil {
 		log.Debug().Err(err).Msg("Failed to get user id from session or access token")
-		return nil, nil, Unauthenticated("unauthorized")
+		return nil, nil, callerError(err)
 	}
 	if tokenData == nil || tokenData.UserID == "" {
 		return nil, nil, Unauthenticated("unauthorized")

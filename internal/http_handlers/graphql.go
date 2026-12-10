@@ -55,6 +55,8 @@ func kindToGraphQLCode(kind service.ErrorKind) string {
 		return "TOO_MANY_REQUESTS"
 	case service.KindAlreadyExists:
 		return "ALREADY_EXISTS"
+	case service.KindUnavailable:
+		return "UNAVAILABLE"
 	default:
 		return "INTERNAL"
 	}

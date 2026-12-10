@@ -13,13 +13,22 @@ import (
 // sync.Map SetCache/GetCache already use, so a concurrent increment can never
 // observe a stale pre-increment value the way a GetCache+SetCache pair would.
 func (c *provider) IncrementCache(key string, ttlSeconds int64) (int64, error) {
+	return c.IncrementCacheBy(key, 1, ttlSeconds)
+}
+
+// IncrementCacheBy is IncrementCache adding delta; see memory_store.Provider for
+// the zero-delta contract.
+func (c *provider) IncrementCacheBy(key string, delta int64, ttlSeconds int64) (int64, error) {
 	for {
 		now := time.Now().Unix()
 		old, loaded := cacheStore.Load(key)
 		if !loaded {
-			entry := &cacheEntry{Value: "1", ExpiresAt: now + ttlSeconds}
+			if delta == 0 {
+				return 0, nil
+			}
+			entry := &cacheEntry{Value: strconv.FormatInt(delta, 10), ExpiresAt: now + ttlSeconds}
 			if _, alreadyStored := cacheStore.LoadOrStore(key, entry); !alreadyStored {
-				return 1, nil
+				return delta, nil
 			}
 			continue
 		}
@@ -28,7 +37,10 @@ func (c *provider) IncrementCache(key string, ttlSeconds int64) (int64, error) {
 		if entry.ExpiresAt >= now {
 			current, _ = strconv.ParseInt(entry.Value, 10, 64)
 		}
-		next := current + 1
+		if delta == 0 && current == 0 {
+			return 0, nil
+		}
+		next := current + delta
 		newEntry := &cacheEntry{Value: strconv.FormatInt(next, 10), ExpiresAt: now + ttlSeconds}
 		if cacheStore.CompareAndSwap(key, old, newEntry) {
 			return next, nil

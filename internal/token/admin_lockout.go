@@ -43,32 +43,51 @@ const (
 // header path both route through it, so neither can be brute-forced while the
 // other is throttled.
 //
-// Every attempt reserves a slot BEFORE the comparison, and a correct secret
-// gives the budget back. IncrementCache is atomic and returns the new count, so
-// a caller whose reservation lands past adminSecretMaxFailedAttempts is refused
-// without the secret ever being compared. The counter used to be read, the
-// secret compared, and the counter incremented only afterwards: parallel guesses
-// all read the same pre-increment count and were all compared, so the budget was
-// really "10 plus whatever the attacker could keep in flight" — measured in the
-// hundreds per window against a store with a network round trip.
+// Only a WRONG secret consumes budget. A correct secret never adds to the
+// counter, so any number of concurrent correct calls from one source — an
+// automation client sending the admin header on every request — can never
+// refuse each other, on any store. (An earlier version reserved a slot for
+// every attempt before comparing and gave it back on success; on the
+// database-backed store the give-back was a delete-then-insert that raced the
+// reservations, so a burst of correct calls could leave the counter spent and
+// lock the operator out for the whole window.)
 //
-// A correct secret clears the bucket, exactly as before, so in steady state only
-// failures accumulate. The cost of reserving first is that correct-secret
-// requests briefly hold a slot too: a source with more than
-// adminSecretMaxFailedAttempts header-authenticated admin calls in flight at the
-// same instant can see the overflow refused. It self-heals as soon as any of
-// those in-flight calls completes, because the completing call clears the
-// bucket. The alternative — comparing first and deciding afterwards — answers
-// "was this guess right?" for every guess in flight, which is exactly what the
-// budget exists to ration.
+// Two store operations decide every attempt, in the same order whatever the
+// candidate:
 //
-// A caller that is ALREADY over budget is refused on a plain read, without
-// reserving: hammering a locked bucket must not keep pushing its expiry out, so
-// the lockout still ends adminSecretLockoutWindowSeconds after the last attempt
-// that was actually counted.
+//  1. A plain read before the comparison. A bucket that is already spent is
+//     refused right there, for a correct secret too, without touching the
+//     counter: hammering a locked bucket must not keep pushing its expiry out,
+//     so the lockout ends adminSecretLockoutWindowSeconds after the last
+//     attempt that was actually counted.
+//  2. After the comparison, the DECISION: one atomic IncrementCacheBy, adding
+//     1 for a wrong secret and 0 for a correct one. A wrong secret is refused
+//     as locked when the new value exceeds adminSecretMaxFailedAttempts, so
+//     however many wrong guesses are in flight at once, at most
+//     adminSecretMaxFailedAttempts are ever answered "wrong". A correct secret
+//     is refused as locked when the value has reached the budget. Both
+//     candidates make the same store call on the same key, so a refusal does
+//     the same work — and takes the same time — whichever it refused.
 //
-// Returns (valid, locked). A locked caller never reaches the comparison at all,
-// so the lockout cannot itself be used as a timing oracle for the secret.
+// The second step is what keeps the budget meaningful under concurrency. The
+// question that matters is not how many guesses were compared but how many
+// could have been ANSWERED "correct". Every guess, right or wrong, is decided
+// by its own step-2 call, made one store round trip after its step-1 read, so
+// the store orders the decisions by arrival and not by correctness.
+// A correct guess is therefore accepted only when fewer than
+// adminSecretMaxFailedAttempts wrong guesses were counted before it — the same
+// budget as sequential guessing. Deciding a correct guess on the step-1 read
+// alone would not hold: in a burst every step-1 read sees the counter before
+// any increment lands, so the correct one in a batch of any size would be
+// accepted.
+//
+// A correct secret clears a non-zero bucket, as before, so an operator who
+// fat-fingered it a few times starts fresh. A zero bucket is not rewritten:
+// that keeps the steady-state header path to two reads.
+//
+// Returns (valid, locked). A refused correct secret and a refused wrong one
+// are indistinguishable (false, true), so the lockout cannot itself be used to
+// confirm a guess.
 //
 // What this does NOT protect against, stated plainly so it is not mistaken for a
 // boundary:
@@ -79,6 +98,10 @@ const (
 //     service lever pointed at the operators, since any attacker could trip it
 //     and lock every admin out of their own console. The per-source bucket is
 //     the right granularity; entropy is the control for the distributed case.
+//   - a correct secret from a source that shares a bucket with a guesser (one
+//     NAT address, one IPv6 /64) is refused while that bucket is spent, exactly
+//     as in every earlier release: accepting it would answer the guesser's
+//     question for them.
 //
 // IPv6 sources are bucketed by their /64, not the full address. A /64 is the
 // smallest prefix routinely delegated to one subscriber, so the interface
@@ -113,40 +136,64 @@ func (p *provider) VerifyAdminSecret(clientIP, candidate string) (valid bool, lo
 		return subtle.ConstantTimeCompare([]byte(candidate), []byte(p.config.AdminSecret)) == 1, false
 	}
 
+	store := p.dependencies.MemoryStoreProvider
 	lockKey := adminSecretLockoutPrefix + adminSecretLockoutBucket(clientIP)
 
-	// Fail open on a store fault, in both calls below: an outage must not lock
+	// Fail open on a store fault, in every call below: an outage must not lock
 	// every operator out of their own admin console. Same stance as the
 	// login/OTP paths. The comparison still runs; only the throttle is lost.
-	if spent, err := p.dependencies.MemoryStoreProvider.GetCache(lockKey); err != nil {
-		p.dependencies.Log.Debug().Err(err).Msg("Failed to read admin-secret failed-attempt counter")
-	} else if attempts, _ := strconv.ParseInt(spent, 10, 64); attempts >= adminSecretMaxFailedAttempts {
+
+	// Step 1: an already-spent bucket is refused without counting.
+	if attempts := p.adminSecretAttempts(lockKey); attempts >= adminSecretMaxFailedAttempts {
 		return p.adminSecretLocked(attempts, clientIP)
 	}
 
-	// Reserve this attempt's slot before comparing. The returned count is this
-	// caller's own position in the window, decided atomically by the store.
-	if attempts, err := p.dependencies.MemoryStoreProvider.IncrementCache(lockKey, adminSecretLockoutWindowSeconds); err != nil {
-		p.dependencies.Log.Debug().Err(err).Msg("Failed to increment admin-secret failed-attempt counter")
-	} else if attempts > adminSecretMaxFailedAttempts {
+	valid = subtle.ConstantTimeCompare([]byte(candidate), []byte(p.config.AdminSecret)) == 1
+
+	// Step 2: one atomic store operation decides, and it is the SAME operation
+	// for both candidates — a wrong secret adds 1, a correct one adds 0 — so a
+	// refusal costs the same store work, and takes the same time, whichever
+	// candidate it refused. (Reading the counter for a correct secret and
+	// incrementing it for a wrong one gave them different latencies once the
+	// bucket was spent, and latency then answered every guess in flight.)
+	var delta int64 = 1
+	if valid {
+		delta = 0
+	}
+	attempts, err := store.IncrementCacheBy(lockKey, delta, adminSecretLockoutWindowSeconds)
+	if err != nil {
+		p.dependencies.Log.Debug().Err(err).Msg("Failed to update admin-secret failed-attempt counter")
+		attempts = 0
+	}
+	// Failures counted BEFORE this attempt: a wrong secret is refused when it
+	// would be failure number max+1, a correct one when max failures are in.
+	if attempts-delta >= adminSecretMaxFailedAttempts {
 		return p.adminSecretLocked(attempts, clientIP)
 	}
-
-	if subtle.ConstantTimeCompare([]byte(candidate), []byte(p.config.AdminSecret)) != 1 {
-		// The reserved slot stays spent: this was a failed attempt.
+	if !valid {
 		return false, false
 	}
-
-	// Correct secret: clear the budget (including this call's own reservation) so
-	// a legitimate operator who fat-fingered it a few times starts fresh. An
-	// exact-key write, not DeleteCacheByPrefix: a prefix delete would also clear
-	// a neighbouring bucket ("…:1.2.3.4" is a prefix of "…:1.2.3.45"), and on
-	// Redis it is a SCAN, which widens the window in which concurrent correct
-	// calls from one source still hold reserved slots.
-	if err := p.dependencies.MemoryStoreProvider.SetCache(lockKey, "0", adminSecretLockoutWindowSeconds); err != nil {
-		p.dependencies.Log.Debug().Err(err).Msg("Failed to reset admin-secret failed-attempt counter")
+	if attempts > 0 {
+		// Clear the budget. An exact-key write, not DeleteCacheByPrefix: a
+		// prefix delete would also clear a neighbouring bucket ("…:1.2.3.4" is a
+		// prefix of "…:1.2.3.45").
+		if err := store.SetCache(lockKey, "0", adminSecretLockoutWindowSeconds); err != nil {
+			p.dependencies.Log.Debug().Err(err).Msg("Failed to reset admin-secret failed-attempt counter")
+		}
 	}
 	return true, false
+}
+
+// adminSecretAttempts reads a bucket's failed-attempt count. A store fault or
+// an unparsable value reads as zero: fail open, see VerifyAdminSecret.
+func (p *provider) adminSecretAttempts(lockKey string) int64 {
+	spent, err := p.dependencies.MemoryStoreProvider.GetCache(lockKey)
+	if err != nil {
+		p.dependencies.Log.Debug().Err(err).Msg("Failed to read admin-secret failed-attempt counter")
+		return 0
+	}
+	attempts, _ := strconv.ParseInt(spent, 10, 64)
+	return attempts
 }
 
 // adminSecretLocked records and reports a refused, over-budget attempt.

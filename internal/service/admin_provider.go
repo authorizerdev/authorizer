@@ -184,7 +184,10 @@ func (p *provider) requireOrgAdmin(ctx context.Context, meta RequestMetadata, or
 	}
 
 	tokenData, err := p.callerTokenData(ctx, meta)
-	if err != nil || tokenData == nil || tokenData.UserID == "" {
+	if err != nil {
+		return callerError(err)
+	}
+	if tokenData == nil || tokenData.UserID == "" {
 		return Unauthenticated("unauthorized")
 	}
 
