@@ -140,7 +140,7 @@ func NewProviderWithOptions(
 	case constants.DbTypeSqlite:
 		sqlDB, err = gorm.Open(sqlite.Open(dbURL+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"), ormConfig)
 	case constants.DbTypeLibSQL:
-		sqlDB, err = gorm.Open(libsql.Open(dbURL), ormConfig)
+		sqlDB, err = gorm.Open(libsql.Open(libsqlDSN(dbURL)), ormConfig)
 	case constants.DbTypeMysql, constants.DbTypeMariaDB, constants.DbTypePlanetScaleDB:
 		// MySQL wire protocol, but AutoMigrate needs two behaviours changed —
 		// see mysql.go.
