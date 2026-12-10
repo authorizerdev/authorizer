@@ -36,6 +36,7 @@ import (
 
 	"github.com/authorizerdev/authorizer/internal/constants"
 	"github.com/authorizerdev/authorizer/internal/graph/model"
+	"github.com/authorizerdev/authorizer/internal/http_handlers"
 	"github.com/authorizerdev/authorizer/internal/refs"
 )
 
@@ -128,14 +129,18 @@ func (idp *ssoSAMLIdP) signedResponse(t *testing.T, issuer, slug, nameID, email,
 // orgSSORouter mounts the real SSO handlers (and the social-login pair, for
 // tests that cross the two).
 func orgSSORouter(ts *testSetup) *gin.Engine {
+	return orgSSORouterFor(ts.HttpProvider)
+}
+
+func orgSSORouterFor(h http_handlers.Provider) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
-	r.GET("/oauth/saml/:org_slug/login", ts.HttpProvider.SAMLLoginHandler())
-	r.POST("/oauth/saml/:org_slug/acs", ts.HttpProvider.SAMLACSHandler())
-	r.GET("/oauth/sso/:org_slug/login", ts.HttpProvider.SSOLoginHandler())
-	r.GET("/oauth/sso/:org_slug/callback", ts.HttpProvider.SSOCallbackHandler())
-	r.GET("/oauth_login/:oauth_provider", ts.HttpProvider.OAuthLoginHandler())
-	r.GET("/oauth_callback/:oauth_provider", ts.HttpProvider.OAuthCallbackHandler())
+	r.GET("/oauth/saml/:org_slug/login", h.SAMLLoginHandler())
+	r.POST("/oauth/saml/:org_slug/acs", h.SAMLACSHandler())
+	r.GET("/oauth/sso/:org_slug/login", h.SSOLoginHandler())
+	r.GET("/oauth/sso/:org_slug/callback", h.SSOCallbackHandler())
+	r.GET("/oauth_login/:oauth_provider", h.OAuthLoginHandler())
+	r.GET("/oauth_callback/:oauth_provider", h.OAuthCallbackHandler())
 	return r
 }
 

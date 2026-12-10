@@ -298,6 +298,12 @@ func (p *provider) VerifyOTP(ctx context.Context, meta RequestMetadata, params *
 		_ = p.MemoryStoreProvider.DeleteMfaSession(user.ID, mfaSession)
 		return nil, nil, err
 	}
+	// Server-granted roles (an org SSO login's org roles) are added on top.
+	roles, err = p.withMFAGrantedRoles(mfaSession, user, roles)
+	if err != nil {
+		log.Debug().Err(err).Msg("Failed to load granted mfa roles")
+		return nil, nil, err
+	}
 
 	isSignUp := false
 	if user.EmailVerifiedAt == nil && isEmailVerification {

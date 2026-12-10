@@ -327,7 +327,8 @@ func (h *httpProvider) SSOCallbackHandler() gin.HandlerFunc {
 			return
 		}
 
-		withheld, err := h.applySSOMFAGate(c, flow.AppRedirect, user)
+		roles := h.ssoSessionRoles(ctx, flow.OrgID, user)
+		withheld, err := h.applySSOMFAGate(c, flow.AppRedirect, user, roles)
 		if err != nil {
 			log.Debug().Err(err).Msg("MFA gate rejected sso login")
 			ssoFail(c, &log, "sso_mfa_failed", publicErrorMessage(&log, err))
@@ -337,7 +338,7 @@ func (h *httpProvider) SSOCallbackHandler() gin.HandlerFunc {
 			return
 		}
 
-		if err := h.issueSSOSession(c, &flow, user, isSignUp); err != nil {
+		if err := h.issueSSOSession(c, &flow, user, roles, isSignUp); err != nil {
 			log.Debug().Err(err).Msg("failed to issue session")
 			ssoFail(c, &log, "sso_session_failed", "could not establish session")
 			return
@@ -762,16 +763,21 @@ func (h *httpProvider) emailDomainVerifiedByOrg(ctx context.Context, orgID, emai
 // login: it does not satisfy the user's own enrolled second factor,
 // --enforce-mfa, or an MFA lock.
 //
+// Only MFA the user is required to pass is applied (their own verified
+// factor, --enforce-mfa enrolment, an MFA lock). The skippable first-time
+// enrolment offer that password and social logins show is not: a user with
+// nothing required signs straight in, as org SSO always has.
+//
 // Same outcome shape as OAuthCallbackHandler: a gate error (e.g. MFA locked) is
 // returned for the caller to refuse the login; a withheld outcome sets the MFA
 // session cookie and redirects to the app with mfa_required=1 (and no session
 // cookie, no state), which the login UI completes through verify_otp /
-// skip_mfa_setup / passkey. withheld=true means the response is written.
+// passkey. withheld=true means the response is written.
 //
-// The session minted after MFA completion is issued by the service layer, so
-// it carries the user's stored roles and the default scope; this org's
-// SCIM-group-derived roles are added only on a direct SSO session mint.
-func (h *httpProvider) applySSOMFAGate(c *gin.Context, appRedirect string, user *schemas.User) (bool, error) {
+// roles are the roles the direct SSO session would carry (ssoSessionRoles).
+// They ride the MFA session, so the token issued once MFA completes carries
+// this org's SCIM-group-derived roles too.
+func (h *httpProvider) applySSOMFAGate(c *gin.Context, appRedirect string, user *schemas.User, roles []string) (bool, error) {
 	side := &service.ResponseSideEffects{}
 	meta := service.RequestMetadata{
 		HostURL:   parsers.GetHost(c),
@@ -779,7 +785,7 @@ func (h *httpProvider) applySSOMFAGate(c *gin.Context, appRedirect string, user 
 		UserAgent: utils.GetUserAgent(c.Request),
 		Request:   c.Request,
 	}
-	withheld, redirectSuffix, err := h.ServiceProvider.EvaluateMFAGateForOAuth(c.Request.Context(), meta, side, user)
+	withheld, redirectSuffix, err := h.ServiceProvider.EvaluateMFAGateForSSO(c.Request.Context(), meta, side, user, roles)
 	if err != nil {
 		return false, err
 	}
@@ -797,14 +803,18 @@ func (h *httpProvider) applySSOMFAGate(c *gin.Context, appRedirect string, user 
 	return true, nil
 }
 
+// ssoSessionRoles is the role set an org SSO login mints: the user's roles
+// augmented with any role granted in THIS org through SCIM group membership
+// (issue #692). Additive and org-namespaced — see orgGroupDerivedRoles.
+func (h *httpProvider) ssoSessionRoles(ctx context.Context, orgID string, user *schemas.User) []string {
+	return unionRoles(splitRoles(user.Roles), h.orgGroupDerivedRoles(ctx, orgID, user, h.Log))
+}
+
 // issueSSOSession mints the Authorizer session/tokens, sets the session cookie,
-// records the session, and redirects to the app's redirect_uri.
-func (h *httpProvider) issueSSOSession(c *gin.Context, flow *ssoFlowState, user *schemas.User, isSignUp bool) error {
+// records the session, and redirects to the app's redirect_uri. roles come from
+// ssoSessionRoles.
+func (h *httpProvider) issueSSOSession(c *gin.Context, flow *ssoFlowState, user *schemas.User, roles []string, isSignUp bool) error {
 	hostname := parsers.GetHost(c)
-	// Org-scoped mint point: augment the user's roles with any role granted in
-	// THIS org through SCIM group membership (issue #692). Additive and
-	// org-namespaced — see orgGroupDerivedRoles.
-	roles := unionRoles(splitRoles(user.Roles), h.orgGroupDerivedRoles(c.Request.Context(), flow.OrgID, user, h.Log))
 	authToken, err := h.TokenProvider.CreateAuthToken(c, &token.AuthTokenConfig{
 		User:        user,
 		Roles:       roles,

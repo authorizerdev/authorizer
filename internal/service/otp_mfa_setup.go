@@ -71,7 +71,11 @@ func (p *provider) resolveOTPSetupCaller(ctx context.Context, meta RequestMetada
 		carriedScope = p.loadMFAScope(oldSession)
 	}
 	expiresAt := time.Now().Add(3 * time.Minute).Unix()
-	if err := p.setMFASession(meta, side, user.ID, expiresAt, carriedRoles, carriedScope...); err != nil {
+	newSession, err := p.armMFASession(meta, side, user.ID, constants.MFASessionPurposeVerified, expiresAt, carriedRoles, carriedScope...)
+	if err != nil {
+		return nil, err
+	}
+	if err := p.copyMFAGrantedRoles(oldSession, newSession, expiresAt); err != nil {
 		return nil, err
 	}
 	return user, nil
