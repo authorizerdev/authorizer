@@ -23,11 +23,10 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
-	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/encoding/protojson"
 
 	authorizerv1 "github.com/authorizerdev/authorizer/gen/go/authorizer/v1"
-	"github.com/authorizerdev/authorizer/internal/constants"
+	"github.com/authorizerdev/authorizer/internal/grpcsrv/inprocess"
 	"github.com/authorizerdev/authorizer/internal/parsers"
 )
 
@@ -38,7 +37,10 @@ const bufSize = 1 << 20
 // gRPC calls against the supplied in-process *grpc.Server. Returns the
 // handler and a cleanup function the caller invokes at shutdown.
 func Handler(ctx context.Context, grpcSrv *grpc.Server) (http.Handler, func(), error) {
-	lis := bufconn.Listen(bufSize)
+	// A GatewayListener, not a bare bufconn: the gRPC server tells REST traffic
+	// apart from direct gRPC by this connection (inprocess.IsGateway), for the
+	// protocol label. No metadata a client could also send is involved.
+	lis := inprocess.ListenGateway(bufSize)
 
 	// Serve gRPC over the bufconn in a goroutine; the existing TCP
 	// listener (started by grpcsrv.Server.Run) is the public entry point —
@@ -66,13 +68,7 @@ func Handler(ctx context.Context, grpcSrv *grpc.Server) (http.Handler, func(), e
 		// the same spoof-hardened resolution the gin path uses;
 		// transport.MetaFromGRPC reads `x-authorizer-url` first.
 		runtime.WithMetadata(func(_ context.Context, r *http.Request) metadata.MD {
-			// x-authorizer-transport=rest lets transport.MetaFromGRPC tag the
-			// request protocol as REST (vs a direct gRPC call) for audit logs
-			// and the api-operations metric.
-			return metadata.Pairs(
-				"x-authorizer-url", parsers.GetHostFromRequest(r),
-				"x-authorizer-transport", constants.ProtocolREST,
-			)
+			return metadata.Pairs("x-authorizer-url", parsers.GetHostFromRequest(r))
 		}),
 		// Forward the custom admin-secret header to the gRPC layer. The default
 		// matcher only forwards permanent headers (Authorization, Cookie), but
