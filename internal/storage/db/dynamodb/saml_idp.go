@@ -2,7 +2,6 @@ package dynamodb
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sort"
 	"time"
@@ -61,7 +60,7 @@ func (p *provider) GetSAMLServiceProviderByID(ctx context.Context, id string) (*
 		return nil, err
 	}
 	if sp.ID == "" {
-		return nil, errors.New("no document found")
+		return nil, fmt.Errorf("no document found: %w", ErrNotFound)
 	}
 	return &sp, nil
 }
@@ -76,7 +75,7 @@ func (p *provider) GetSAMLServiceProviderByOrgAndEntityID(ctx context.Context, o
 		return nil, err
 	}
 	if len(items) == 0 {
-		return nil, errors.New("no document found")
+		return nil, fmt.Errorf("no document found: %w", ErrNotFound)
 	}
 	var sp schemas.SAMLServiceProvider
 	if err := unmarshalItem(items[0], &sp); err != nil {
@@ -161,7 +160,7 @@ func (p *provider) GetSAMLIDPKeyByID(ctx context.Context, id string) (*schemas.S
 		return nil, err
 	}
 	if key.ID == "" {
-		return nil, errors.New("no document found")
+		return nil, fmt.Errorf("no document found: %w", ErrNotFound)
 	}
 	return &key, nil
 }

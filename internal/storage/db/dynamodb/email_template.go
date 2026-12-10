@@ -2,7 +2,7 @@ package dynamodb
 
 import (
 	"context"
-	"errors"
+	"fmt"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
@@ -88,7 +88,7 @@ func (p *provider) GetEmailTemplateByEventName(ctx context.Context, eventName st
 		return nil, err
 	}
 	if len(items) == 0 {
-		return nil, errors.New("no record found")
+		return nil, fmt.Errorf("no record found: %w", ErrNotFound)
 	}
 	var e schemas.EmailTemplate
 	if err := unmarshalItem(items[0], &e); err != nil {

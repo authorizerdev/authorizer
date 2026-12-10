@@ -368,3 +368,25 @@ func (p *provider) GetUserByExternalID(ctx context.Context, orgID, externalID st
 	}
 	return &user, nil
 }
+
+// ListUsersWithUnnormalizedEmail returns the id and email of every user whose
+// stored email is not in schemas.NormalizeEmail form (rows written before
+// emails were normalised). Only those two fields are read, and the rule is
+// applied in Go so every backend — and every SQL collation — agrees on it.
+// It reads the whole users table: startup migration only, never a request path.
+func (p *provider) ListUsersWithUnnormalizedEmail(ctx context.Context) ([]*schemas.User, error) {
+	q := fmt.Sprintf("SELECT id, email FROM %s", KeySpace+"."+schemas.Collections.User)
+	scanner := p.db.Query(q).WithContext(ctx).Iter().Scanner()
+	var out []*schemas.User
+	for scanner.Next() {
+		var id string
+		var email *string
+		if err := scanner.Scan(&id, &email); err != nil {
+			return nil, err
+		}
+		if schemas.EmailNeedsNormalization(email) {
+			out = append(out, &schemas.User{ID: id, Email: email})
+		}
+	}
+	return out, scanner.Err()
+}

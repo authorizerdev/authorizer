@@ -150,3 +150,26 @@ func (p *provider) UpdateUsers(ctx context.Context, data map[string]interface{},
 func (p *provider) GetUserByPhoneNumber(ctx context.Context, phoneNumber string) (*schemas.User, error) {
 	return getWhere[schemas.User](ctx, p, schemas.Collections.User, "phone_number = $v", "user", map[string]any{"v": phoneNumber})
 }
+
+// ListUsersWithUnnormalizedEmail returns the id and email of every user whose
+// stored email is not in schemas.NormalizeEmail form (rows written before
+// emails were normalised). Only those two fields are read, and the rule is
+// applied in Go so every backend — and every SQL collation — agrees on it.
+// It reads the whole users table: startup migration only, never a request path.
+func (p *provider) ListUsersWithUnnormalizedEmail(ctx context.Context) ([]*schemas.User, error) {
+	type row struct {
+		ID    string  `json:"_id"`
+		Email *string `json:"email"`
+	}
+	rows, err := queryAll[row](ctx, p, "SELECT record::id(id) AS _id, email FROM type::table($tb);", map[string]any{"tb": schemas.Collections.User})
+	if err != nil {
+		return nil, err
+	}
+	var out []*schemas.User
+	for _, r := range rows {
+		if schemas.EmailNeedsNormalization(r.Email) {
+			out = append(out, &schemas.User{ID: r.ID, Email: r.Email})
+		}
+	}
+	return out, nil
+}

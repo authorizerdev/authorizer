@@ -1,6 +1,11 @@
 package service
 
-import "context"
+import (
+	"context"
+	"errors"
+
+	"github.com/authorizerdev/authorizer/internal/storage"
+)
 
 // Conflict probes, used after a failed create.
 //
@@ -29,6 +34,15 @@ import "context"
 // own. The caller sees a 409/"already exists" for a resource that does now
 // exist, which is recoverable; the alternative — trusting an ambiguous write
 // error — would report a 500 for the same state.
+
+// identifierConflict reports whether a failed user write was refused by
+// storage because another account holds the email address or phone number
+// (storage.ErrUserEmailTaken / ErrUserPhoneTaken). Checked before the probe
+// below: an address held only by legacy rows that store case variants of it
+// is refused by storage yet found by no lookup of the submitted form.
+func identifierConflict(err error) (email, phone bool) {
+	return errors.Is(err, storage.ErrUserEmailTaken), errors.Is(err, storage.ErrUserPhoneTaken)
+}
 
 // userIdentifierTaken reports whether a user already holds email or phone.
 func (p *provider) userIdentifierTaken(ctx context.Context, email, phone string) bool {

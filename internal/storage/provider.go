@@ -94,6 +94,12 @@ type Provider interface {
 	// user (SQL: gorm.ErrMissingWhereClause; all other backends:
 	// schemas.ErrUpdateUsersEmptyIDs).
 	UpdateUsers(ctx context.Context, data map[string]interface{}, ids []string) error
+	// ListUsersWithUnnormalizedEmail returns, with only ID and Email set, every
+	// user whose stored email is not in schemas.NormalizeEmail form — rows
+	// written before emails were normalised. It reads the whole users table and
+	// exists for the startup normalisation in New; never call it on a request
+	// path. An empty result is (nil, nil).
+	ListUsersWithUnnormalizedEmail(ctx context.Context) ([]*schemas.User, error)
 
 	// AddVerificationRequest to save verification request in database. It is an
 	// upsert on (email, identifier) on every backend: a pending request for the
@@ -605,7 +611,11 @@ func New(config *config.Config, deps *Dependencies) (Provider, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Lower-case emails stored by releases that did not normalise them, then
+	// put the identity guard (email normalisation, atomic email/phone
+	// uniqueness) in front of the backend. See user_identity.go.
+	migrateUserIdentifiers(context.Background(), provider, deps.Log)
 	// Mark every error the backend returns as a storage error so transports
 	// can keep raw driver text away from clients (see error_boundary.go).
-	return &errorBoundary{next: provider}, nil
+	return &errorBoundary{next: newIdentityGuard(provider, deps.Log)}, nil
 }

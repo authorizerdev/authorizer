@@ -148,8 +148,8 @@ func (p *provider) GetScimGroupByOrgAndDisplayName(ctx context.Context, orgID, d
 // exactly like User.ExternalID, so this can never resolve another org's group.
 func (p *provider) GetScimGroupByOrgAndExternalID(ctx context.Context, orgID, externalID string) (*schemas.ScimGroup, error) {
 	var group schemas.ScimGroup
-	query := fmt.Sprintf("SELECT %s FROM %s WHERE org_id = ? AND external_id = ? LIMIT 1 ALLOW FILTERING", scimGroupColumns, KeySpace+"."+schemas.Collections.ScimGroup)
-	if err := scanScimGroup(p.db.Query(query, orgID, orgID+":"+externalID).Consistency(gocql.One).Scan, &group); err != nil {
+	query := fmt.Sprintf("SELECT %s FROM %s WHERE org_id = ? AND external_id = ? ALLOW FILTERING", scimGroupColumns, KeySpace+"."+schemas.Collections.ScimGroup)
+	if err := scanScimGroup(firstRow(p.db.Query(query, orgID, orgID+":"+externalID).Consistency(gocql.One)), &group); err != nil {
 		return nil, err
 	}
 	return &group, nil

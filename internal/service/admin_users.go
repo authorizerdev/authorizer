@@ -232,13 +232,15 @@ func (p *provider) UpdateUser(ctx context.Context, meta RequestMetadata, params 
 		}
 	}
 
-	if params.Email != nil && refs.StringValue(user.Email) != refs.StringValue(params.Email) {
+	// Compared normalised: resubmitting a user's own address in another letter
+	// case is not a change, and must not be refused as "already exists".
+	if params.Email != nil && schemas.NormalizeEmail(refs.StringValue(user.Email)) != schemas.NormalizeEmail(*params.Email) {
 		// check if valid email
 		if !validators.IsValidEmail(*params.Email) {
 			log.Debug().Str("email", *params.Email).Msg("Invalid email address")
 			return nil, nil, InvalidArgument("invalid email address")
 		}
-		newEmail := strings.ToLower(*params.Email)
+		newEmail := schemas.NormalizeEmail(*params.Email)
 		// check if user with new email exists
 		_, err = p.StorageProvider.GetUserByEmail(ctx, newEmail)
 		// err = nil means user exists
@@ -365,6 +367,13 @@ func (p *provider) UpdateUser(ctx context.Context, meta RequestMetadata, params 
 	user, err = p.StorageProvider.UpdateUser(ctx, user)
 	if err != nil {
 		log.Debug().Err(err).Msg("failed UpdateUser")
+		// The pre-checks above race with concurrent writers and do not see
+		// an address held only in another letter case; storage refuses both.
+		if emailTaken, phoneTaken := identifierConflict(err); emailTaken {
+			return nil, nil, AlreadyExists("user with this email address already exists")
+		} else if phoneTaken {
+			return nil, nil, AlreadyExists("user with this phone number already exists")
+		}
 		return nil, nil, err
 	}
 	p.AuditProvider.LogEvent(audit.Event{

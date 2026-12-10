@@ -39,9 +39,8 @@ import (
 // SQLite alone proves almost nothing here, which is precisely how the bug
 // survived.
 //
-// Scoped to the two getters the liveness path depends on. Widening it to every
-// getter would be better and is worth doing separately; asserting the two that
-// caused a live bug is the part that must not regress.
+// It covers the two getters the liveness path depends on and, below them,
+// every other single-entity getter on Provider.
 func TestNotFoundIsRecognisableOnEveryBackend(t *testing.T) {
 	logger := zerolog.New(zerolog.NewTestWriter(t)).With().Timestamp().Logger()
 
@@ -86,6 +85,55 @@ func TestNotFoundIsRecognisableOnEveryBackend(t *testing.T) {
 				assert.True(t, IsNotFound(cErr),
 					"absence must be distinguishable from failure: IsNotFound said false for %q", cErr)
 			})
+
+			// Every other single-entity getter. A miss on any of these must be
+			// recognisable too: the CIBA, SCIM, SAML and org paths branch on
+			// IsNotFound exactly like the liveness path above.
+			a := absent
+			getters := map[string]func() (interface{}, error){
+				"GetUserByEmail":                func() (interface{}, error) { return provider.GetUserByEmail(ctx, a+"@example.com") },
+				"GetUserByPhoneNumber":          func() (interface{}, error) { return provider.GetUserByPhoneNumber(ctx, "+1"+a) },
+				"GetUserByExternalID":           func() (interface{}, error) { return provider.GetUserByExternalID(ctx, a, a) },
+				"GetVerificationRequestByToken": func() (interface{}, error) { return provider.GetVerificationRequestByToken(ctx, a) },
+				"GetVerificationRequestByEmail": func() (interface{}, error) {
+					return provider.GetVerificationRequestByEmail(ctx, a, "basic_auth_signup")
+				},
+				"GetWebhookByID":                         func() (interface{}, error) { return provider.GetWebhookByID(ctx, a) },
+				"GetEmailTemplateByID":                   func() (interface{}, error) { return provider.GetEmailTemplateByID(ctx, a) },
+				"GetEmailTemplateByEventName":            func() (interface{}, error) { return provider.GetEmailTemplateByEventName(ctx, a) },
+				"GetOTPByEmail":                          func() (interface{}, error) { return provider.GetOTPByEmail(ctx, a+"@example.com") },
+				"GetOTPByPhoneNumber":                    func() (interface{}, error) { return provider.GetOTPByPhoneNumber(ctx, "+1"+a) },
+				"GetAuthenticatorDetailsByUserId":        func() (interface{}, error) { return provider.GetAuthenticatorDetailsByUserId(ctx, a, "totp") },
+				"GetSessionTokenByUserIDAndKey":          func() (interface{}, error) { return provider.GetSessionTokenByUserIDAndKey(ctx, a, a) },
+				"GetMFASessionByUserIDAndKey":            func() (interface{}, error) { return provider.GetMFASessionByUserIDAndKey(ctx, a, a) },
+				"GetOAuthStateByKey":                     func() (interface{}, error) { return provider.GetOAuthStateByKey(ctx, a) },
+				"GetTrustedIssuerByID":                   func() (interface{}, error) { return provider.GetTrustedIssuerByID(ctx, a) },
+				"GetTrustedIssuerByIssuerURL":            func() (interface{}, error) { return provider.GetTrustedIssuerByIssuerURL(ctx, "https://"+a) },
+				"GetTrustedIssuerByOrgIDAndKind":         func() (interface{}, error) { return provider.GetTrustedIssuerByOrgIDAndKind(ctx, a, "oidc") },
+				"GetSAMLServiceProviderByID":             func() (interface{}, error) { return provider.GetSAMLServiceProviderByID(ctx, a) },
+				"GetSAMLServiceProviderByOrgAndEntityID": func() (interface{}, error) { return provider.GetSAMLServiceProviderByOrgAndEntityID(ctx, a, a) },
+				"GetSAMLIDPKeyByID":                      func() (interface{}, error) { return provider.GetSAMLIDPKeyByID(ctx, a) },
+				"GetWebauthnCredentialByID":              func() (interface{}, error) { return provider.GetWebauthnCredentialByID(ctx, a) },
+				"GetWebauthnCredentialByCredentialID":    func() (interface{}, error) { return provider.GetWebauthnCredentialByCredentialID(ctx, a) },
+				"GetOrganizationByID":                    func() (interface{}, error) { return provider.GetOrganizationByID(ctx, a) },
+				"GetOrganizationByName":                  func() (interface{}, error) { return provider.GetOrganizationByName(ctx, a) },
+				"GetOrgMembership":                       func() (interface{}, error) { return provider.GetOrgMembership(ctx, a, a) },
+				"GetFederatedIdentity":                   func() (interface{}, error) { return provider.GetFederatedIdentity(ctx, a, a, a) },
+				"GetScimEndpointByID":                    func() (interface{}, error) { return provider.GetScimEndpointByID(ctx, a) },
+				"GetScimEndpointByOrgID":                 func() (interface{}, error) { return provider.GetScimEndpointByOrgID(ctx, a) },
+				"GetScimGroupByID":                       func() (interface{}, error) { return provider.GetScimGroupByID(ctx, a) },
+				"GetScimGroupByOrgAndDisplayName":        func() (interface{}, error) { return provider.GetScimGroupByOrgAndDisplayName(ctx, a, a) },
+				"GetScimGroupByOrgAndExternalID":         func() (interface{}, error) { return provider.GetScimGroupByOrgAndExternalID(ctx, a, a) },
+				"GetOrgDomainByDomain":                   func() (interface{}, error) { return provider.GetOrgDomainByDomain(ctx, a+".example") },
+			}
+			for name, get := range getters {
+				t.Run(name, func(t *testing.T) {
+					_, gErr := get()
+					require.Error(t, gErr, "a single-entity getter must report absence as an error, never (nil, nil)")
+					assert.True(t, IsNotFound(gErr),
+						"absence must be distinguishable from failure: IsNotFound said false for %q", gErr)
+				})
+			}
 		})
 	}
 }
