@@ -69,6 +69,7 @@ import (
 	"github.com/authorizerdev/authorizer/internal/metrics"
 	"github.com/authorizerdev/authorizer/internal/parsers"
 	"github.com/authorizerdev/authorizer/internal/refs"
+	"github.com/authorizerdev/authorizer/internal/service"
 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
 	"github.com/authorizerdev/authorizer/internal/token"
 	"github.com/authorizerdev/authorizer/internal/utils"
@@ -315,7 +316,12 @@ func (h *httpProvider) SAMLACSHandler() gin.HandlerFunc {
 		}
 
 		roles := h.ssoSessionRoles(ctx, conn.OrgID, user)
-		withheld, err := h.applySSOMFAGate(c, appRedirect, user, roles)
+		withheld, err := h.applySSOMFAGate(c, appRedirect, appState, user, service.SSOMFALogin{
+			Roles:       roles,
+			IsSignUp:    isSignUp,
+			AuditAction: constants.AuditSAMLACSSuccessEvent,
+			OrgSlug:     slug,
+		})
 		if err != nil {
 			log.Debug().Err(err).Msg("MFA gate rejected saml login")
 			h.samlFail(c, &log, slug, "saml_mfa_failed", publicErrorMessage(&log, err))

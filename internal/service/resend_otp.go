@@ -35,6 +35,10 @@ func (p *provider) ResendOTP(ctx context.Context, meta RequestMetadata, params *
 	// The identifier-supplied path mints a Challenge session (the C1-fix
 	// behavior); the session-only fallback below upgrades this to Verified.
 	mfaSessionPurpose := constants.MFASessionPurposeChallenge
+	// previousSession is the Verified session the session-only fallback
+	// continues; what the server carried with it (an org SSO login's roles and
+	// login) moves to the re-armed session.
+	previousSession := ""
 	if email == "" && phoneNumber == "" {
 		// Session-only fallback: an OAuth-return caller has a Verified MFA
 		// session cookie but no identifier (email/phone never travels in the
@@ -67,6 +71,7 @@ func (p *provider) ResendOTP(ctx context.Context, meta RequestMetadata, params *
 			phoneNumber = ""
 		}
 		mfaSessionPurpose = constants.MFASessionPurposeVerified
+		previousSession = mfaSession
 	}
 	var isEmailServiceEnabled, isSMSServiceEnabled bool
 	if email != "" {
@@ -153,6 +158,11 @@ func (p *provider) ResendOTP(ctx context.Context, meta RequestMetadata, params *
 		if err != nil {
 			log.Debug().Msg("Failed to set mfa session")
 			return err
+		}
+		if previousSession != "" {
+			if err = p.copyMFAGrantedRoles(previousSession, mfaSession, expiresAt); err != nil {
+				return err
+			}
 		}
 		for _, c := range cookie.BuildMfaSessionCookies(meta.HostURL, mfaSession, p.Config.AppCookieSecure, expiresAt) {
 			side.AddCookie(c)

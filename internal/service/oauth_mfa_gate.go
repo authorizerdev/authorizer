@@ -38,13 +38,19 @@ func (p *provider) EvaluateMFAGateForOAuth(ctx context.Context, meta RequestMeta
 // first-time enrolment offer is not shown, so a user with nothing required
 // signs straight in, as org SSO always has.
 //
-// grantedRoles are the server-derived roles the direct SSO session would carry
-// (the user's roles plus this org's SCIM-group roles). They ride the MFA
-// session so the token minted once MFA completes carries the same roles.
-func (p *provider) EvaluateMFAGateForSSO(ctx context.Context, meta RequestMetadata, side *ResponseSideEffects, user *schemas.User, grantedRoles []string) (bool, string, error) {
+// login.Roles are the server-derived roles the direct SSO session would carry
+// (the user's roles plus this org's SCIM-group roles). They, and the rest of
+// login, ride the MFA session so the token minted once MFA completes carries
+// the same roles and is recorded as the same SSO login (see SSOMFALogin).
+func (p *provider) EvaluateMFAGateForSSO(ctx context.Context, meta RequestMetadata, side *ResponseSideEffects, user *schemas.User, login SSOMFALogin) (bool, string, error) {
 	return p.evaluateExternalLoginMFAGate(ctx, meta, side, user, externalLoginMFAGateOptions{
 		requiredOnly: true,
-		grantedRoles: grantedRoles,
+		grantedRoles: login.Roles,
+		ssoLogin: &mfaSSOLogin{
+			IsSignUp:    login.IsSignUp,
+			AuditAction: login.AuditAction,
+			OrgSlug:     login.OrgSlug,
+		},
 	})
 }
 
@@ -57,6 +63,9 @@ type externalLoginMFAGateOptions struct {
 	// grantedRoles are carried with the MFA session and added to the token
 	// issued when it completes. See carryMFAGrantedRoles.
 	grantedRoles []string
+	// ssoLogin, when set, is carried with the MFA session so the completion
+	// endpoint records the login as this org SSO login. See carryMFASSOLogin.
+	ssoLogin *mfaSSOLogin
 }
 
 func (p *provider) evaluateExternalLoginMFAGate(ctx context.Context, meta RequestMetadata, side *ResponseSideEffects, user *schemas.User, opts externalLoginMFAGateOptions) (bool, string, error) {
@@ -89,6 +98,9 @@ func (p *provider) evaluateExternalLoginMFAGate(ctx context.Context, meta Reques
 		return false, "", err
 	}
 	if err := p.carryMFAGrantedRoles(mfaSession, opts.grantedRoles, expiresAt); err != nil {
+		return false, "", err
+	}
+	if err := p.carryMFASSOLogin(mfaSession, opts.ssoLogin, expiresAt); err != nil {
 		return false, "", err
 	}
 

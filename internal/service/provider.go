@@ -214,10 +214,11 @@ type Provider interface {
 	// EvaluateMFAGateForSSO is EvaluateMFAGateForOAuth for an org SSO login
 	// (OIDC or SAML): it withholds the session only for MFA the user must
 	// pass (a verified factor, --enforce-mfa enrolment, an MFA lock), never
-	// for the skippable first-time offer. grantedRoles (the roles the direct
-	// SSO session would carry) are added to the token issued once MFA
-	// completes.
-	EvaluateMFAGateForSSO(ctx context.Context, meta RequestMetadata, side *ResponseSideEffects, user *schemas.User, grantedRoles []string) (withheld bool, redirectSuffix string, err error)
+	// for the skippable first-time offer. login describes the interrupted SSO
+	// login (its roles, whether it provisioned the account, its success audit
+	// event); it rides the MFA session so the login MFA completes is recorded
+	// as that SSO login.
+	EvaluateMFAGateForSSO(ctx context.Context, meta RequestMetadata, side *ResponseSideEffects, user *schemas.User, login SSOMFALogin) (withheld bool, redirectSuffix string, err error)
 }
 
 // New constructs a new service provider.

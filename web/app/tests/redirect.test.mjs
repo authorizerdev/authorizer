@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 
 import {
 	isSafeRedirectURL,
+	mfaReturnURL,
 	resolveRedirectURL,
 	serverValidationURL,
 } from '../src/utils/redirect.ts';
@@ -189,4 +190,86 @@ test('a query redirect_uri is never reloaded (the server already checked it)', (
 test('no redirect requested uses the default', () => {
 	assert.equal(resolveRedirectURL(ctx()), fallback);
 	assert.equal(serverValidationURL(ctx(), '/app'), null);
+});
+
+// mfaReturnURL: an org SSO login held for MFA returns to the app's
+// redirect_uri with its state once MFA completes.
+test('mfaReturnURL returns to the validated redirect_uri with state', () => {
+	const app = 'https://app.example.com/cb';
+	const gate = 'mfa_required=1&mfa_gate=verify&mfa_methods=totp';
+	const search = (extra) =>
+		`?${gate}&redirect_uri=${encodeURIComponent(app)}${extra}`;
+	assert.equal(
+		mfaReturnURL(ctx(search('&state=s%261'), '', app)),
+		`${app}?state=s%261`,
+	);
+	assert.equal(
+		mfaReturnURL(
+			ctx(
+				`?${gate}&redirect_uri=${encodeURIComponent(app + '?x=1')}&state=s`,
+				'',
+				app + '?x=1',
+			),
+		),
+		`${app}?x=1&state=s`,
+	);
+	// No state (IdP-initiated SAML): an empty one, as the server sends.
+	assert.equal(mfaReturnURL(ctx(search(''), '', app)), `${app}?state=`);
+	// Same-origin targets need no server echo.
+	assert.equal(
+		mfaReturnURL(
+			ctx(`?${gate}&redirect_uri=${encodeURIComponent(fallback)}&state=s`),
+		),
+		`${fallback}?state=s`,
+	);
+});
+
+test('mfaReturnURL stays put when it is not an SSO MFA return', () => {
+	const app = 'https://app.example.com/cb';
+	const gate = 'mfa_required=1&mfa_gate=verify&mfa_methods=totp';
+	// No MFA redirect.
+	assert.equal(
+		mfaReturnURL(
+			ctx(`?redirect_uri=${encodeURIComponent(app)}&state=s`, '', app),
+		),
+		null,
+	);
+	// No redirect_uri.
+	assert.equal(mfaReturnURL(ctx(`?${gate}&state=s`, '', app)), null);
+	// A redirect_uri the server did not validate.
+	assert.equal(
+		mfaReturnURL(
+			ctx(
+				`?${gate}&redirect_uri=${encodeURIComponent('https://evil.example/cb')}&state=s`,
+			),
+		),
+		null,
+	);
+	for (const bad of unsafe) {
+		assert.equal(
+			mfaReturnURL(
+				ctx(`?${gate}&redirect_uri=${encodeURIComponent(bad)}`, '', bad),
+			),
+			null,
+			bad,
+		);
+	}
+	// An /authorize request resumes through /authorize.
+	for (const k of [
+		'response_type=code',
+		'client_id=c',
+		'response_mode=query',
+	]) {
+		assert.equal(
+			mfaReturnURL(
+				ctx(
+					`?${gate}&redirect_uri=${encodeURIComponent(app)}&state=s&${k}`,
+					'',
+					app,
+				),
+			),
+			null,
+			k,
+		);
+	}
 });

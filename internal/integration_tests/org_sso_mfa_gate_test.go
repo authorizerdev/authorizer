@@ -79,13 +79,24 @@ func ssoMFAConfig(mutate func(*config.Config)) *config.Config {
 	return cfg
 }
 
+// redirectQuery returns the query of an SSO login's final redirect. A login
+// signed straight in lands on the app's redirect_uri; one held for MFA lands
+// on the hosted login UI carrying the app's redirect_uri and state, so the UI
+// can return there once MFA completes.
 func redirectQuery(t *testing.T, w *httptest.ResponseRecorder) url.Values {
 	t.Helper()
 	require.Equal(t, http.StatusFound, w.Code, w.Body.String())
 	loc, err := url.Parse(w.Header().Get("Location"))
 	require.NoError(t, err)
+	q := loc.Query()
+	if q.Get("mfa_required") != "" {
+		assert.Equal(t, "http://"+orgSSOTestHost+"/app", loc.Scheme+"://"+loc.Host+loc.Path)
+		assert.Equal(t, orgSSOAppRedirect, q.Get("redirect_uri"))
+		assert.Equal(t, "app-state", q.Get("state"))
+		return q
+	}
 	assert.Equal(t, orgSSOAppRedirect, loc.Scheme+"://"+loc.Host+loc.Path)
-	return loc.Query()
+	return q
 }
 
 func TestOrgSSOAppliesMFAGate(t *testing.T) {

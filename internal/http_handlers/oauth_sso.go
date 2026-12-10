@@ -327,7 +327,12 @@ func (h *httpProvider) SSOCallbackHandler() gin.HandlerFunc {
 		}
 
 		roles := h.ssoSessionRoles(ctx, flow.OrgID, user)
-		withheld, err := h.applySSOMFAGate(c, flow.AppRedirect, user, roles)
+		withheld, err := h.applySSOMFAGate(c, flow.AppRedirect, flow.AppState, user, service.SSOMFALogin{
+			Roles:       roles,
+			IsSignUp:    isSignUp,
+			AuditAction: constants.AuditSSOCallbackSuccessEvent,
+			OrgSlug:     flow.OrgSlug,
+		})
 		if err != nil {
 			log.Debug().Err(err).Msg("MFA gate rejected sso login")
 			ssoFail(c, &log, "sso_mfa_failed", publicErrorMessage(&log, err))
@@ -759,24 +764,30 @@ func (h *httpProvider) emailDomainVerifiedByOrg(ctx context.Context, orgID, emai
 // enrolment offer that password and social logins show is not: a user with
 // nothing required signs straight in, as org SSO always has.
 //
-// Same outcome shape as OAuthCallbackHandler: a gate error (e.g. MFA locked) is
-// returned for the caller to refuse the login; a withheld outcome sets the MFA
-// session cookie and redirects to the app with mfa_required=1 (and no session
-// cookie, no state), which the login UI completes through verify_otp /
-// passkey. withheld=true means the response is written.
+// A gate error (e.g. MFA locked) is returned for the caller to refuse the
+// login. A withheld outcome sets the MFA session cookie and sends the browser
+// to the hosted login UI (<host>/app) with the gate parameters (mfa_required,
+// mfa_gate, mfa_methods) plus the app's redirect_uri and state: the login UI
+// completes MFA (verify_otp / passkey) and then returns to redirect_uri with
+// state, exactly where the direct SSO login would have landed. With the login
+// page disabled there is no hosted UI, and the gate parameters are appended to
+// the app's redirect_uri instead (the authorizer-react contract).
+// withheld=true means the response is written.
 //
-// roles are the roles the direct SSO session would carry (ssoSessionRoles).
-// They ride the MFA session, so the token issued once MFA completes carries
-// this org's SCIM-group-derived roles too.
-func (h *httpProvider) applySSOMFAGate(c *gin.Context, appRedirect string, user *schemas.User, roles []string) (bool, error) {
+// login describes this SSO login (roles from ssoSessionRoles, signup, audit
+// event). It rides the MFA session, so the session issued once MFA completes
+// is an sso session carrying this org's roles, and a first login still
+// records its signup.
+func (h *httpProvider) applySSOMFAGate(c *gin.Context, appRedirect, appState string, user *schemas.User, login service.SSOMFALogin) (bool, error) {
 	side := &service.ResponseSideEffects{}
+	hostname := parsers.GetHost(c)
 	meta := service.RequestMetadata{
-		HostURL:   parsers.GetHost(c),
+		HostURL:   hostname,
 		IPAddress: utils.GetIP(c.Request),
 		UserAgent: utils.GetUserAgent(c.Request),
 		Request:   c.Request,
 	}
-	withheld, redirectSuffix, err := h.ServiceProvider.EvaluateMFAGateForSSO(c.Request.Context(), meta, side, user, roles)
+	withheld, redirectSuffix, err := h.ServiceProvider.EvaluateMFAGateForSSO(c.Request.Context(), meta, side, user, login)
 	if err != nil {
 		return false, err
 	}
@@ -784,14 +795,28 @@ func (h *httpProvider) applySSOMFAGate(c *gin.Context, appRedirect string, user 
 		return false, nil
 	}
 	service.ApplyToGin(c, side)
-	redirectURL := appRedirect
-	if strings.Contains(redirectURL, "?") {
-		redirectURL = redirectURL + "&" + redirectSuffix
-	} else {
-		redirectURL = redirectURL + "?" + redirectSuffix
-	}
-	c.Redirect(http.StatusFound, redirectURL)
+	c.Redirect(http.StatusFound, ssoMFARedirectURL(h.Config.EnableLoginPage, hostname, appRedirect, appState, redirectSuffix))
 	return true, nil
+}
+
+// ssoMFARedirectURL is where a withheld org SSO login sends the browser. See
+// applySSOMFAGate.
+func ssoMFARedirectURL(loginPageEnabled bool, hostname, appRedirect, appState, gateQuery string) string {
+	if !loginPageEnabled {
+		if strings.Contains(appRedirect, "?") {
+			return appRedirect + "&" + gateQuery
+		}
+		return appRedirect + "?" + gateQuery
+	}
+	q, err := url.ParseQuery(gateQuery)
+	if err != nil {
+		q = url.Values{}
+	}
+	q.Set("redirect_uri", appRedirect)
+	if appState != "" {
+		q.Set("state", appState)
+	}
+	return strings.TrimRight(hostname, "/") + "/app?" + q.Encode()
 }
 
 // ssoSessionRoles is the role set an org SSO login mints: the user's roles
