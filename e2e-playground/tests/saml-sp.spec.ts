@@ -66,6 +66,13 @@ test.describe('SAML — SP side', () => {
     // the app's static server 301s the bare "/app" to "/app/", same as
     // tests/oidc-sso-rp.spec.ts's confirmed real redirect behavior.
     await page.waitForURL((url) => /^\/app\/?$/.test(url.pathname), { timeout: 10_000 });
+    // Org SSO runs the same MFA gate as every other login, so a brand-new
+    // user lands on the first-time MFA offer (MFA is on by default on this
+    // stack) — the same screen tests/social/helpers.ts dismisses.
+    await page
+      .getByRole('button', { name: 'Skip for now' })
+      .click({ timeout: 10_000 })
+      .catch(() => {});
     await expect(page.locator('body')).not.toContainText(/error/i);
     // JIT provisioning: the dashboard renders "Signed in as <email>" for the
     // now-authenticated session (web/app/src/pages/dashboard.tsx).
