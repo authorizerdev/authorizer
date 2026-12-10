@@ -1,6 +1,7 @@
 package token
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/sha3"
 	"crypto/sha512"
@@ -529,11 +530,79 @@ func (p *provider) GetAccessToken(gc *gin.Context) (string, error) {
 
 // Function to validate access token for authorizer apis (profile, update_profile)
 func (p *provider) ValidateAccessToken(gc *gin.Context, accessToken string) (map[string]interface{}, error) {
-	return p.validateStatefulAccessToken(gc, accessToken, p.firstPartyAudienceOK)
+	return p.validateStatefulAccessToken(gc, accessToken, func(aud string) error {
+		return p.firstPartyAudienceOK(gc, aud)
+	})
 }
 
-// firstPartyAudienceOK is the audience rule for Authorizer's OWN protected
-// resources (/userinfo, GraphQL, gRPC, REST).
+// ValidateUserInfoAccessToken validates an access token presented at the OIDC
+// /userinfo endpoint. It is ValidateAccessToken with a wider audience rule:
+// /userinfo is the one first-party endpoint every OIDC client — including one
+// that registered itself (RFC 7591) — is entitled to call with the token it
+// was issued (OIDC Core §5.3), so a client-bound audience is accepted whichever
+// client it names. What the endpoint returns is filtered by the token's own
+// scopes. Resource-bound (RFC 8707) audiences are still refused here, exactly
+// as at every other first-party endpoint.
+func (p *provider) ValidateUserInfoAccessToken(gc *gin.Context, accessToken string) (map[string]interface{}, error) {
+	return p.validateStatefulAccessToken(gc, accessToken, p.clientBoundAudienceOK)
+}
+
+// firstPartyAudienceOK is the audience rule for Authorizer's OWN account APIs
+// (GraphQL, gRPC, REST): profile, update_profile, sessions, MFA and the rest.
+//
+// A token is accepted when its audience is the deployment's own client_id or a
+// client an operator created (interactive or service_account). A token issued
+// to a SELF-REGISTERED client (RFC 7591 dynamic registration) is refused, as is
+// one whose client cannot be confirmed to exist.
+//
+// Why: such a client vouched for itself, and the user consented only to the
+// scopes it asked for — typically just "openid". Accepting its token here gave
+// it the full power of the user's own session, including changing the
+// account's email, i.e. a self-registered app could take over any account
+// that signed in to it. Third-party apps reach the user's identity through
+// /userinfo (ValidateUserInfoAccessToken), which is scope-filtered.
+//
+// Fails CLOSED when the client cannot be looked up or no longer exists. Every
+// opaque audience other than the deployment's client_id was minted for a row
+// in the client registry (clientauth resolves the requesting client there; the
+// only non-registry fallback is the deployment's own client_id, handled above,
+// and CIMD clients carry a URL audience, refused below), so an absent row means
+// the client was deleted, and an audience that cannot be checked must not be
+// granted first-party authority. Tokens issued to the deployment's own client —
+// every login through the hosted UI or GraphQL — never reach the lookup.
+func (p *provider) firstPartyAudienceOK(gc *gin.Context, aud string) error {
+	if err := p.clientBoundAudienceOK(aud); err != nil {
+		return err
+	}
+	if aud == p.config.ClientID {
+		return nil
+	}
+	if p.dependencies.StorageProvider == nil {
+		return fmt.Errorf(`unauthorized: token audience cannot be verified`)
+	}
+	var ctx context.Context = gc
+	if gc == nil {
+		ctx = context.Background()
+	}
+	client, err := p.dependencies.StorageProvider.GetClientByClientID(ctx, aud)
+	if err != nil {
+		p.dependencies.Log.Warn().Err(err).Str("aud", aud).Msg("access token rejected: could not look up the token's client")
+		return fmt.Errorf(`unauthorized: token audience cannot be verified`)
+	}
+	// GetClientByClientID reports an absent row as (nil, nil); see AGENTS.md.
+	if client == nil {
+		p.dependencies.Log.Debug().Str("aud", aud).Msg("access token rejected: token's client no longer exists")
+		return fmt.Errorf(`unauthorized: token audience is not a known client`)
+	}
+	if constants.IsSelfRegistered(client.Kind) {
+		p.dependencies.Log.Debug().Str("aud", aud).Msg("access token rejected: issued to a self-registered client, not valid at first-party APIs")
+		return fmt.Errorf(`unauthorized: token audience is a third-party client`)
+	}
+	return nil
+}
+
+// clientBoundAudienceOK rejects resource-bound audiences: the rule shared by
+// /userinfo and (as its first step) firstPartyAudienceOK.
 //
 // RFC 8707 audience restriction. A token minted with a resource indicator
 // carries that resource (an absolute URI, e.g. "https://mcp.example.com") as
@@ -552,7 +621,7 @@ func (p *provider) ValidateAccessToken(gc *gin.Context, accessToken string) (map
 // The MCP surface is the deliberate counterpart: it accepts EXACTLY the
 // resource-bound audience this rule rejects, and nothing else. See
 // ValidateMCPAccessToken.
-func (p *provider) firstPartyAudienceOK(aud string) error {
+func (p *provider) clientBoundAudienceOK(aud string) error {
 	if aud != "" && aud != p.config.ClientID {
 		if u, err := url.Parse(aud); err == nil && u.IsAbs() {
 			p.dependencies.Log.Debug().Str("aud", aud).Msg("access token rejected: resource-bound audience not valid at authorizer's own endpoints")
@@ -983,9 +1052,9 @@ func (p *provider) GetUserIDFromSessionOrAccessToken(gc *gin.Context) (*SessionO
 		// Ordered as a fallback, not a branch: a first-party token is validated
 		// exactly as before and never touches the weaker path.
 		//
-		// Scoped deliberately to THIS function. The other caller of
-		// ValidateAccessToken is the OIDC /userinfo handler, which is left
-		// untouched so its behaviour stays spec-conformant.
+		// Scoped deliberately to THIS function. The OIDC /userinfo handler
+		// uses ValidateUserInfoAccessToken and does not take this fallback,
+		// so its behaviour stays spec-conformant.
 		delegatedClaims, dErr := p.ValidateDelegatedAccessToken(gc, token)
 		if dErr != nil {
 			p.dependencies.Log.Debug().Err(err).Msg("Failed to validate access token")

@@ -122,7 +122,10 @@ func (h *httpProvider) UserInfoHandler() gin.HandlerFunc {
 			})
 			return
 		}
-		claims, err := h.TokenProvider.ValidateAccessToken(gc, accessToken)
+		// Not ValidateAccessToken: /userinfo must also answer third-party
+		// (including self-registered) clients, and its response is filtered
+		// by the token's scopes below.
+		claims, err := h.TokenProvider.ValidateUserInfoAccessToken(gc, accessToken)
 		if err != nil {
 			log.Debug().Msg("Error validating access token")
 			// RFC 6750 §3.1: Invalid token - return 401 with error details
