@@ -214,13 +214,15 @@ func (p *provider) UpdateProfile(ctx context.Context, meta RequestMetadata, para
 
 	hasEmailChanged := false
 
-	if params.Email != nil && refs.StringValue(user.Email) != refs.StringValue(params.Email) {
+	// Compared normalised: resubmitting one's own address in another letter
+	// case is not a change, and must not be refused as "already exists".
+	if params.Email != nil && schemas.NormalizeEmail(refs.StringValue(user.Email)) != schemas.NormalizeEmail(*params.Email) {
 		// check if valid email
 		if !validators.IsValidEmail(*params.Email) {
 			log.Debug().Str("email", refs.StringValue(params.Email)).Msg("Failed to validate email")
 			return nil, nil, InvalidArgument("invalid email address")
 		}
-		newEmail := strings.ToLower(*params.Email)
+		newEmail := schemas.NormalizeEmail(*params.Email)
 
 		// check if valid email
 		if !validators.IsValidEmail(newEmail) {

@@ -232,13 +232,15 @@ func (p *provider) UpdateUser(ctx context.Context, meta RequestMetadata, params 
 		}
 	}
 
-	if params.Email != nil && refs.StringValue(user.Email) != refs.StringValue(params.Email) {
+	// Compared normalised: resubmitting a user's own address in another letter
+	// case is not a change, and must not be refused as "already exists".
+	if params.Email != nil && schemas.NormalizeEmail(refs.StringValue(user.Email)) != schemas.NormalizeEmail(*params.Email) {
 		// check if valid email
 		if !validators.IsValidEmail(*params.Email) {
 			log.Debug().Str("email", *params.Email).Msg("Invalid email address")
 			return nil, nil, InvalidArgument("invalid email address")
 		}
-		newEmail := strings.ToLower(*params.Email)
+		newEmail := schemas.NormalizeEmail(*params.Email)
 		// check if user with new email exists
 		_, err = p.StorageProvider.GetUserByEmail(ctx, newEmail)
 		// err = nil means user exists
