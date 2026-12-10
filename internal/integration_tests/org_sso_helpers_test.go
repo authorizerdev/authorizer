@@ -228,17 +228,24 @@ func orgWithSAML(t *testing.T, ts *testSetup, allowIdPInitiated bool) (string, s
 	pw := "Password@123"
 	res, err := ts.GraphQLProvider.SignUp(ctx, &model.SignUpRequest{Email: &email, Password: pw, ConfirmPassword: pw})
 	require.NoError(t, err)
-	adminTok := *res.AccessToken
 
 	setAdminCookie(t, ts)
 	slug := "tenant-a-" + uuid.NewString()[:8]
 	org, err := ts.GraphQLProvider.CreateOrganization(ctx, &model.CreateOrganizationRequest{Name: slug})
 	require.NoError(t, err)
-	_, err = ts.GraphQLProvider.AddOrgMember(ctx, &model.AddOrgMemberRequest{OrgID: org.ID, UserID: res.User.ID, Roles: []string{constants.OrgRoleAdmin}})
+	adminUser, err := ts.StorageProvider.GetUserByEmail(ctx, email)
+	require.NoError(t, err)
+	_, err = ts.GraphQLProvider.AddOrgMember(ctx, &model.AddOrgMemberRequest{OrgID: org.ID, UserID: adminUser.ID, Roles: []string{constants.OrgRoleAdmin}})
 	require.NoError(t, err)
 
 	clearCookies(ts)
-	ts.GinContext.Request.Header.Set("Authorization", "Bearer "+adminTok)
+	if res.AccessToken != nil {
+		ts.GinContext.Request.Header.Set("Authorization", "Bearer "+*res.AccessToken)
+	} else {
+		// MFA-enabled configs withhold the signup token pending enrollment;
+		// the connection is then registered by the platform admin instead.
+		setAdminCookie(t, ts)
+	}
 	idp := newSSOSAMLIdP(t)
 	issuer := "https://idp-" + uuid.NewString() + ".tenant-a.example/metadata"
 	_, err = ts.GraphQLProvider.CreateOrgSamlConnection(ctx, &model.CreateOrgSAMLConnectionRequest{
@@ -250,6 +257,7 @@ func orgWithSAML(t *testing.T, ts *testSetup, allowIdPInitiated bool) (string, s
 		AllowIdpInitiated: refs.NewBoolRef(allowIdPInitiated),
 	})
 	require.NoError(t, err)
+	clearCookies(ts)
 	ts.GinContext.Request.Header.Del("Authorization")
 	return org.ID, slug, issuer, idp
 }

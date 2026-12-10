@@ -312,6 +312,16 @@ func (h *httpProvider) SSOCallbackHandler() gin.HandlerFunc {
 			return
 		}
 
+		withheld, err := h.applySSOMFAGate(c, flow.AppRedirect, user)
+		if err != nil {
+			log.Debug().Err(err).Msg("MFA gate rejected sso login")
+			ssoFail(c, &log, "sso_mfa_failed", publicErrorMessage(&log, err))
+			return
+		}
+		if withheld {
+			return
+		}
+
 		if err := h.issueSSOSession(c, &flow, user, isSignUp); err != nil {
 			log.Debug().Err(err).Msg("failed to issue session")
 			ssoFail(c, &log, "sso_session_failed", "could not establish session")
@@ -729,6 +739,47 @@ func (h *httpProvider) emailDomainVerifiedByOrg(ctx context.Context, orgID, emai
 		return false
 	}
 	return row != nil && row.OrgID == orgID
+}
+
+// applySSOMFAGate runs the MFA gate every other interactive login path applies
+// (password, passkey, social login, magic link) before an org SSO login (OIDC
+// or SAML) mints a session. An upstream IdP login is one factor, like a social
+// login: it does not satisfy the user's own enrolled second factor,
+// --enforce-mfa, or an MFA lock.
+//
+// Same outcome shape as OAuthCallbackHandler: a gate error (e.g. MFA locked) is
+// returned for the caller to refuse the login; a withheld outcome sets the MFA
+// session cookie and redirects to the app with mfa_required=1 (and no session
+// cookie, no state), which the login UI completes through verify_otp /
+// skip_mfa_setup / passkey. withheld=true means the response is written.
+//
+// The session minted after MFA completion is issued by the service layer, so
+// it carries the user's stored roles and the default scope; this org's
+// SCIM-group-derived roles are added only on a direct SSO session mint.
+func (h *httpProvider) applySSOMFAGate(c *gin.Context, appRedirect string, user *schemas.User) (bool, error) {
+	side := &service.ResponseSideEffects{}
+	meta := service.RequestMetadata{
+		HostURL:   parsers.GetHost(c),
+		IPAddress: utils.GetIP(c.Request),
+		UserAgent: utils.GetUserAgent(c.Request),
+		Request:   c.Request,
+	}
+	withheld, redirectSuffix, err := h.ServiceProvider.EvaluateMFAGateForOAuth(c.Request.Context(), meta, side, user)
+	if err != nil {
+		return false, err
+	}
+	if !withheld {
+		return false, nil
+	}
+	service.ApplyToGin(c, side)
+	redirectURL := appRedirect
+	if strings.Contains(redirectURL, "?") {
+		redirectURL = redirectURL + "&" + redirectSuffix
+	} else {
+		redirectURL = redirectURL + "?" + redirectSuffix
+	}
+	c.Redirect(http.StatusFound, redirectURL)
+	return true, nil
 }
 
 // issueSSOSession mints the Authorizer session/tokens, sets the session cookie,

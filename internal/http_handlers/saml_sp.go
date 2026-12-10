@@ -304,6 +304,16 @@ func (h *httpProvider) SAMLACSHandler() gin.HandlerFunc {
 			return
 		}
 
+		withheld, err := h.applySSOMFAGate(c, appRedirect, user)
+		if err != nil {
+			log.Debug().Err(err).Msg("MFA gate rejected saml login")
+			h.samlFail(c, &log, slug, "saml_mfa_failed", publicErrorMessage(&log, err))
+			return
+		}
+		if withheld {
+			return
+		}
+
 		if err := h.issueSAMLSession(c, slug, conn.OrgID, appRedirect, appState, user, isSignUp); err != nil {
 			log.Debug().Err(err).Msg("failed to issue session")
 			h.samlFail(c, &log, slug, "saml_session_failed", "could not establish session")
