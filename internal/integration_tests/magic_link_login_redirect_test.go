@@ -99,3 +99,30 @@ func TestMagicLinkLoginRedirectURIValidation(t *testing.T) {
 		})
 	}
 }
+
+// An explicit allow-list that omits the server itself (common when it was
+// written for CORS) must not break magic-link login from the hosted UI, which
+// always sends its own /app URL; foreign and script URLs stay rejected.
+func TestMagicLinkLoginAcceptsOwnOriginWithStrictAllowList(t *testing.T) {
+	cfg := getTestConfig()
+	cfg.EnableMagicLinkLogin = true
+	cfg.EnableEmailVerification = false
+	cfg.AllowedOrigins = []string{"http://localhost:3000"}
+	ts := initTestSetup(t, cfg)
+	_, ctx := createContext(ts)
+
+	res, err := ts.GraphQLProvider.MagicLinkLogin(ctx, &model.MagicLinkLoginRequest{
+		Email:       "magic_strict_" + uuid.NewString() + "@authorizer.dev",
+		RedirectURI: refs.NewStringRef(testAuthorizerHost(ts) + "/app"),
+	})
+	require.NoError(t, err)
+	require.NotNil(t, res)
+
+	for _, bad := range []string{"javascript:alert(1)", "https://evil.example.com/cb"} {
+		_, err := ts.GraphQLProvider.MagicLinkLogin(ctx, &model.MagicLinkLoginRequest{
+			Email:       "magic_strict_" + uuid.NewString() + "@authorizer.dev",
+			RedirectURI: refs.NewStringRef(bad),
+		})
+		require.Error(t, err, bad)
+	}
+}
