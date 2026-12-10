@@ -135,6 +135,8 @@ func orgSSORouter(ts *testSetup) *gin.Engine {
 func orgSSORouterFor(h http_handlers.Provider) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
+	r.LoadHTMLFiles("../../web/templates/sso_link_confirm.tmpl", "../../web/templates/au_shell.tmpl")
+	r.POST("/oauth/sso/link", h.SSOLinkHandler())
 	r.GET("/oauth/saml/:org_slug/login", h.SAMLLoginHandler())
 	r.POST("/oauth/saml/:org_slug/acs", h.SAMLACSHandler())
 	r.GET("/oauth/sso/:org_slug/login", h.SSOLoginHandler())

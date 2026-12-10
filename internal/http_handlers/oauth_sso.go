@@ -321,6 +321,20 @@ func (h *httpProvider) SSOCallbackHandler() gin.HandlerFunc {
 
 		user, isSignUp, err := h.jitProvisionSSOUser(ctx, &flow, claims)
 		if err != nil {
+			var collision *ssoEmailCollisionError
+			if errors.As(err, &collision) && h.offerSSOLink(c, collision.existing, claimString(claims, "email"), ssoPendingLink{
+				Protocol:      ssoLinkProtocolOIDC,
+				ConnID:        conn.ID,
+				OrgID:         flow.OrgID,
+				OrgSlug:       flow.OrgSlug,
+				Issuer:        flow.ExpectedIssuer,
+				Subject:       strings.TrimSpace(claimString(claims, "sub")),
+				UpstreamNonce: flow.Nonce,
+				AppRedirect:   flow.AppRedirect,
+				AppState:      flow.AppState,
+			}) {
+				return
+			}
 			log.Debug().Err(err).Msg("sso JIT provisioning rejected")
 			ssoFail(c, &log, "sso_provisioning_failed", publicErrorMessage(&log, err))
 			return
@@ -668,9 +682,11 @@ func (h *httpProvider) jitProvisionFederatedUser(ctx context.Context, orgID, iss
 
 	email := strings.TrimSpace(profile.Email)
 	// Account-takeover defense: never link to an existing account by email.
+	// The caller may offer the account's owner an explicit link instead
+	// (offerSSOLink); the typed error carries the account for that.
 	if email != "" {
 		if existing, err := h.StorageProvider.GetUserByEmail(ctx, email); err == nil && existing != nil {
-			return nil, false, fmt.Errorf("an account with this email already exists")
+			return nil, false, &ssoEmailCollisionError{existing: existing}
 		}
 	}
 
@@ -724,15 +740,22 @@ func (h *httpProvider) jitProvisionFederatedUser(ctx context.Context, orgID, iss
 		}
 		return nil, false, fmt.Errorf("failed to record federated identity")
 	}
-	// Best-effort org membership: the (org_id, user_id) uniqueness guard tolerates
-	// a pre-existing row. A failure here must not block the login.
+	h.addJITMembership(ctx, orgID, user.ID)
+	return user, true, nil
+}
+
+// addJITMembership is the org membership a federated identity brings with it
+// (JIT provisioning, or a confirmed link). Best-effort: the (org_id, user_id)
+// uniqueness guard rejects a pre-existing row, which is left exactly as it is
+// (a deprovisioned membership stays deprovisioned). A failure here must not
+// block the login; the returning-principal check then decides.
+func (h *httpProvider) addJITMembership(ctx context.Context, orgID, userID string) {
 	if _, err := h.StorageProvider.AddOrgMembership(ctx, &schemas.OrgMembership{
 		OrgID:  orgID,
-		UserID: user.ID,
+		UserID: userID,
 	}); err != nil {
 		h.Log.Debug().Err(err).Msg("failed to add org membership (non-fatal)")
 	}
-	return user, true, nil
 }
 
 // emailDomainVerifiedByOrg reports whether email's domain is one of orgID's

@@ -308,6 +308,19 @@ func (h *httpProvider) SAMLACSHandler() gin.HandlerFunc {
 		// entity id is stored in conn.IssuerURL.
 		user, isSignUp, err := h.jitProvisionFederatedUser(ctx, conn.OrgID, conn.IssuerURL, subject, profile)
 		if err != nil {
+			var collision *ssoEmailCollisionError
+			if errors.As(err, &collision) && h.offerSSOLink(c, collision.existing, profile.Email, ssoPendingLink{
+				Protocol:    ssoLinkProtocolSAML,
+				ConnID:      conn.ID,
+				OrgID:       conn.OrgID,
+				OrgSlug:     slug,
+				Issuer:      conn.IssuerURL,
+				Subject:     subject,
+				AppRedirect: appRedirect,
+				AppState:    appState,
+			}) {
+				return
+			}
 			log.Debug().Err(err).Msg("saml JIT provisioning rejected")
 			// Do not echo the internal reason (e.g. "account with this email
 			// already exists") — an IdP-colluding actor could enumerate accounts.
