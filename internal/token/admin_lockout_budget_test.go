@@ -47,6 +47,7 @@ var errStoreDown = errors.New("store down")
 func (failingStore) GetCache(string) (string, error)             { return "", errStoreDown }
 func (failingStore) IncrementCache(string, int64) (int64, error) { return 0, errStoreDown }
 func (failingStore) DeleteCacheByPrefix(string) error            { return errStoreDown }
+func (failingStore) SetCache(string, string, int64) error        { return errStoreDown }
 
 // Parallel wrong guesses from one address must never be compared more than the
 // budget allows, however many are in flight at once.
@@ -255,4 +256,45 @@ func TestAdminSecretLockoutStoreFaultFailsOpen(t *testing.T) {
 	valid, locked := p.VerifyAdminSecret("198.51.100.30", lockoutTestSecret)
 	assert.True(t, valid)
 	assert.False(t, locked)
+}
+
+// A success resets only its own bucket. "…:198.51.100.4" is a string prefix of
+// "…:198.51.100.45", so a prefix-based reset would wipe the neighbour's count.
+func TestAdminSecretLockoutSuccessDoesNotResetNeighbourBucket(t *testing.T) {
+	p := newLockoutProvider(t, lockoutTestSecret)
+	const neighbour = "198.51.100.45"
+
+	for i := 1; i <= adminSecretMaxFailedAttempts; i++ {
+		_, locked := p.VerifyAdminSecret(neighbour, "wrong")
+		require.False(t, locked)
+	}
+	valid, _ := p.VerifyAdminSecret("198.51.100.4", lockoutTestSecret)
+	require.True(t, valid)
+
+	_, locked := p.VerifyAdminSecret(neighbour, "wrong")
+	assert.True(t, locked, "a success from 198.51.100.4 must not reset 198.51.100.45's spent budget")
+}
+
+// Bursts of correct-secret calls from one source (an automation client using
+// the admin header), each burst within the budget, never trip the lockout,
+// including over a store with real round-trip latency.
+func TestAdminSecretLockoutCorrectBurstsWithinBudgetNeverLock(t *testing.T) {
+	p := newLockoutProvider(t, lockoutTestSecret)
+	const ip = "198.51.100.97"
+
+	for burst := 0; burst < 20; burst++ {
+		var wg sync.WaitGroup
+		var refused atomic.Int64
+		for i := 0; i < adminSecretMaxFailedAttempts; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if valid, _ := p.VerifyAdminSecret(ip, lockoutTestSecret); !valid {
+					refused.Add(1)
+				}
+			}()
+		}
+		wg.Wait()
+		require.Zero(t, refused.Load(), "burst %d: correct calls within the budget were refused", burst)
+	}
 }

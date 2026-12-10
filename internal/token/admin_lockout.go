@@ -138,8 +138,12 @@ func (p *provider) VerifyAdminSecret(clientIP, candidate string) (valid bool, lo
 	}
 
 	// Correct secret: clear the budget (including this call's own reservation) so
-	// a legitimate operator who fat-fingered it a few times starts fresh.
-	if err := p.dependencies.MemoryStoreProvider.DeleteCacheByPrefix(lockKey); err != nil {
+	// a legitimate operator who fat-fingered it a few times starts fresh. An
+	// exact-key write, not DeleteCacheByPrefix: a prefix delete would also clear
+	// a neighbouring bucket ("…:1.2.3.4" is a prefix of "…:1.2.3.45"), and on
+	// Redis it is a SCAN, which widens the window in which concurrent correct
+	// calls from one source still hold reserved slots.
+	if err := p.dependencies.MemoryStoreProvider.SetCache(lockKey, "0", adminSecretLockoutWindowSeconds); err != nil {
 		p.dependencies.Log.Debug().Err(err).Msg("Failed to reset admin-secret failed-attempt counter")
 	}
 	return true, false
