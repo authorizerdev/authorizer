@@ -168,7 +168,20 @@ func (p *provider) RegisterApprovalRequestedEvent(ctx context.Context, user *sch
 // type. Errors are logged and swallowed per-webhook — one bad endpoint never
 // aborts delivery to the others.
 func (p *provider) deliver(ctx context.Context, log *zerolog.Logger, webhook *schemas.Webhook, reqBody map[string]interface{}) {
-	requestBody, err := json.Marshal(reqBody)
+	deliveryID := uuid.NewString()
+	deliveryUnix := time.Now().Unix()
+	deliveryTimestamp := strconv.FormatInt(deliveryUnix, 10)
+	// The delivery id and timestamp also go in the body (a copy, so a map the
+	// caller shares between webhooks is never mutated). X-Authorizer-Signature
+	// covers the body alone; without them two deliveries of the same event
+	// were byte-identical and a captured one could be replayed indefinitely.
+	body := make(map[string]interface{}, len(reqBody)+2)
+	for k, v := range reqBody {
+		body[k] = v
+	}
+	body["delivery_id"] = deliveryID
+	body["timestamp"] = deliveryUnix
+	requestBody, err := json.Marshal(body)
 	if err != nil {
 		log.Debug().Err(err).Msg("error marshalling requestBody obj")
 		return
@@ -206,8 +219,6 @@ func (p *provider) deliver(ctx context.Context, log *zerolog.Logger, webhook *sc
 	mac := hmac.New(sha256.New, []byte(p.config.ClientSecret))
 	mac.Write(requestBody)
 	signature := hex.EncodeToString(mac.Sum(nil))
-	deliveryID := uuid.NewString()
-	deliveryTimestamp := strconv.FormatInt(time.Now().Unix(), 10)
 
 	req, err := http.NewRequest("POST", webhook.EndPoint, bytes.NewBuffer(requestBody))
 	if err != nil {

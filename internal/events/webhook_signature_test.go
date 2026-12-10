@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -178,4 +179,29 @@ func TestTimestampedWebhookSignatureFormat(t *testing.T) {
 	require.NoError(t, err)
 	got := timestampedWebhookSignature(key, "msg_p5jXN8AQM9LWM0D4loKWxJek", "1614265330", []byte(`{"test": 2432232314}`))
 	assert.Equal(t, "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE=", got)
+}
+
+// TestLegacyWebhookSignatureBindsDelivery: receivers that verify only the
+// X-Authorizer-Signature header sign-check the body alone. The body therefore
+// carries the delivery id and timestamp, so two deliveries of the same event
+// never share a signature and a receiver can reject a stale or repeated one.
+func TestLegacyWebhookSignatureBindsDelivery(t *testing.T) {
+	const secret = "client-secret"
+	d := deliverTwice(t, secret, "{}")
+
+	assert.NotEqual(t, d[0].hdr.Get("X-Authorizer-Signature"), d[1].hdr.Get("X-Authorizer-Signature"),
+		"two deliveries of the same event must not carry the same legacy signature")
+	for _, x := range d {
+		var body map[string]any
+		require.NoError(t, json.Unmarshal(x.body, &body))
+		assert.Equal(t, x.hdr.Get("webhook-id"), body["delivery_id"], "body delivery_id matches the webhook-id header")
+		ts, ok := body["timestamp"].(float64)
+		require.True(t, ok, "body carries a numeric timestamp")
+		assert.Equal(t, x.hdr.Get("webhook-timestamp"), strconv.FormatInt(int64(ts), 10), "body timestamp matches the header")
+		assert.InDelta(t, time.Now().Unix(), int64(ts), 60)
+		// The existing fields are still there, unchanged.
+		assert.Equal(t, "wh1", body["webhook_id"])
+		assert.Equal(t, constants.UserLoginWebhookEvent, body["event_name"])
+		assert.NotNil(t, body["user"])
+	}
 }
