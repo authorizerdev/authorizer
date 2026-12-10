@@ -104,8 +104,10 @@ var (
 type identityGuard struct {
 	Provider
 	log *zerolog.Logger
-	// stopMigration stops the background email migration New started, if any.
-	stopMigration func()
+	// stopMigration stops the background email migration New started, if any;
+	// migrationFirstPass is closed once its first pass has finished.
+	stopMigration      func()
+	migrationFirstPass <-chan struct{}
 }
 
 func newIdentityGuard(next Provider, log *zerolog.Logger) *identityGuard {

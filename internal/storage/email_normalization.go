@@ -86,6 +86,10 @@ func goRecover(log *zerolog.Logger, fn func()) {
 		defer func() {
 			if r := recover(); r != nil {
 				metrics.RecordPanicRecovered()
+				// The logger itself may be what panicked (a test logger
+				// written to after its test ended): never let logging the
+				// panic raise another.
+				defer func() { _ = recover() }()
 				log.Error().Interface("panic", r).Str("stack", string(debug.Stack())).
 					Msg("user identifier migration: recovered panic")
 			}
@@ -95,24 +99,29 @@ func goRecover(log *zerolog.Logger, fn func()) {
 }
 
 // startUserIdentifierMigration runs migrateUserIdentifiers in the background
-// and returns the function that stops it: it cancels the run and waits up to
-// migrationStopWait for it to release its lock. The storage provider's Close
-// calls it, so the run ends with the server's shutdown, before the database
-// handle is closed.
+// and returns the function that stops it — it cancels the run and waits up to
+// migrationStopWait for it to release its lock — and a channel closed once the
+// first pass has finished (or the run ended without one: already done, running
+// elsewhere, failed, stopped). The storage provider's Close calls stop, so the
+// run ends with the server's shutdown, before the database handle is closed.
 //
 // This deliberately does not use asyncutil.Go: that is for one-shot request
 // side effects which graceful shutdown drains, while this run lasts at least
 // migrationRecheckDelay and must be cancelled at shutdown, not waited for.
-func startUserIdentifierMigration(p Provider, log *zerolog.Logger) (stop func()) {
+func startUserIdentifierMigration(p Provider, log *zerolog.Logger) (stop func(), firstPass <-chan struct{}) {
 	if log == nil {
 		nop := zerolog.Nop()
 		log = &nop
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	finished := make(chan struct{})
+	first := make(chan struct{})
+	var firstOnce sync.Once
+	signalFirst := func() { firstOnce.Do(func() { close(first) }) }
 	goRecover(log, func() {
 		defer close(finished)
-		migrateUserIdentifiers(ctx, p, log)
+		defer signalFirst()
+		runUserIdentifierMigration(ctx, p, log, signalFirst)
 	})
 	var once sync.Once
 	return func() {
@@ -124,6 +133,28 @@ func startUserIdentifierMigration(p Provider, log *zerolog.Logger) (stop func())
 				log.Warn().Msg("user identifier migration: did not stop in time; continuing shutdown")
 			}
 		})
+	}, first
+}
+
+// WaitForUserIdentifierMigration blocks until the background email
+// normalisation New started for p has finished its first pass (or ended
+// without one), or ctx ends. For tests and tooling that need the migrated
+// state; a server never waits for it. It returns at once for a provider that
+// runs no such migration.
+func WaitForUserIdentifierMigration(ctx context.Context, p Provider) error {
+	eb, ok := p.(*errorBoundary)
+	if !ok {
+		return nil
+	}
+	g, ok := eb.next.(*identityGuard)
+	if !ok || g.migrationFirstPass == nil {
+		return nil
+	}
+	select {
+	case <-g.migrationFirstPass:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -141,6 +172,12 @@ func startUserIdentifierMigration(p Provider, log *zerolog.Logger) (stop func())
 // Deleting the done row (or bumping userIdentifiersMigration) runs the
 // migration again at the next start.
 func migrateUserIdentifiers(ctx context.Context, p Provider, log *zerolog.Logger) {
+	runUserIdentifierMigration(ctx, p, log, func() {})
+}
+
+// runUserIdentifierMigration is migrateUserIdentifiers, calling firstPassDone
+// once the first pass has finished.
+func runUserIdentifierMigration(ctx context.Context, p Provider, log *zerolog.Logger, firstPassDone func()) {
 	if log == nil {
 		nop := zerolog.Nop()
 		log = &nop
@@ -201,6 +238,7 @@ func migrateUserIdentifiers(ctx context.Context, p Provider, log *zerolog.Logger
 		}
 		return
 	}
+	firstPassDone()
 	log.Info().Dur("after", migrationRecheckDelay).
 		Msg("user identifier migration: first pass done; a second pass follows to catch rows written meanwhile by instances still on an older release")
 	select {

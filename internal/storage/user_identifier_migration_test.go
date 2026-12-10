@@ -306,10 +306,12 @@ func TestStartupDoesNotWaitForMigration(t *testing.T) {
 			autoMigrateUserIdentifiers = false
 			assert.False(t, migrationDone(ctx, t, raw), "New must not run the migration before returning")
 
-			require.Eventually(t, func() bool {
-				u, err := raw.GetUserByID(ctx, legacy.ID)
-				return err == nil && refs.StringValue(u.Email) == strings.ToLower(mixed)
-			}, 30*time.Second, 50*time.Millisecond, "the first pass runs in the background")
+			wctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
+			require.NoError(t, WaitForUserIdentifierMigration(wctx, bg))
+			u, err := raw.GetUserByID(ctx, legacy.ID)
+			require.NoError(t, err)
+			assert.Equal(t, strings.ToLower(mixed), refs.StringValue(u.Email), "the first pass ran in the background")
 			assert.True(t, migrationLocked(ctx, t, raw), "the run holds its lock until the second pass")
 
 			start := time.Now()

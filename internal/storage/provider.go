@@ -621,7 +621,7 @@ func New(config *config.Config, deps *Dependencies) (Provider, error) {
 	// See user_identity.go and email_normalization.go.
 	guard := newIdentityGuard(provider, deps.Log)
 	if autoMigrateUserIdentifiers {
-		guard.stopMigration = startUserIdentifierMigration(provider, deps.Log)
+		guard.stopMigration, guard.migrationFirstPass = startUserIdentifierMigration(provider, deps.Log)
 	}
 	// Mark every error the backend returns as a storage error so transports
 	// can keep raw driver text away from clients (see error_boundary.go).
