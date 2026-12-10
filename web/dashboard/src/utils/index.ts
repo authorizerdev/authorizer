@@ -8,11 +8,13 @@ interface AuthorizerWindow extends Window {
 	};
 }
 
+// hasAdminSecret reports whether onboarding is done, i.e. the login screen
+// rather than the set-up screen applies. A template that does not inject the
+// config (a customised one whose inline script lacks the CSP nonce) must not
+// blank the dashboard: assume an already set-up server and show the login.
 export const hasAdminSecret = () => {
-	return (
-		(window as unknown as AuthorizerWindow).__authorizer__
-			.isOnboardingCompleted === true
-	);
+	const data = (window as unknown as Partial<AuthorizerWindow>).__authorizer__;
+	return data?.isOnboardingCompleted !== false;
 };
 
 const DEFAULT_ORGANIZATION_NAME = 'Authorizer';

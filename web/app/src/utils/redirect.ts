@@ -36,14 +36,18 @@ const SENSITIVE_PARAMS = [
 ];
 
 /**
- * isSafeRedirectURL reports whether raw is an absolute http(s) URL with no
- * whitespace, control characters or backslashes, which URL parsers strip or
- * reinterpret (`java\tscript:`, ` javascript:`, `https:\\evil`).
+ * isSafeRedirectURL reports whether raw is an absolute http(s) URL whose scheme
+ * and host hold no whitespace, control characters or backslashes, which URL
+ * parsers strip or reinterpret (`java\tscript:`, ` javascript:`,
+ * `https:\\evil`, `https://evil\\@good`). After the host they are harmless:
+ * the target is already fixed, and the server accepts them there.
  */
 export function isSafeRedirectURL(raw: unknown): raw is string {
 	if (typeof raw !== 'string' || raw === '') return false;
-	if (UNSAFE_CHARS.test(raw)) return false;
-	if (!/^https?:\/\/[^/]/i.test(raw)) return false;
+	const authority = /^https?:\/\/([^/?#]*)/i.exec(raw);
+	if (!authority || authority[1] === '' || UNSAFE_CHARS.test(authority[1])) {
+		return false;
+	}
 	let parsed: URL;
 	try {
 		parsed = new URL(raw);

@@ -607,6 +607,13 @@ func runRoot(c *cobra.Command, args []string) {
 			Msg("SECURITY: --url is not set. Password-reset, email-verification and magic-link URLs will be built from attacker-controllable request headers (Host / X-Forwarded-Host / X-Authorizer-URL), allowing reset-link poisoning and account takeover. Set --url to your canonical base URL in any deployment that sends email.")
 	}
 
+	// Validate the gRPC TLS files before touching storage: storage start-up runs
+	// one-time migrations, and a config error must not leave a migrated
+	// database behind a server that then refuses to start.
+	if err := grpcsrv.ValidateTLSConfig(&rootArgs.config); err != nil {
+		log.Fatal().Err(err).Msg("invalid gRPC TLS configuration")
+	}
+
 	// Storage provider
 	storageProvider, err := storage.New(&rootArgs.config, &storage.Dependencies{
 		Log: &log,

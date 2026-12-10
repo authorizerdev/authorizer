@@ -45,6 +45,10 @@ const unsafe = [
 	'https:///evil.example.com',
 	'https://',
 	'https://auth.example.com /app',
+	'https://evil.example.com\\@auth.example.com/cb',
+	'https://ev\til.example.com/cb',
+	'https://auth.example.com\t/cb',
+	'https://auth.example.com\u00a0.evil.example.com/cb',
 	'/app',
 	'app',
 	'',
@@ -189,4 +193,19 @@ test('a query redirect_uri is never reloaded (the server already checked it)', (
 test('no redirect requested uses the default', () => {
 	assert.equal(resolveRedirectURL(ctx()), fallback);
 	assert.equal(serverValidationURL(ctx(), '/app'), null);
+});
+
+// The server accepts a redirect_uri whose path or query holds a space or a
+// backslash (2.5.2 followed it). Those characters only disguise a target in the
+// scheme or host, which stay strictly checked.
+test('whitespace and backslashes after the host are accepted', () => {
+	for (const v of [
+		'http://localhost:3000/cb?a=b c',
+		'https://app.example.com/cb?next=a\\b',
+		'https://app.example.com/a b/cb',
+		'https://app.example.com/cb#x y',
+	]) {
+		assert.equal(isSafeRedirectURL(v), true, JSON.stringify(v));
+		assert.equal(resolveRedirectURL(ctx(q(v), '', v)), v, JSON.stringify(v));
+	}
 });
