@@ -99,4 +99,21 @@ var migrations = []migration{
 			`DEFINE INDEX IF NOT EXISTS idx_authorizer_saml_id_p_keys_org_id ON authorizer_saml_id_p_keys FIELDS org_id`,
 		},
 	},
+	{
+		// Version 1 named the SAML IdP key table after the SQL model
+		// (GORM's authorizer_saml_id_p_keys), but this provider reads and
+		// writes schemas.Collections.SAMLIDPKey (authorizer_saml_idp_keys), so
+		// listing or fetching a key failed with "table does not exist" until
+		// a key had been written. Define the table the code uses. The
+		// version-1 table was never written by any build, so it is removed
+		// rather than left behind empty.
+		version: 2,
+		name:    "saml idp keys table",
+		statements: []string{
+			`REMOVE INDEX IF EXISTS idx_authorizer_saml_id_p_keys_org_id ON authorizer_saml_id_p_keys`,
+			`REMOVE TABLE IF EXISTS authorizer_saml_id_p_keys`,
+			`DEFINE TABLE IF NOT EXISTS authorizer_saml_idp_keys SCHEMALESS`,
+			`DEFINE INDEX IF NOT EXISTS idx_authorizer_saml_id_p_keys_org_id ON authorizer_saml_idp_keys FIELDS org_id`,
+		},
+	},
 }

@@ -20,6 +20,13 @@ func testSAMLIDPStorageOperations(t *testing.T, ctx context.Context, p Provider)
 	orgID := "org-" + uuid.New().String()
 	entityID := "https://sp-" + uuid.New().String() + ".example.com/metadata"
 
+	// An org that has never had a signing key: listing must be an empty
+	// result, not an error. SurrealDB used to fail here ("table does not
+	// exist") because its schema defined the table under a different name.
+	noKeys, err := p.ListSAMLIDPKeys(ctx, "org-without-keys-"+uuid.New().String())
+	require.NoError(t, err, "listing an org with no SAML IdP keys must not fail")
+	assert.Empty(t, noKeys)
+
 	// --- SAMLServiceProvider ---
 	sp, err := p.AddSAMLServiceProvider(ctx, &schemas.SAMLServiceProvider{
 		OrgID:             orgID,
