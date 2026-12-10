@@ -49,7 +49,7 @@ func (failingStore) IncrementCache(string, int64) (int64, error) { return 0, err
 func (failingStore) DeleteCacheByPrefix(string) error            { return errStoreDown }
 func (failingStore) SetCache(string, string, int64) error        { return errStoreDown }
 
-// Parallel wrong guesses from one address must never be compared more than the
+// Parallel wrong guesses from one address must never be answered more than the
 // budget allows, however many are in flight at once.
 func TestAdminSecretLockoutConcurrentGuessesStayWithinBudget(t *testing.T) {
 	require.NoError(t, utils.SetTrustedProxies(nil))
@@ -76,7 +76,7 @@ func TestAdminSecretLockoutConcurrentGuessesStayWithinBudget(t *testing.T) {
 	wg.Wait()
 
 	assert.Equal(t, int64(adminSecretMaxFailedAttempts), compared.Load(),
-		"exactly the budget of guesses may be evaluated per source per window")
+		"exactly the budget of guesses may be answered per source per window")
 
 	// And the correct secret is refused too once the budget is spent: answering
 	// it would confirm the guess.

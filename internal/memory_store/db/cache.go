@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"fmt"
+	"hash/fnv"
 	"strconv"
 	"sync"
 	"time"
@@ -54,9 +55,27 @@ const (
 	cacheNamespace = "__authorizer_cache__"
 )
 
-// incrementMutex serializes this process's read-modify-write in IncrementCache.
-// It does NOT make the increment atomic across instances — see IncrementCache.
-var incrementMutex sync.Mutex
+// cacheKeyLocks serialize this process's writes to a cache key, and make a
+// read wait for a write in progress on the same key.
+//
+// Every write here is a delete followed by an insert (the storage layer has no
+// upsert), so without them, within one process:
+//   - IncrementCache's read-modify-write could interleave with SetCache, and
+//     the reset was lost when the increment re-inserted its stale count;
+//   - two rewrites of one key collided on the deterministic primary key, and
+//     the loser returned an error;
+//   - a GetCache landing between the delete and the insert read a MISS — for a
+//     lockout counter, a spent bucket read as empty.
+//
+// Striped by key hash so unrelated keys do not contend. They do NOT order
+// writes across instances; see IncrementCache.
+var cacheKeyLocks [64]sync.RWMutex
+
+func cacheKeyLock(key string) *sync.RWMutex {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(key))
+	return &cacheKeyLocks[h.Sum32()%uint32(len(cacheKeyLocks))]
+}
 
 // SetCache stores a key-value pair with a TTL in seconds, shared across every
 // instance backed by the same database.
@@ -76,6 +95,14 @@ var incrementMutex sync.Mutex
 // but worth knowing it is a real degradation and not merely theoretical. An
 // atomic upsert in the storage layer closes it.
 func (p *provider) SetCache(key string, value string, ttlSeconds int64) error {
+	lock := cacheKeyLock(key)
+	lock.Lock()
+	defer lock.Unlock()
+	return p.setCacheLocked(key, value, ttlSeconds)
+}
+
+// setCacheLocked is SetCache for a caller already holding key's write lock.
+func (p *provider) setCacheLocked(key string, value string, ttlSeconds int64) error {
 	ctx := context.Background()
 	now := time.Now().Unix()
 
@@ -209,6 +236,14 @@ func (p *provider) SetCacheNX(key string, value string, ttlSeconds int64) (bool,
 // making those callers fail closed — a cross-provider contract change, tracked
 // rather than bodged here.
 func (p *provider) GetCache(key string) (string, error) {
+	lock := cacheKeyLock(key)
+	lock.RLock()
+	defer lock.RUnlock()
+	return p.getCacheLocked(key)
+}
+
+// getCacheLocked is GetCache for a caller already holding key's lock.
+func (p *provider) getCacheLocked(key string) (string, error) {
 	ctx := context.Background()
 	row, err := p.getSessionTokenByUserIDAndKey(ctx, cacheNamespace, key)
 	if err != nil {
@@ -239,7 +274,7 @@ func (p *provider) GetCache(key string) (string, error) {
 // expired, and refreshes its TTL.
 //
 // ponytail: read-modify-write against the shared table, serialized only within
-// this process. Two replicas incrementing in the same instant can read the same
+// this process (cacheKeyLocks, shared with SetCache and GetCache). Two replicas incrementing in the same instant can read the same
 // prior value and one increment is lost, so a counter can UNDERCOUNT under exact
 // concurrency. That is deliberate and strictly bounded: the previous
 // process-local map made counts not aggregate at all, so N replicas granted N x
@@ -249,10 +284,11 @@ func (p *provider) GetCache(key string) (string, error) {
 // the upgrade path here is a compare-and-set or native increment in the storage
 // layer, which is a per-provider change across all 6 backends.
 func (p *provider) IncrementCache(key string, ttlSeconds int64) (int64, error) {
-	incrementMutex.Lock()
-	defer incrementMutex.Unlock()
+	lock := cacheKeyLock(key)
+	lock.Lock()
+	defer lock.Unlock()
 
-	current, err := p.GetCache(key)
+	current, err := p.getCacheLocked(key)
 	if err != nil {
 		return 0, err
 	}
@@ -262,7 +298,7 @@ func (p *provider) IncrementCache(key string, ttlSeconds int64) (int64, error) {
 			next = parsed + 1
 		}
 	}
-	if err := p.SetCache(key, strconv.FormatInt(next, 10), ttlSeconds); err != nil {
+	if err := p.setCacheLocked(key, strconv.FormatInt(next, 10), ttlSeconds); err != nil {
 		return 0, err
 	}
 	return next, nil
@@ -288,6 +324,9 @@ func (p *provider) IncrementCache(key string, ttlSeconds int64) (int64, error) {
 // so: add a prefix-delete to storage.Provider (all 6 backends) and implement it
 // properly rather than reaching for GetAllSessionTokens.
 func (p *provider) DeleteCacheByPrefix(prefix string) error {
+	lock := cacheKeyLock(prefix)
+	lock.Lock()
+	defer lock.Unlock()
 	ctx := context.Background()
 	return p.deleteSessionTokenByUserIDAndKey(ctx, cacheNamespace, prefix)
 }
