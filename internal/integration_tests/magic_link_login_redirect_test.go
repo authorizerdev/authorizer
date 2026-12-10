@@ -126,3 +126,39 @@ func TestMagicLinkLoginAcceptsOwnOriginWithStrictAllowList(t *testing.T) {
 		require.Error(t, err, bad)
 	}
 }
+
+// TestMagicLinkLoginOwnOriginWithEmailVerification: with email verification on,
+// the link is stored and mailed by a second redirect check. That check must
+// accept the server's own origin too, or the hosted login page's default
+// redirect is refused whenever --allowed-origins lists only the apps.
+func TestMagicLinkLoginOwnOriginWithEmailVerification(t *testing.T) {
+	cfg := getTestConfig()
+	cfg.EnableMagicLinkLogin = true
+	cfg.EnableEmailVerification = true
+	cfg.IsEmailServiceEnabled = true
+	cfg.SMTPHost = "localhost"
+	cfg.SMTPPort = 1025
+	cfg.SMTPSenderEmail = "test@authorizer.dev"
+	cfg.SMTPSenderName = "Test"
+	cfg.SMTPLocalName = "Test"
+	cfg.SMTPSkipTLSVerification = true
+	cfg.AllowedOrigins = []string{"http://localhost:3000"}
+	ts := initTestSetup(t, cfg)
+	_, ctx := createContext(ts)
+
+	own := testAuthorizerHost(ts) + "/app"
+	email := "magic_own_verify_" + uuid.NewString() + "@authorizer.dev"
+	_, err := ts.GraphQLProvider.MagicLinkLogin(ctx, &model.MagicLinkLoginRequest{Email: email, RedirectURI: refs.NewStringRef(own)})
+	require.NoError(t, err, "the server's own /app must be accepted")
+	vr, err := ts.StorageProvider.GetVerificationRequestByEmail(ctx, email, constants.VerificationTypeMagicLinkLogin)
+	require.NoError(t, err, "the magic link must be issued")
+	assert.Equal(t, own, vr.RedirectURI)
+
+	for _, bad := range []string{"javascript:alert(1)", "https://evil.example.com/cb"} {
+		_, err := ts.GraphQLProvider.MagicLinkLogin(ctx, &model.MagicLinkLoginRequest{
+			Email:       "magic_own_verify_" + uuid.NewString() + "@authorizer.dev",
+			RedirectURI: refs.NewStringRef(bad),
+		})
+		require.Error(t, err, bad)
+	}
+}

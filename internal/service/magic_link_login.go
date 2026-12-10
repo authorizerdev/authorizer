@@ -221,7 +221,10 @@ func (p *provider) MagicLinkLogin(ctx context.Context, meta RequestMetadata, par
 		redirectURL := hostname + "/app"
 		if params.RedirectURI != nil {
 			redirectURL = *params.RedirectURI
-			if !validators.IsValidRedirectURI(redirectURL, p.Config.AllowedOrigins, hostname) {
+			// Same rule as the early check above: the allow-list, or this
+			// server's own origin (the hosted login page's default target).
+			if !validators.IsValidRedirectURI(redirectURL, p.Config.AllowedOrigins, hostname) &&
+				!validators.IsValidRedirectURI(redirectURL, []string{"*"}, hostname) {
 				log.Debug().Msg("Invalid redirect URI")
 				return nil, nil, InvalidArgument("invalid redirect URI")
 			}
