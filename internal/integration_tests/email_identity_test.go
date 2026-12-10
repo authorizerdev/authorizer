@@ -138,6 +138,8 @@ func TestLegacyMixedCaseEmailUserKeepsWorking(t *testing.T) {
 	// same file directly, as the restarted server would.)
 	restarted, err := storage.New(cfg, &storage.Dependencies{Log: ts.Logger})
 	require.NoError(t, err)
+	// The normalisation runs in the background; wait for its first pass.
+	require.NoError(t, storage.WaitForUserIdentifierMigration(ctx, restarted))
 	_ = restarted.Close()
 	u, err := ts.StorageProvider.GetUserByID(ctx, userID)
 	require.NoError(t, err)
@@ -261,6 +263,8 @@ func TestCaseVariantOnlyLegacyAddressIsRefused(t *testing.T) {
 	}
 	restarted, err := storage.New(cfg, &storage.Dependencies{Log: ts.Logger})
 	require.NoError(t, err)
+	// The normalisation runs in the background; wait for its first pass.
+	require.NoError(t, storage.WaitForUserIdentifierMigration(ctx, restarted))
 	_ = restarted.Close()
 	for id, form := range stored {
 		u, err := ts.StorageProvider.GetUserByID(ctx, id)

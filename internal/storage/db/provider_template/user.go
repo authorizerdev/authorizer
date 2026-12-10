@@ -93,11 +93,13 @@ func (p *provider) GetUserByPhoneNumber(ctx context.Context, phoneNumber string)
 	return user, nil
 }
 
-// ListUsersWithUnnormalizedEmail returns the id and email of every user whose
-// stored email is not in schemas.NormalizeEmail form (rows written before
-// emails were normalised). Only those two fields are read, and the rule is
+// ListUsersWithUnnormalizedEmail reads one page of at most limit users after
+// cursor ("" for the first page) and returns the id and email of each user in
+// it whose stored email is not in schemas.NormalizeEmail form (rows written
+// before emails were normalised), plus the cursor of the next page ("" once
+// the table is exhausted). Only those two fields are read, and the rule is
 // applied in Go so every backend — and every SQL collation — agrees on it.
-// It reads the whole users table: startup migration only, never a request path.
-func (p *provider) ListUsersWithUnnormalizedEmail(ctx context.Context) ([]*schemas.User, error) {
-	return nil, nil
+// Background migration only, never a request path.
+func (p *provider) ListUsersWithUnnormalizedEmail(ctx context.Context, cursor string, limit int) ([]*schemas.User, string, error) {
+	return nil, "", nil
 }

@@ -177,18 +177,15 @@ func NewProvider(config *config.Config, deps *Dependencies) (*provider, error) {
 
 	_ = mongodb.CreateCollection(ctx, schemas.Collections.OTP, options.CreateCollection())
 	otpCollection := mongodb.Collection(schemas.Collections.OTP, options.Collection())
-	_, _ = otpCollection.Indexes().CreateMany(ctx, []mongo.IndexModel{
-		{
-			Keys:    bson.M{"email": 1},
-			Options: options.Index().SetUnique(true).SetSparse(true),
-		},
-	}, options.CreateIndexes())
-	_, _ = otpCollection.Indexes().CreateMany(ctx, []mongo.IndexModel{
-		{
-			Keys:    bson.M{"phone_number": 1},
-			Options: options.Index().SetUnique(true).SetSparse(true),
-		},
-	}, options.CreateIndexes())
+	// An email OTP stores phone_number "" and an SMS OTP stores email "", so
+	// uniqueness must ignore empty values. Earlier releases used sparse
+	// indexes, which skip only MISSING fields: every email OTP collided on
+	// phone_number "", so one user's pending OTP blocked every other user's.
+	for _, field := range []string{"email", "phone_number"} {
+		if err := ensureNonEmptyUniqueIndex(ctx, otpCollection, field); err != nil {
+			deps.Log.Warn().Err(err).Str("field", field).Msg("failed to ensure unique index on authorizer_otps; uniqueness is enforced at the application layer only")
+		}
+	}
 
 	_ = mongodb.CreateCollection(ctx, schemas.Collections.Authenticators, options.CreateCollection())
 	authenticatorsCollection := mongodb.Collection(schemas.Collections.Authenticators, options.Collection())
@@ -406,4 +403,41 @@ func (p *provider) Close() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	return p.db.Client().Disconnect(ctx)
+}
+
+// ensureNonEmptyUniqueIndex makes field unique across the documents where it
+// is a non-empty string, under the index name "<field>_1". A same-named index
+// without that partial filter (the sparse index of earlier releases) is
+// dropped and replaced: creating an index whose name exists with different
+// options fails. The filter is "$gt: """ alone: comparison operators match
+// only the operand's own BSON type, so it admits exactly non-empty strings,
+// and an equality lookup on a non-empty value can still use the index.
+func ensureNonEmptyUniqueIndex(ctx context.Context, coll *mongo.Collection, field string) error {
+	name := field + "_1"
+	filter := bson.M{field: bson.M{"$gt": ""}}
+	cursor, err := coll.Indexes().List(ctx)
+	if err != nil {
+		return err
+	}
+	var specs []bson.M
+	if err := cursor.All(ctx, &specs); err != nil {
+		return err
+	}
+	for _, spec := range specs {
+		if spec["name"] != name {
+			continue
+		}
+		if _, ok := spec["partialFilterExpression"]; ok {
+			return nil
+		}
+		// Another instance starting at the same time may already have dropped
+		// it; the create below settles the end state either way.
+		_, _ = coll.Indexes().DropOne(ctx, name)
+		break
+	}
+	_, err = coll.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys:    bson.D{{Key: field, Value: 1}},
+		Options: options.Index().SetName(name).SetUnique(true).SetPartialFilterExpression(filter),
+	})
+	return err
 }

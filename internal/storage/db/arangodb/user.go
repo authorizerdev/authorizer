@@ -295,27 +295,35 @@ func (p *provider) GetUserByPhoneNumber(ctx context.Context, phoneNumber string)
 	return user, nil
 }
 
-// ListUsersWithUnnormalizedEmail returns the id and email of every user whose
-// stored email is not in schemas.NormalizeEmail form (rows written before
-// emails were normalised). Only those two fields are read, and the rule is
+// ListUsersWithUnnormalizedEmail reads one page of at most limit users after
+// cursor ("" for the first page) and returns the id and email of each user in
+// it whose stored email is not in schemas.NormalizeEmail form (rows written
+// before emails were normalised), plus the cursor of the next page ("" once
+// the table is exhausted). Only those two fields are read, and the rule is
 // applied in Go so every backend — and every SQL collation — agrees on it.
-// It reads the whole users table: startup migration only, never a request path.
-func (p *provider) ListUsersWithUnnormalizedEmail(ctx context.Context) ([]*schemas.User, error) {
-	query := fmt.Sprintf("FOR d IN %s FILTER IS_STRING(d.email) RETURN {_id: d._id, email: d.email}", schemas.Collections.User)
-	cursor, err := p.db.Query(ctx, query, nil)
+// Background migration only, never a request path.
+func (p *provider) ListUsersWithUnnormalizedEmail(ctx context.Context, cursor string, limit int) ([]*schemas.User, string, error) {
+	// The primary index serves the _key range and order.
+	query := fmt.Sprintf("FOR d IN %s FILTER d._key > @after SORT d._key LIMIT @limit RETURN {_id: d._id, _key: d._key, email: d.email}", schemas.Collections.User)
+	cur, err := p.db.Query(ctx, query, map[string]interface{}{"after": cursor, "limit": limit})
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	defer func() { _ = cursor.Close() }()
+	defer func() { _ = cur.Close() }()
 	var out []*schemas.User
-	for cursor.HasMore() {
+	last, n := "", 0
+	for cur.HasMore() {
 		u := &schemas.User{}
-		if _, err := readDocument(ctx, cursor, u); err != nil {
-			return nil, err
+		if _, err := readDocument(ctx, cur, u); err != nil {
+			return nil, "", err
 		}
+		last, n = u.Key, n+1
 		if schemas.EmailNeedsNormalization(u.Email) {
 			out = append(out, &schemas.User{ID: u.ID, Email: u.Email})
 		}
 	}
-	return out, nil
+	if n < limit {
+		last = ""
+	}
+	return out, last, nil
 }

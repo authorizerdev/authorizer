@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -30,10 +31,28 @@ type Dependencies struct {
 	StorageProvider storage.Provider
 }
 
+// expiredSweepInterval is the shortest time between two sweeps of expired
+// session tokens (and, separately, of expired MFA sessions) by one process.
+//
+// A sweep is a full table scan on DynamoDB and a filtering scan on
+// Cassandra/ScyllaDB, so it must not run on every session read and write. It is
+// only housekeeping: every read path here treats an expired row as absent
+// itself (GetUserSession, GetMfaSession, GetAllMfaSessions,
+// GetMfaSessionOwner, and GetCache/SetCacheNX in cache.go), so no expired
+// entry is ever served while it waits for the next sweep.
+const expiredSweepInterval = time.Minute
+
 type provider struct {
 	config          *config.Config
 	dependencies    *Dependencies
 	storageProvider storage.Provider
+
+	// sweepInterval is expiredSweepInterval; a field so tests can change it.
+	sweepInterval time.Duration
+	// lastSessionSweep and lastMFASweep hold the UnixNano time of this
+	// process's last sweep of each table, 0 before the first.
+	lastSessionSweep atomic.Int64
+	lastMFASweep     atomic.Int64
 }
 
 // NewDBProvider returns a new database-backed memory store provider
@@ -45,7 +64,20 @@ func NewDBProvider(cfg *config.Config, deps *Dependencies) (*provider, error) {
 		config:          cfg,
 		dependencies:    deps,
 		storageProvider: deps.StorageProvider,
+		sweepInterval:   expiredSweepInterval,
 	}, nil
+}
+
+// sweepDue reports whether the caller should sweep now: true at most once per
+// p.sweepInterval for the given last-sweep time, to exactly one of any number
+// of concurrent callers.
+func (p *provider) sweepDue(last *atomic.Int64) bool {
+	now := time.Now().UnixNano()
+	prev := last.Load()
+	if prev != 0 && now-prev < int64(p.sweepInterval) {
+		return false
+	}
+	return last.CompareAndSwap(prev, now)
 }
 
 // SetUserSession sets the user session for given user identifier in form recipe:user_id
@@ -234,17 +266,23 @@ func (p *provider) GetAllMfaSessions(userId string) ([]string, error) {
 		return nil, missOrErr(err)
 	}
 
-	if len(sessions) == 0 {
-		return nil, memerr.ErrNotFound
-	}
-
+	currentTime := time.Now().Unix()
 	keys := make([]string, 0, len(sessions))
 	for _, session := range sessions {
+		// Inclusive expiry, as in GetMfaSession. Expired rows are skipped here
+		// rather than relying on the sweep, which runs at most once per
+		// expiredSweepInterval.
+		if session.ExpiresAt <= currentTime {
+			continue
+		}
 		k := session.KeyName
 		if idx := strings.Index(k, mfaPurposeSeparator); idx >= 0 {
 			k = k[:idx]
 		}
 		keys = append(keys, k)
+	}
+	if len(keys) == 0 {
+		return nil, memerr.ErrNotFound
 	}
 	return keys, nil
 }
@@ -284,8 +322,11 @@ func (p *provider) GetMfaSessionOwner(key string) (string, string, error) {
 	}
 
 	prefix := key + mfaPurposeSeparator
+	currentTime := time.Now().Unix()
 	for _, session := range sessions {
-		if strings.HasPrefix(session.KeyName, prefix) {
+		// An expired session resolves no owner (inclusive expiry, as in
+		// GetMfaSession); the sweep alone runs too rarely to rely on.
+		if strings.HasPrefix(session.KeyName, prefix) && session.ExpiresAt > currentTime {
 			return session.UserID, strings.TrimPrefix(session.KeyName, prefix), nil
 		}
 	}
@@ -454,7 +495,12 @@ func (p *provider) deleteSessionTokensByNamespace(ctx context.Context, namespace
 	return p.storageProvider.DeleteSessionTokensByNamespace(ctx, namespace)
 }
 
+// cleanExpiredSessionTokens sweeps expired session tokens, at most once per
+// sweepInterval (see expiredSweepInterval).
 func (p *provider) cleanExpiredSessionTokens(ctx context.Context) error {
+	if !p.sweepDue(&p.lastSessionSweep) {
+		return nil
+	}
 	return p.storageProvider.CleanExpiredSessionTokens(ctx)
 }
 
@@ -478,7 +524,12 @@ func (p *provider) getAllMFASessionsByUserID(ctx context.Context, userId string)
 	return p.storageProvider.GetAllMFASessionsByUserID(ctx, userId)
 }
 
+// cleanExpiredMFASessions sweeps expired MFA sessions, at most once per
+// sweepInterval (see expiredSweepInterval).
 func (p *provider) cleanExpiredMFASessions(ctx context.Context) error {
+	if !p.sweepDue(&p.lastMFASweep) {
+		return nil
+	}
 	return p.storageProvider.CleanExpiredMFASessions(ctx)
 }
 

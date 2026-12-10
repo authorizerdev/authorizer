@@ -70,6 +70,8 @@ func seedCaseVariantLegacyPair(t *testing.T, ts *testSetup, cfg *config.Config) 
 	}
 	restarted, err := storage.New(cfg, &storage.Dependencies{Log: ts.Logger})
 	require.NoError(t, err)
+	// The normalisation runs in the background; wait for its first pass.
+	require.NoError(t, storage.WaitForUserIdentifierMigration(ctx, restarted))
 	_ = restarted.Close()
 	for id, form := range stored {
 		u, err := ts.StorageProvider.GetUserByID(ctx, id)
