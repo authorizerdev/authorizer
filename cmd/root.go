@@ -796,6 +796,10 @@ func runRoot(c *cobra.Command, args []string) {
 		Config:          &rootArgs.config,
 		ServiceProvider: serviceProvider,
 		TokenProvider:   tokenProvider,
+		// Same provider as the HTTP middleware: one per-IP budget across the
+		// HTTP and gRPC listeners. (The MCP server below gets none: it is only
+		// reachable through POST /mcp, which the HTTP middleware limits.)
+		RateLimitProvider: rateLimitProvider,
 	})
 	if err != nil {
 		log.Fatal().Err(err).Msg("failed to create grpc server")

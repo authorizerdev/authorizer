@@ -79,6 +79,14 @@ func Protocol(ctx context.Context) string {
 	return constants.ProtocolGRPC
 }
 
+// ClientIP resolves the caller's address for a gRPC or REST call with the same
+// trusted-proxy rule as the HTTP surface (see clientIPFromGRPC). Used as the
+// per-IP rate-limit key on the gRPC listener.
+func ClientIP(ctx context.Context) string {
+	md, _ := metadata.FromIncomingContext(ctx)
+	return clientIPFromGRPC(ctx, md)
+}
+
 // clientIPFromGRPC resolves the caller's address for a gRPC or REST call.
 //
 // Forwarded metadata is a CLAIM the caller makes about itself. gRPC metadata is
