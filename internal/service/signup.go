@@ -39,7 +39,9 @@ func (p *provider) SignUp(ctx context.Context, meta RequestMetadata, params *mod
 	log := p.Log.With().Str("func", "SignUp").Logger()
 	side := &ResponseSideEffects{}
 
-	email := strings.TrimSpace(refs.StringValue(params.Email))
+	// One mailbox, one account: the address is stored and compared in its
+	// normalised (trimmed, lower-cased) form, as magic-link login already does.
+	email := schemas.NormalizeEmail(refs.StringValue(params.Email))
 	phoneNumber := strings.TrimSpace(refs.StringValue(params.PhoneNumber))
 	if email == "" && phoneNumber == "" {
 		log.Debug().Msg("Email or phone number is required")

@@ -24,18 +24,19 @@ var backends = []string{"sql", "mongodb", "arangodb", "cassandradb", "dynamodb",
 // added here without a documented reason is how the DynamoDB TOTP/verification
 // panics got in.
 var allowedNilNil = map[string]string{
-	"GetClientByClientID":      "rule 3: callers distinguish absent from unavailable by err alone",
-	"ListClients":              "rule 2: empty list",
-	"ListEmailTemplate":        "rule 2: empty list",
-	"ListOrgDomainsByOrg":      "rule 2: empty list",
-	"ListOrganizations":        "rule 2: empty list",
-	"ListSAMLServiceProviders": "rule 2: empty list",
-	"ListTrustedIssuers":       "rule 2: empty list",
-	"ListUsers":                "rule 2: empty list",
-	"ListVerificationRequests": "rule 2: empty list",
-	"ListWebhook":              "rule 2: empty list",
-	"ListWebhookLogs":          "rule 2: empty list",
-	"listOrgMemberships":       "rule 2: empty list (shared helper)",
+	"GetClientByClientID":            "rule 3: callers distinguish absent from unavailable by err alone",
+	"ListClients":                    "rule 2: empty list",
+	"ListEmailTemplate":              "rule 2: empty list",
+	"ListOrgDomainsByOrg":            "rule 2: empty list",
+	"ListOrganizations":              "rule 2: empty list",
+	"ListSAMLServiceProviders":       "rule 2: empty list",
+	"ListTrustedIssuers":             "rule 2: empty list",
+	"ListUsers":                      "rule 2: empty list",
+	"ListUsersWithUnnormalizedEmail": "rule 2: empty list",
+	"ListVerificationRequests":       "rule 2: empty list",
+	"ListWebhook":                    "rule 2: empty list",
+	"ListWebhookLogs":                "rule 2: empty list",
+	"listOrgMemberships":             "rule 2: empty list (shared helper)",
 }
 
 // TestNotFoundContractIsUniform enforces the convention documented on Provider.

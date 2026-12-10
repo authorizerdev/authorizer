@@ -72,6 +72,11 @@ func (p *errorBoundary) ListUsers(ctx context.Context, pagination *model.Paginat
 	return r0, r1, wrapErr(err)
 }
 
+func (p *errorBoundary) ListUsersWithUnnormalizedEmail(ctx context.Context) ([]*schemas.User, error) {
+	r0, err := p.next.ListUsersWithUnnormalizedEmail(ctx)
+	return r0, wrapErr(err)
+}
+
 func (p *errorBoundary) GetUserByEmail(ctx context.Context, email string) (*schemas.User, error) {
 	r0, err := p.next.GetUserByEmail(ctx, email)
 	return r0, wrapErr(err)

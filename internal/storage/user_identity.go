@@ -1,0 +1,600 @@
+package storage
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/rs/zerolog"
+
+	"github.com/authorizerdev/authorizer/internal/refs"
+	"github.com/authorizerdev/authorizer/internal/storage/schemas"
+)
+
+// User identity guard: one email address, and one phone number, per account.
+//
+// Two problems are solved here, once, for every backend.
+//
+// CASE. Emails are stored and looked up in their normalised form
+// (schemas.NormalizeEmail: trimmed, lower-cased). Before this, every backend
+// but MySQL compared emails byte-for-byte, so "Victim@Example.com" signed up as
+// a second account beside "victim@example.com". Rows written by older releases
+// are lower-cased once at startup (normalizeStoredEmails); a lookup also tries
+// the address exactly as given first, so a legacy row that could not be
+// normalised (because a case-variant duplicate already exists) keeps resolving
+// exactly as it did before.
+//
+// RACES. Every backend enforced uniqueness with check-then-insert, and no
+// backend has a uniqueness constraint behind it (v2 deliberately dropped the
+// UNIQUE column constraints so email and phone stay optional, and several
+// backends have no unique secondary index at all). Concurrent signups for one
+// address all passed the check. The guard now CLAIMS each identifier before
+// the write with storage's existing first-writer-wins primitive,
+// ClaimSessionToken — a primary-key insert on SQL, MongoDB, ArangoDB, Couchbase
+// and SurrealDB, a conditional PutItem on DynamoDB and INSERT ... IF NOT EXISTS
+// on Cassandra/ScyllaDB — so exactly one racer wins on every backend. This
+// mirrors how the database-backed memory store already keeps its single-use
+// cache rows (memory_store/db/cache.go): rows in authorizer_session_tokens
+// under a reserved user_id, with a deterministic UUIDv5 primary key derived
+// from the claimed value. No new table, so no schema change on any backend.
+//
+// A claim row: user_id = identityClaimNamespace, key_name = "<kind>:<value>",
+// token = the owning user's id, expires_at = far future (never reaped).
+//
+// The claim is released when the owner is deleted or changes the identifier,
+// and when the write it guarded fails. A claim left behind by a crash between
+// claim and write is reclaimed once it is older than staleClaimAge and no user
+// holds the value. Users created before this change have no claim; their rows
+// are still found by the ordinary lookup every write also performs, and a
+// concurrent race needs two writers, both of which go through a claim.
+const (
+	// identityClaimNamespace is the reserved session-token user_id for claim
+	// rows. It contains no ":" so DeleteSessionTokensByNamespace (prefix
+	// "<ns>:") cannot match it, and DeleteAllSessionTokensByUserID matches only
+	// an exact user id or a ":<userId>" suffix — neither can hit it.
+	identityClaimNamespace = "__authorizer_identity__"
+
+	identityKindEmail = "email"
+	identityKindPhone = "phone"
+)
+
+// identityClaimIDNamespace seeds the deterministic claim-row UUIDs. Arbitrary
+// but FIXED: changing it re-points every claim at a new primary key.
+var identityClaimIDNamespace = uuid.MustParse("8d7b6a0c-55a3-4f53-9b0c-1c1e4c3f7a21")
+
+// identityClaimExpiresAt keeps claim rows out of CleanExpiredSessionTokens.
+// 9999-12-31T23:59:59Z.
+const identityClaimExpiresAt int64 = 253402300799
+
+var (
+	// ErrUserEmailTaken is returned by AddUser/UpdateUser/UpdateUsers when
+	// another account already holds the (normalised) email address.
+	ErrUserEmailTaken = errors.New("user with given email already exists")
+	// ErrUserPhoneTaken is the phone-number counterpart of ErrUserEmailTaken.
+	ErrUserPhoneTaken = errors.New("user with given phone number already exists")
+	// ErrUpdateUsersIdentifier rejects a bulk update that would set one email
+	// or phone number on several users at once.
+	ErrUpdateUsersIdentifier = errors.New("UpdateUsers: email and phone_number can only be changed for a single user")
+)
+
+// Timings, variables so tests can shorten them.
+var (
+	// staleClaimAge: a claim younger than this whose value no user holds is
+	// assumed to be a write in flight, never a leftover.
+	staleClaimAge = 5 * time.Minute
+	// holderWait bounds how long a losing racer waits for the winner's row to
+	// become visible, so the caller's follow-up lookup (the services' conflict
+	// probe) sees it and reports "already exists" instead of a storage error.
+	holderWait = 3 * time.Second
+	// holderPoll is the polling interval within holderWait.
+	holderPoll = 25 * time.Millisecond
+)
+
+// identityGuard decorates a backend Provider with email normalisation and
+// atomic per-identifier uniqueness. See the comment block above.
+type identityGuard struct {
+	Provider
+	log *zerolog.Logger
+}
+
+func newIdentityGuard(next Provider, log *zerolog.Logger) *identityGuard {
+	if log == nil {
+		nop := zerolog.Nop()
+		log = &nop
+	}
+	return &identityGuard{Provider: next, log: log}
+}
+
+type identifier struct {
+	kind  string
+	value string
+}
+
+func (i identifier) key() string { return i.kind + ":" + i.value }
+
+func (i identifier) takenErr() error {
+	if i.kind == identityKindPhone {
+		return ErrUserPhoneTaken
+	}
+	return ErrUserEmailTaken
+}
+
+// ownerMatches reports whether a claim's owner token names userID. ArangoDB
+// reports a stored user's id as "<collection>/<key>" while the claim was taken
+// with the bare key, so a "/<token>" suffix also matches.
+func ownerMatches(token, userID string) bool {
+	return token != "" && (token == userID || strings.HasSuffix(userID, "/"+token))
+}
+
+func claimRowID(key string) string {
+	return uuid.NewSHA1(identityClaimIDNamespace, []byte(key)).String()
+}
+
+func trimmedPtr(p *string) string { return strings.TrimSpace(refs.StringValue(p)) }
+
+// userIdentifiers returns the identifiers a user row holds, normalised.
+func userIdentifiers(u *schemas.User) []identifier {
+	var out []identifier
+	if e := schemas.NormalizeEmail(refs.StringValue(u.Email)); e != "" {
+		out = append(out, identifier{identityKindEmail, e})
+	}
+	if ph := trimmedPtr(u.PhoneNumber); ph != "" {
+		out = append(out, identifier{identityKindPhone, ph})
+	}
+	return out
+}
+
+// lookup returns the user holding id, exactly as stored.
+func (g *identityGuard) lookup(ctx context.Context, id identifier) (*schemas.User, error) {
+	if id.kind == identityKindPhone {
+		return g.Provider.GetUserByPhoneNumber(ctx, id.value)
+	}
+	return g.Provider.GetUserByEmail(ctx, id.value)
+}
+
+// claim takes id for ownerID, atomically. It returns id.takenErr() when another
+// account holds it, nil when ownerID now (or already) holds it, and a storage
+// error when the claim could not be decided — fail closed.
+func (g *identityGuard) claim(ctx context.Context, id identifier, ownerID string) error {
+	key := id.key()
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		now := time.Now().Unix()
+		row := &schemas.SessionToken{
+			ID:        claimRowID(key),
+			UserID:    identityClaimNamespace,
+			KeyName:   key,
+			Token:     ownerID,
+			ExpiresAt: identityClaimExpiresAt,
+			CreatedAt: now,
+			UpdatedAt: now,
+		}
+		row.Key = row.ID
+		ok, err := g.Provider.ClaimSessionToken(ctx, row)
+		if ok {
+			return nil
+		}
+		lastErr = err
+		// Not inserted: either held already, or the insert failed. The row
+		// itself tells which.
+		existing, gerr := g.Provider.GetSessionTokenByUserIDAndKey(ctx, identityClaimNamespace, key)
+		if gerr != nil {
+			if IsNotFound(gerr) {
+				continue // released meanwhile, or the insert failed: retry
+			}
+			return gerr
+		}
+		if ownerMatches(existing.Token, ownerID) {
+			return nil
+		}
+		state, serr := g.claimState(ctx, id, existing)
+		if serr != nil {
+			return serr
+		}
+		switch state {
+		case claimHeld:
+			return id.takenErr()
+		case claimStale:
+			g.removeClaimIfUnchanged(ctx, existing)
+		}
+		// claimStale or claimGone: try again.
+	}
+	if lastErr != nil {
+		return lastErr
+	}
+	return id.takenErr()
+}
+
+type claimStateKind int
+
+const (
+	claimHeld claimStateKind = iota
+	claimStale
+	claimGone
+)
+
+// claimState decides what an existing claim row held by someone else means.
+//
+//   - A user visibly holds the value: held.
+//   - Nobody holds it and the claim is older than staleClaimAge: a leftover
+//     (crash between claim and write, or a release that failed): stale.
+//   - Nobody holds it yet and the claim is young: the owner's write is in
+//     flight. Wait up to holderWait for it to land (held) or for the claim to
+//     be released (gone); if it does neither, report held — fail closed.
+func (g *identityGuard) claimState(ctx context.Context, id identifier, row *schemas.SessionToken) (claimStateKind, error) {
+	deadline := time.Now().Add(holderWait)
+	for {
+		u, err := g.lookup(ctx, id)
+		if err == nil && u != nil {
+			return claimHeld, nil
+		}
+		if err != nil && !IsNotFound(err) {
+			return claimHeld, err
+		}
+		if time.Since(time.Unix(row.CreatedAt, 0)) >= staleClaimAge {
+			return claimStale, nil
+		}
+		if !time.Now().Before(deadline) {
+			return claimHeld, nil
+		}
+		select {
+		case <-ctx.Done():
+			return claimHeld, ctx.Err()
+		case <-time.After(holderPoll):
+		}
+		cur, err := g.Provider.GetSessionTokenByUserIDAndKey(ctx, identityClaimNamespace, id.key())
+		if err != nil {
+			if IsNotFound(err) {
+				return claimGone, nil
+			}
+			return claimHeld, err
+		}
+		if cur.Token != row.Token || cur.CreatedAt != row.CreatedAt {
+			return claimGone, nil
+		}
+	}
+}
+
+// removeClaimIfUnchanged deletes a stale claim, re-reading it first so a claim
+// that was meanwhile replaced by a fresh one is left alone.
+func (g *identityGuard) removeClaimIfUnchanged(ctx context.Context, stale *schemas.SessionToken) {
+	cur, err := g.Provider.GetSessionTokenByUserIDAndKey(ctx, identityClaimNamespace, stale.KeyName)
+	if err != nil || cur.Token != stale.Token || cur.CreatedAt != stale.CreatedAt {
+		return
+	}
+	if _, err := g.Provider.DeleteSessionTokenByUserIDAndKey(ctx, identityClaimNamespace, stale.KeyName); err != nil {
+		g.log.Debug().Err(err).Msg("identity guard: could not remove a stale identifier claim")
+	}
+}
+
+// release drops ownerID's claim on id. Best effort: a claim left behind is
+// reclaimed by the next writer once stale.
+func (g *identityGuard) release(ctx context.Context, id identifier, ownerID string) {
+	row, err := g.Provider.GetSessionTokenByUserIDAndKey(ctx, identityClaimNamespace, id.key())
+	if err != nil {
+		if !IsNotFound(err) {
+			g.log.Warn().Err(err).Str("user_id", ownerID).Str("kind", id.kind).Msg("identity guard: could not read identifier claim to release it")
+		}
+		return
+	}
+	if !ownerMatches(row.Token, ownerID) {
+		return
+	}
+	if _, err := g.Provider.DeleteSessionTokenByUserIDAndKey(ctx, identityClaimNamespace, id.key()); err != nil {
+		g.log.Warn().Err(err).Str("user_id", ownerID).Str("kind", id.kind).Msg("identity guard: could not release identifier claim")
+	}
+}
+
+func (g *identityGuard) releaseAll(ctx context.Context, ids []identifier, ownerID string) {
+	for _, id := range ids {
+		g.release(ctx, id, ownerID)
+	}
+}
+
+// claimAll claims every id for ownerID, releasing those it took if any fails.
+func (g *identityGuard) claimAll(ctx context.Context, ids []identifier, ownerID string) ([]identifier, error) {
+	var taken []identifier
+	for _, id := range ids {
+		if err := g.claim(ctx, id, ownerID); err != nil {
+			g.releaseAll(ctx, taken, ownerID)
+			return nil, err
+		}
+		taken = append(taken, id)
+	}
+	return taken, nil
+}
+
+// ensureFree rejects ids another user already holds — rows created before
+// claims existed have no claim, so the lookup is what finds them.
+func (g *identityGuard) ensureFree(ctx context.Context, ids []identifier, userID string) error {
+	for _, id := range ids {
+		u, err := g.lookup(ctx, id)
+		if err != nil {
+			if IsNotFound(err) {
+				continue
+			}
+			return err
+		}
+		if u != nil && u.ID != userID {
+			return id.takenErr()
+		}
+	}
+	return nil
+}
+
+func normalizeUserInPlace(u *schemas.User) {
+	if u.Email != nil {
+		e := schemas.NormalizeEmail(*u.Email)
+		u.Email = &e
+	}
+	if u.PhoneNumber != nil {
+		ph := strings.TrimSpace(*u.PhoneNumber)
+		u.PhoneNumber = &ph
+	}
+}
+
+// AddUser stores the email normalised and claims the email and phone number
+// before the insert, so concurrent signups for one identifier have exactly one
+// winner on every backend.
+func (g *identityGuard) AddUser(ctx context.Context, user *schemas.User) (*schemas.User, error) {
+	normalizeUserInPlace(user)
+	if user.ID == "" {
+		// The claim needs the owner's id before the insert. Key mirrors it,
+		// as the backends do themselves when they generate the id.
+		user.ID = uuid.New().String()
+		user.Key = user.ID
+	}
+	ownerID := user.ID
+	ids := userIdentifiers(user)
+	claimed, err := g.claimAll(ctx, ids, ownerID)
+	if err != nil {
+		return user, err
+	}
+	// Accounts created before claims existed hold no claim; the lookup finds
+	// them (the backends repeat this check, but report it untyped).
+	if err := g.ensureFree(ctx, ids, ownerID); err != nil {
+		g.releaseAll(ctx, claimed, ownerID)
+		return user, err
+	}
+	created, err := g.Provider.AddUser(ctx, user)
+	if err != nil {
+		g.releaseAll(ctx, claimed, ownerID)
+		return created, err
+	}
+	return created, nil
+}
+
+// identifierChanges compares the identifiers being saved with the stored row.
+// An identifier is changed when its trimmed value differs from what is stored;
+// an unchanged one is saved byte-for-byte as stored, so a legacy row whose
+// mixed-case address could not be normalised keeps working.
+func identifierChanges(user, cur *schemas.User) (added, removed []identifier) {
+	if user.Email != nil && trimmedPtr(user.Email) == refs.StringValue(cur.Email) {
+		user.Email = cur.Email
+	} else {
+		if user.Email != nil {
+			e := schemas.NormalizeEmail(*user.Email)
+			user.Email = &e
+		}
+		newE := schemas.NormalizeEmail(refs.StringValue(user.Email))
+		oldE := schemas.NormalizeEmail(refs.StringValue(cur.Email))
+		if newE != "" && (newE != oldE || refs.StringValue(user.Email) != refs.StringValue(cur.Email)) {
+			added = append(added, identifier{identityKindEmail, newE})
+		}
+		if oldE != "" && oldE != newE {
+			removed = append(removed, identifier{identityKindEmail, oldE})
+		}
+	}
+	newP, oldP := trimmedPtr(user.PhoneNumber), trimmedPtr(cur.PhoneNumber)
+	if newP != oldP {
+		if user.PhoneNumber != nil {
+			user.PhoneNumber = &newP
+		}
+		if newP != "" {
+			added = append(added, identifier{identityKindPhone, newP})
+		}
+		if oldP != "" {
+			removed = append(removed, identifier{identityKindPhone, oldP})
+		}
+	}
+	return added, removed
+}
+
+// UpdateUser claims a changed email or phone number before saving (and checks
+// no existing account holds it), then releases the identifiers the user gave
+// up. Unchanged identifiers are left exactly as stored.
+func (g *identityGuard) UpdateUser(ctx context.Context, user *schemas.User) (*schemas.User, error) {
+	cur, err := g.Provider.GetUserByID(ctx, user.ID)
+	if err != nil {
+		if !IsNotFound(err) {
+			return user, err
+		}
+		// No stored row: nothing to compare with or release. Let the backend
+		// decide what saving an unknown user means, as before.
+		normalizeUserInPlace(user)
+		return g.Provider.UpdateUser(ctx, user)
+	}
+	added, removed := identifierChanges(user, cur)
+	claimed, err := g.claimAll(ctx, added, user.ID)
+	if err != nil {
+		return user, err
+	}
+	if err := g.ensureFree(ctx, added, user.ID); err != nil {
+		g.releaseAll(ctx, claimed, user.ID)
+		return user, err
+	}
+	updated, err := g.Provider.UpdateUser(ctx, user)
+	if err != nil {
+		g.releaseAll(ctx, claimed, user.ID)
+		return updated, err
+	}
+	g.releaseAll(ctx, removed, user.ID)
+	return updated, nil
+}
+
+// UpdateUsers routes an email or phone change through the same claim as
+// UpdateUser. Setting one identifier on several users is refused outright.
+func (g *identityGuard) UpdateUsers(ctx context.Context, data map[string]interface{}, ids []string) error {
+	var newEmail, newPhone *string
+	for k, v := range data {
+		var s *string
+		switch k {
+		case "email", "phone_number":
+		default:
+			continue
+		}
+		switch t := v.(type) {
+		case string:
+			s = &t
+		case *string:
+			s = t
+		case nil:
+		default:
+			return fmt.Errorf("UpdateUsers: %s must be a string", k)
+		}
+		if k == "email" {
+			if s != nil {
+				e := schemas.NormalizeEmail(*s)
+				s = &e
+				data[k] = e
+			}
+			newEmail = s
+		} else {
+			if s != nil {
+				ph := strings.TrimSpace(*s)
+				s = &ph
+				data[k] = ph
+			}
+			newPhone = s
+		}
+	}
+	_, hasEmail := data["email"]
+	_, hasPhone := data["phone_number"]
+	if !hasEmail && !hasPhone {
+		return g.Provider.UpdateUsers(ctx, data, ids)
+	}
+	if len(ids) != 1 {
+		if len(ids) == 0 {
+			return g.Provider.UpdateUsers(ctx, data, ids) // backend's own empty-ids error
+		}
+		return ErrUpdateUsersIdentifier
+	}
+	cur, err := g.Provider.GetUserByID(ctx, ids[0])
+	if err != nil {
+		return err
+	}
+	want := *cur
+	if hasEmail {
+		want.Email = newEmail
+	}
+	if hasPhone {
+		want.PhoneNumber = newPhone
+	}
+	added, removed := identifierChanges(&want, cur)
+	if hasEmail && want.Email != nil {
+		data["email"] = *want.Email
+	}
+	claimed, err := g.claimAll(ctx, added, cur.ID)
+	if err != nil {
+		return err
+	}
+	if err := g.ensureFree(ctx, added, cur.ID); err != nil {
+		g.releaseAll(ctx, claimed, cur.ID)
+		return err
+	}
+	if err := g.Provider.UpdateUsers(ctx, data, ids); err != nil {
+		g.releaseAll(ctx, claimed, cur.ID)
+		return err
+	}
+	g.releaseAll(ctx, removed, cur.ID)
+	return nil
+}
+
+// DeleteUser releases the user's identifier claims once the row is gone, so the
+// address and number can be used again.
+func (g *identityGuard) DeleteUser(ctx context.Context, user *schemas.User) error {
+	ids := userIdentifiers(user)
+	if len(ids) == 0 {
+		// A caller may pass only the id; the claims are keyed on the values.
+		if cur, err := g.Provider.GetUserByID(ctx, user.ID); err == nil {
+			ids = userIdentifiers(cur)
+		}
+	}
+	if err := g.Provider.DeleteUser(ctx, user); err != nil {
+		return err
+	}
+	g.releaseAll(ctx, ids, user.ID)
+	return nil
+}
+
+// lookupEmail resolves an email-keyed row: the address exactly as given first
+// (only when that differs from its normalised form — a legacy row that could
+// not be normalised), then the normalised form.
+func lookupEmail[T any](email string, get func(string) (*T, error)) (*T, error) {
+	exact := strings.TrimSpace(email)
+	norm := schemas.NormalizeEmail(email)
+	if exact != norm {
+		r, err := get(exact)
+		if err == nil {
+			return r, nil
+		}
+		if !IsNotFound(err) {
+			return nil, err
+		}
+	}
+	return get(norm)
+}
+
+// GetUserByEmail finds the account for an address regardless of letter case.
+func (g *identityGuard) GetUserByEmail(ctx context.Context, email string) (*schemas.User, error) {
+	return lookupEmail(email, func(e string) (*schemas.User, error) { return g.Provider.GetUserByEmail(ctx, e) })
+}
+
+// GetOTPByEmail finds an OTP regardless of the letter case of the address.
+func (g *identityGuard) GetOTPByEmail(ctx context.Context, emailAddress string) (*schemas.OTP, error) {
+	return lookupEmail(emailAddress, func(e string) (*schemas.OTP, error) { return g.Provider.GetOTPByEmail(ctx, e) })
+}
+
+// GetVerificationRequestByEmail finds a verification request regardless of
+// the letter case of the address.
+func (g *identityGuard) GetVerificationRequestByEmail(ctx context.Context, email string, identifier string) (*schemas.VerificationRequest, error) {
+	return lookupEmail(email, func(e string) (*schemas.VerificationRequest, error) {
+		return g.Provider.GetVerificationRequestByEmail(ctx, e, identifier)
+	})
+}
+
+// storedEmailForm is the form an OTP or verification request for email is
+// written under: normalised, unless the address as given is exactly what a
+// legacy (not normalisable) user row stores. Verification tokens carry the
+// stored user email as their subject and are checked against the request's
+// email byte-for-byte, so the two must agree.
+func (g *identityGuard) storedEmailForm(ctx context.Context, email string) string {
+	exact := strings.TrimSpace(email)
+	norm := schemas.NormalizeEmail(email)
+	if exact == norm {
+		return norm
+	}
+	if u, err := g.Provider.GetUserByEmail(ctx, exact); err == nil && u != nil && refs.StringValue(u.Email) == exact {
+		return exact
+	}
+	return norm
+}
+
+// UpsertOTP stores the OTP under the normalised address.
+func (g *identityGuard) UpsertOTP(ctx context.Context, otp *schemas.OTP) (*schemas.OTP, error) {
+	if otp.Email != "" {
+		otp.Email = g.storedEmailForm(ctx, otp.Email)
+	}
+	return g.Provider.UpsertOTP(ctx, otp)
+}
+
+// AddVerificationRequest stores the request under the normalised address.
+func (g *identityGuard) AddVerificationRequest(ctx context.Context, verificationRequest *schemas.VerificationRequest) (*schemas.VerificationRequest, error) {
+	if verificationRequest.Email != "" {
+		verificationRequest.Email = g.storedEmailForm(ctx, verificationRequest.Email)
+	}
+	return g.Provider.AddVerificationRequest(ctx, verificationRequest)
+}
