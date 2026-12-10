@@ -26,6 +26,11 @@ package http_handlers
 //   - InResponseTo: SP-initiated flows persist the AuthnRequest ID keyed by an
 //     opaque RelayState; the ACS binds the response to that pending request.
 //     IdP-initiated flow is disabled unless the connection opts in.
+//   - Browser binding (login CSRF): SP-initiated login sets the SSO state cookie
+//     to the RelayState and the ACS requires it back before consuming the
+//     pending request. An IdP-initiated response (connection opt-in) has no
+//     login start in this browser and so cannot be bound — enabling it accepts
+//     that the IdP alone decides which browser receives a session.
 //   - RelayState is an opaque, single-use handle into the shared store — never a
 //     raw redirect target. The final app redirect is validated against
 //     AllowedOrigins (mirror oauth_sso.go).
@@ -38,6 +43,7 @@ package http_handlers
 
 import (
 	"context"
+	"crypto/subtle"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -187,6 +193,10 @@ func (h *httpProvider) SAMLLoginHandler() gin.HandlerFunc {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "internal server error"})
 			return
 		}
+		// Bind the flow to this browser; the ACS requires it back. The ACS is a
+		// cross-site POST, which is why this cookie is SameSite=None when Secure
+		// (see cookie.BuildSSOStateCookie).
+		cookie.SetSSOState(c, relayState, h.Config.AppCookieSecure)
 
 		redirectURL, err := authnReq.Redirect(relayState, sp)
 		if err != nil {
@@ -328,11 +338,28 @@ func (h *httpProvider) SAMLACSHandler() gin.HandlerFunc {
 // final redirect is always a server-side value validated against AllowedOrigins.
 func (h *httpProvider) resolveSAMLResponseContext(c *gin.Context, sp *saml.ServiceProvider, slug string, log *zerolog.Logger) ([]string, string, string, bool) {
 	relayState := strings.TrimSpace(c.Request.PostForm.Get("RelayState"))
-	if relayState != "" {
+	if relayState != "" && subtle.ConstantTimeCompare([]byte(cookie.GetSSOState(c)), []byte(relayState)) != 1 {
+		// Not bound to this browser. If it names a pending SP-initiated request,
+		// another browser started it: refuse (login CSRF) WITHOUT consuming it,
+		// so a forged POST cannot burn the legitimate login. Otherwise it is not
+		// one of ours (an IdP may send its own RelayState on an unsolicited
+		// response) and falls through to the IdP-initiated rules below, which
+		// never accept a response solicited by a request of ours.
+		pending, err := h.MemoryStoreProvider.GetState(samlFlowPrefix + relayState)
+		if err != nil && !errors.Is(err, goredis.Nil) {
+			log.Debug().Err(err).Msg("failed to read saml flow state")
+		}
+		if strings.TrimSpace(pending) != "" {
+			metrics.RecordSecurityEvent("saml_relay_state_not_bound", slug)
+			h.samlFail(c, log, slug, "invalid_state", "login was not started in this browser")
+			return nil, "", "", false
+		}
+	} else if relayState != "" {
 		raw, err := h.MemoryStoreProvider.GetAndRemoveState(samlFlowPrefix + relayState)
 		if err != nil && !errors.Is(err, goredis.Nil) {
 			log.Debug().Err(err).Msg("failed to read saml flow state")
 		}
+		cookie.DeleteSSOState(c, h.Config.AppCookieSecure)
 		if strings.TrimSpace(raw) != "" {
 			var flow samlFlowState
 			if err := json.Unmarshal([]byte(raw), &flow); err != nil {

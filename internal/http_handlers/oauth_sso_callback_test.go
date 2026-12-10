@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/authorizerdev/authorizer/internal/config"
 	"github.com/authorizerdev/authorizer/internal/constants"
+	"github.com/authorizerdev/authorizer/internal/cookie"
 	"github.com/authorizerdev/authorizer/internal/memory_store"
 	"github.com/authorizerdev/authorizer/internal/storage"
 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
@@ -48,13 +50,47 @@ func newSSOCallbackProvider(store *ssoFakeStore) *httpProvider {
 	}
 }
 
+// callbackCtx builds a callback request from the browser that started the flow:
+// it carries the SSO binding cookie for the query's state, as SSOLoginHandler
+// would have set it. unboundCallbackCtx omits it.
 func callbackCtx(orgSlug, query string) (*gin.Context, *httptest.ResponseRecorder) {
+	c, rec := unboundCallbackCtx(orgSlug, query)
+	if q, err := url.ParseQuery(query); err == nil && q.Get("state") != "" {
+		c.Request.AddCookie(&http.Cookie{Name: cookie.SSOStateCookieName, Value: q.Get("state")})
+	}
+	return c, rec
+}
+
+func unboundCallbackCtx(orgSlug, query string) (*gin.Context, *httptest.ResponseRecorder) {
 	gin.SetMode(gin.TestMode)
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
 	c.Request = httptest.NewRequest(http.MethodGet, "/oauth/sso/"+orgSlug+"/callback?"+query, nil)
 	c.Params = gin.Params{{Key: "org_slug", Value: orgSlug}}
 	return c, rec
+}
+
+// Login CSRF: a callback from a browser that did not start the flow (no or a
+// different binding cookie) is refused BEFORE the state is consumed, so the
+// legitimate browser can still complete its login.
+func TestSSOCallback_UnboundBrowserRejectedWithoutConsumingState(t *testing.T) {
+	for name, cookieValue := range map[string]string{"missing cookie": "", "other flow's cookie": "s-other"} {
+		t.Run(name, func(t *testing.T) {
+			store := &ssoFakeStore{entries: map[string]string{ssoFlowPrefix + "s5": `{"org_slug":"acme"}`}}
+			h := newSSOCallbackProvider(store)
+			c, rec := unboundCallbackCtx("acme", "state=s5&code=abc")
+			if cookieValue != "" {
+				c.Request.AddCookie(&http.Cookie{Name: cookie.SSOStateCookieName, Value: cookieValue})
+			}
+			h.SSOCallbackHandler()(c)
+			assert.Equal(t, http.StatusBadRequest, rec.Code)
+			var body map[string]string
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+			assert.Equal(t, "invalid_state", body["error"])
+			assert.Empty(t, store.consumed, "an unbound callback must not consume the pending state")
+			assert.Contains(t, store.entries, ssoFlowPrefix+"s5")
+		})
+	}
 }
 
 // A missing state must be rejected (CSRF: no forged callback without our state).

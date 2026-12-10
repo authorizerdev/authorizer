@@ -7,7 +7,8 @@ package http_handlers
 //
 // SECURITY MODEL (design §4.4 / §5.2):
 //   - PKCE (S256), unguessable `state`, and `nonce` are sent to the upstream and
-//     verified on return. `state` is single-use (GetAndRemoveState) — CSRF/replay.
+//     verified on return. `state` is single-use (GetAndRemoveState) — CSRF/replay
+//     — and bound to the initiating browser by the SSO state cookie (login CSRF).
 //   - Mix-up defense (G3 / RFC 9207): the returned ID token's `iss` MUST equal the
 //     issuer the dispatching connection discovered (stored in the per-state flow);
 //     an `iss` query parameter, when present, must match too. A response bound to
@@ -27,6 +28,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -186,6 +188,8 @@ func (h *httpProvider) SSOLoginHandler() gin.HandlerFunc {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "internal server error"})
 			return
 		}
+		// Bind the flow to this browser; the callback requires it back.
+		cookie.SetSSOState(c, state, h.Config.AppCookieSecure)
 
 		scopes := strings.TrimSpace(conn.SSOScopes)
 		if scopes == "" {
@@ -232,6 +236,17 @@ func (h *httpProvider) SSOCallbackHandler() gin.HandlerFunc {
 			ssoFail(c, &log, "invalid_state", "missing or invalid state")
 			return
 		}
+		// Prove the browser finishing this flow is the one that started it (login
+		// CSRF, RFC 9700 §4.7) — the state alone only proves SOME browser did.
+		// Checked BEFORE the state is consumed, so a forged callback cannot burn
+		// a legitimate pending login; and a mismatch leaves this browser's own
+		// binding cookie in place for the same reason.
+		if subtle.ConstantTimeCompare([]byte(cookie.GetSSOState(c)), []byte(state)) != 1 {
+			metrics.RecordSecurityEvent("sso_state_not_bound", slug)
+			ssoFail(c, &log, "invalid_state", "login was not started in this browser")
+			return
+		}
+		cookie.DeleteSSOState(c, h.Config.AppCookieSecure)
 		// Single-use: atomically fetch and delete. A replayed callback finds nothing.
 		raw, err := h.MemoryStoreProvider.GetAndRemoveState(ssoFlowPrefix + state)
 		if err != nil && !errors.Is(err, goredis.Nil) {
