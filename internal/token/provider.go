@@ -96,6 +96,10 @@ type Provider interface {
 	SignJWTToken(jwtclaims jwt.MapClaims) (string, error)
 	// ValidateAccessToken validates access token
 	ValidateAccessToken(gc *gin.Context, accessToken string) (map[string]interface{}, error)
+	// ValidateUserInfoAccessToken validates an access token at the OIDC
+	// /userinfo endpoint: ValidateAccessToken's checks, but any client-bound
+	// audience is accepted, including a self-registered client's.
+	ValidateUserInfoAccessToken(gc *gin.Context, accessToken string) (map[string]interface{}, error)
 	// ValidateDelegatedAccessToken validates a stateless RFC 8693 delegated
 	// access token presented at Authorizer's own API. Weaker than
 	// ValidateAccessToken by exactly one property (no session lookup) and
