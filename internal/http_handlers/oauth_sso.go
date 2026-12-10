@@ -240,12 +240,12 @@ func (h *httpProvider) SSOCallbackHandler() gin.HandlerFunc {
 		// Checked BEFORE the state is consumed, so a forged callback cannot burn
 		// a legitimate pending login; and a mismatch leaves this browser's own
 		// binding cookie in place for the same reason.
-		if subtle.ConstantTimeCompare([]byte(cookie.GetSSOState(c)), []byte(state)) != 1 {
+		if subtle.ConstantTimeCompare([]byte(cookie.GetSSOState(c, state)), []byte(state)) != 1 {
 			metrics.RecordSecurityEvent("sso_state_not_bound", slug)
 			ssoFail(c, &log, "invalid_state", "login was not started in this browser")
 			return
 		}
-		cookie.DeleteSSOState(c, h.Config.AppCookieSecure)
+		cookie.DeleteSSOState(c, state, h.Config.AppCookieSecure)
 		// Single-use: atomically fetch and delete. A replayed callback finds nothing.
 		raw, err := h.MemoryStoreProvider.GetAndRemoveState(ssoFlowPrefix + state)
 		if err != nil && !errors.Is(err, goredis.Nil) {

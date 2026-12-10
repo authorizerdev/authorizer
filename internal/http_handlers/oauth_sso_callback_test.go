@@ -56,7 +56,7 @@ func newSSOCallbackProvider(store *ssoFakeStore) *httpProvider {
 func callbackCtx(orgSlug, query string) (*gin.Context, *httptest.ResponseRecorder) {
 	c, rec := unboundCallbackCtx(orgSlug, query)
 	if q, err := url.ParseQuery(query); err == nil && q.Get("state") != "" {
-		c.Request.AddCookie(&http.Cookie{Name: cookie.SSOStateCookieName, Value: q.Get("state")})
+		c.Request.AddCookie(&http.Cookie{Name: cookie.SSOStateCookieName(q.Get("state")), Value: q.Get("state")})
 	}
 	return c, rec
 }
@@ -74,13 +74,18 @@ func unboundCallbackCtx(orgSlug, query string) (*gin.Context, *httptest.Response
 // different binding cookie) is refused BEFORE the state is consumed, so the
 // legitimate browser can still complete its login.
 func TestSSOCallback_UnboundBrowserRejectedWithoutConsumingState(t *testing.T) {
-	for name, cookieValue := range map[string]string{"missing cookie": "", "other flow's cookie": "s-other"} {
+	for name, bad := range map[string]*http.Cookie{
+		"missing cookie":                    nil,
+		"other flow's cookie":               {Name: cookie.SSOStateCookieName("s-other"), Value: "s-other"},
+		"this flow's name, other value":     {Name: cookie.SSOStateCookieName("s5"), Value: "s-other"},
+		"other flow's value under its name": {Name: cookie.SSOStateCookieName("s-other"), Value: "s5"},
+	} {
 		t.Run(name, func(t *testing.T) {
 			store := &ssoFakeStore{entries: map[string]string{ssoFlowPrefix + "s5": `{"org_slug":"acme"}`}}
 			h := newSSOCallbackProvider(store)
 			c, rec := unboundCallbackCtx("acme", "state=s5&code=abc")
-			if cookieValue != "" {
-				c.Request.AddCookie(&http.Cookie{Name: cookie.SSOStateCookieName, Value: cookieValue})
+			if bad != nil {
+				c.Request.AddCookie(bad)
 			}
 			h.SSOCallbackHandler()(c)
 			assert.Equal(t, http.StatusBadRequest, rec.Code)

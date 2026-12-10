@@ -19,8 +19,10 @@ import (
 // (login CSRF, RFC 9700 §4.7). A mismatch is refused without consuming the
 // pending flow, so the legitimate browser can still finish.
 
-func ssoStateCookie(value string) string {
-	return cookie.SSOStateCookieName + "=" + value
+// ssoStateCookie is the binding cookie for the flow keyed by state, carrying
+// value (normally the state itself).
+func ssoStateCookie(state, value string) string {
+	return cookie.SSOStateCookieName(state) + "=" + value
 }
 
 func TestOrgSSOOIDCCallbackRequiresInitiatingBrowser(t *testing.T) {
@@ -33,13 +35,14 @@ func TestOrgSSOOIDCCallbackRequiresInitiatingBrowser(t *testing.T) {
 	idp.setPrincipal("oidc-binding-"+uuid.NewString(), "binding_"+uuid.NewString()[:8]+"@tenant-o.example")
 
 	state, lw := oidcLoginStart(t, r, idp, slug)
-	require.Equal(t, state, setCookieValue(lw, cookie.SSOStateCookieName), "login start binds the flow to this browser")
-	assert.NotContains(t, setCookieHeader(lw, cookie.SSOStateCookieName), "SameSite", "plain http: browser-default SameSite")
+	require.Equal(t, state, setCookieValue(lw, cookie.SSOStateCookieName(state)), "login start binds the flow to this browser")
+	assert.NotContains(t, setCookieHeader(lw, cookie.SSOStateCookieName(state)), "SameSite", "plain http: browser-default SameSite")
 
 	for name, cookieHeader := range map[string]string{
 		"another browser (no cookie)":    "",
-		"another flow's binding cookie":  ssoStateCookie("some-other-state"),
-		"empty binding cookie":           ssoStateCookie(""),
+		"another flow's binding cookie":  ssoStateCookie("some-other-state", "some-other-state"),
+		"wrong value under this name":    ssoStateCookie(state, "some-other-state"),
+		"empty binding cookie":           ssoStateCookie(state, ""),
 		"cookie of a different instance": "authorizer-oauth-state=" + state,
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -55,11 +58,11 @@ func TestOrgSSOOIDCCallbackRequiresInitiatingBrowser(t *testing.T) {
 	w := oidcCallback(r, slug, state, browserCookies(lw))
 	require.Equal(t, http.StatusFound, w.Code, w.Body.String())
 	assert.NotEmpty(t, appSessionCookie(w))
-	assert.Empty(t, setCookieValue(w, cookie.SSOStateCookieName))
-	assert.Contains(t, setCookieHeader(w, cookie.SSOStateCookieName), "Max-Age=0")
+	assert.Empty(t, setCookieValue(w, cookie.SSOStateCookieName(state)))
+	assert.Contains(t, setCookieHeader(w, cookie.SSOStateCookieName(state)), "Max-Age=0")
 
 	// Replay of the spent state, even with the binding cookie re-supplied.
-	w = oidcCallback(r, slug, state, ssoStateCookie(state))
+	w = oidcCallback(r, slug, state, ssoStateCookie(state, state))
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 	assert.Empty(t, appSessionCookie(w))
 }
@@ -72,14 +75,15 @@ func TestOrgSSOSAMLACSRequiresInitiatingBrowser(t *testing.T) {
 	email := "binding_" + uuid.NewString()[:8] + "@tenant-a.example"
 
 	relayState, requestID, lw := samlLoginStart(t, r, slug)
-	require.Equal(t, relayState, setCookieValue(lw, cookie.SSOStateCookieName))
+	require.Equal(t, relayState, setCookieValue(lw, cookie.SSOStateCookieName(relayState)))
 	form := url.Values{}
 	form.Set("SAMLResponse", idp.signedResponse(t, issuer, slug, sub, email, requestID))
 	form.Set("RelayState", relayState)
 
 	for name, cookieHeader := range map[string]string{
 		"another browser (no cookie)":   "",
-		"another flow's binding cookie": ssoStateCookie("some-other-relay-state"),
+		"another flow's binding cookie": ssoStateCookie("some-other-relay-state", "some-other-relay-state"),
+		"wrong value under this name":   ssoStateCookie(relayState, "some-other-relay-state"),
 	} {
 		t.Run(name, func(t *testing.T) {
 			w := postSAMLACS(r, slug, form, cookieHeader)
@@ -92,11 +96,11 @@ func TestOrgSSOSAMLACSRequiresInitiatingBrowser(t *testing.T) {
 	w := postSAMLACS(r, slug, form, browserCookies(lw))
 	require.Equal(t, http.StatusFound, w.Code, w.Body.String())
 	assert.NotEmpty(t, appSessionCookie(w))
-	assert.Contains(t, setCookieHeader(w, cookie.SSOStateCookieName), "Max-Age=0")
+	assert.Contains(t, setCookieHeader(w, cookie.SSOStateCookieName(relayState)), "Max-Age=0")
 
 	// Replay: the pending request is spent; the response then counts as
 	// IdP-initiated, which this connection does not allow.
-	w = postSAMLACS(r, slug, form, ssoStateCookie(relayState))
+	w = postSAMLACS(r, slug, form, ssoStateCookie(relayState, relayState))
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 	assert.Empty(t, appSessionCookie(w))
 }
@@ -111,12 +115,12 @@ func TestOrgSSOBindingCookieSecureIsSameSiteNone(t *testing.T) {
 	r := orgSSORouter(ts)
 
 	_, samlSlug, _, _ := orgWithSAML(t, ts, false)
-	_, _, lw := samlLoginStart(t, r, samlSlug)
+	relayState, _, lw := samlLoginStart(t, r, samlSlug)
 	idp := newMockOIDCIdP(t)
 	_, oidcSlug := orgWithOIDC(t, ts, idp)
-	_, ow := oidcLoginStart(t, r, idp, oidcSlug)
+	state, ow := oidcLoginStart(t, r, idp, oidcSlug)
 
-	for _, h := range []string{setCookieHeader(lw, cookie.SSOStateCookieName), setCookieHeader(ow, cookie.SSOStateCookieName)} {
+	for _, h := range []string{setCookieHeader(lw, cookie.SSOStateCookieName(relayState)), setCookieHeader(ow, cookie.SSOStateCookieName(state))} {
 		require.NotEmpty(t, h)
 		assert.Contains(t, h, "SameSite=None")
 		assert.Contains(t, h, "Secure")

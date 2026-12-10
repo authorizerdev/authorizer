@@ -339,7 +339,7 @@ func (h *httpProvider) SAMLACSHandler() gin.HandlerFunc {
 // final redirect is always a server-side value validated against AllowedOrigins.
 func (h *httpProvider) resolveSAMLResponseContext(c *gin.Context, sp *saml.ServiceProvider, slug string, log *zerolog.Logger) ([]string, string, string, bool) {
 	relayState := strings.TrimSpace(c.Request.PostForm.Get("RelayState"))
-	if relayState != "" && subtle.ConstantTimeCompare([]byte(cookie.GetSSOState(c)), []byte(relayState)) != 1 {
+	if relayState != "" && subtle.ConstantTimeCompare([]byte(cookie.GetSSOState(c, relayState)), []byte(relayState)) != 1 {
 		// Not bound to this browser. If it names a pending SP-initiated request,
 		// another browser started it: refuse (login CSRF) WITHOUT consuming it,
 		// so a forged POST cannot burn the legitimate login. Otherwise it is not
@@ -360,7 +360,7 @@ func (h *httpProvider) resolveSAMLResponseContext(c *gin.Context, sp *saml.Servi
 		if err != nil && !errors.Is(err, goredis.Nil) {
 			log.Debug().Err(err).Msg("failed to read saml flow state")
 		}
-		cookie.DeleteSSOState(c, h.Config.AppCookieSecure)
+		cookie.DeleteSSOState(c, relayState, h.Config.AppCookieSecure)
 		if strings.TrimSpace(raw) != "" {
 			var flow samlFlowState
 			if err := json.Unmarshal([]byte(raw), &flow); err != nil {

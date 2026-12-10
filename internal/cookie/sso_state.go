@@ -1,21 +1,41 @@
 package cookie
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 )
 
-// SSOStateCookieName is the cookie binding an in-flight org SSO login (OIDC
-// broker `state`, or SAML SP-initiated RelayState) to the browser that started
-// it. Separate from the social-login state cookie so the two flows cannot
-// overwrite each other's binding.
-const SSOStateCookieName = "authorizer-sso-state"
+// SSOStateCookiePrefix names the cookies binding in-flight org SSO logins
+// (OIDC broker `state`, or SAML SP-initiated RelayState) to the browser that
+// started them. Separate from the social-login state cookie so the two flows
+// cannot overwrite each other's binding.
+//
+// There is one cookie per flow, named by SSOStateCookieName(state), so two
+// logins started in parallel tabs of the same browser each keep their own
+// binding instead of the second overwriting the first.
+const SSOStateCookiePrefix = "authorizer-sso-state-"
 
 // ssoStateCookieMaxAge bounds how long a half-finished SSO login stays
 // resumable; it comfortably outlives the server-side flow entry.
 const ssoStateCookieMaxAge = 15 * 60
+
+// maxSSOStateCookies caps how many per-flow binding cookies a browser holds at
+// once. Abandoned logins leave their cookie behind until it expires; without
+// a cap, repeated starts would grow the Cookie header without bound.
+const maxSSOStateCookies = 5
+
+// SSOStateCookieName is the binding cookie name for the flow keyed by state:
+// the prefix plus a short hash of the state, which keeps the name short and
+// within cookie-name characters whatever the state looks like.
+func SSOStateCookieName(state string) string {
+	sum := sha256.Sum256([]byte(state))
+	return SSOStateCookiePrefix + hex.EncodeToString(sum[:8])
+}
 
 // SetSSOState binds an in-flight org SSO login to the browser that started it.
 //
@@ -28,8 +48,23 @@ const ssoStateCookieMaxAge = 15 * 60
 // SetOAuthState for social login.
 //
 // See BuildSSOStateCookie for why SameSite differs from the session cookie.
+//
+// At most maxSSOStateCookies bindings are kept: when the browser already holds
+// that many, the oldest are cleared (browsers send cookies of the same path
+// oldest first), which only abandons those logins.
 func SetSSOState(gc *gin.Context, value string, appCookieSecure bool) {
 	c := BuildSSOStateCookie(value, appCookieSecure)
+	existing := []string{}
+	if gc.Request != nil {
+		for _, rc := range gc.Request.Cookies() {
+			if strings.HasPrefix(rc.Name, SSOStateCookiePrefix) && rc.Name != c.Name {
+				existing = append(existing, rc.Name)
+			}
+		}
+	}
+	for i := 0; i < len(existing)-(maxSSOStateCookies-1); i++ {
+		expireSSOStateCookie(gc, existing[i], appCookieSecure)
+	}
 	gc.SetSameSite(c.SameSite)
 	gc.SetCookie(c.Name, c.Value, c.MaxAge, c.Path, c.Domain, c.Secure, c.HttpOnly)
 }
@@ -64,7 +99,7 @@ func BuildSSOStateCookie(value string, appCookieSecure bool) *http.Cookie {
 		sameSite = http.SameSiteNoneMode
 	}
 	return &http.Cookie{
-		Name:     SSOStateCookieName,
+		Name:     SSOStateCookieName(value),
 		Value:    value,
 		MaxAge:   ssoStateCookieMaxAge,
 		Path:     "/",
@@ -74,10 +109,11 @@ func BuildSSOStateCookie(value string, appCookieSecure bool) *http.Cookie {
 	}
 }
 
-// GetSSOState reads the SSO binding cookie off the request ("" when absent).
-// Unescaped for the same reason as GetOAuthState: gin escapes on write.
-func GetSSOState(gc *gin.Context) string {
-	c, err := gc.Request.Cookie(SSOStateCookieName)
+// GetSSOState reads the binding cookie of the flow keyed by state off the
+// request ("" when absent). Unescaped for the same reason as GetOAuthState:
+// gin escapes on write. Callers still compare the value with state.
+func GetSSOState(gc *gin.Context, state string) string {
+	c, err := gc.Request.Cookie(SSOStateCookieName(state))
 	if err != nil {
 		return ""
 	}
@@ -88,11 +124,15 @@ func GetSSOState(gc *gin.Context) string {
 	return decoded
 }
 
-// DeleteSSOState clears the binding once its flow has been consumed, so the
-// same browser cannot replay it.
-func DeleteSSOState(gc *gin.Context, appCookieSecure bool) {
+// DeleteSSOState clears the binding of the flow keyed by state once that flow
+// has been consumed, so the same browser cannot replay it. Other flows'
+// bindings are left alone.
+func DeleteSSOState(gc *gin.Context, state string, appCookieSecure bool) {
+	expireSSOStateCookie(gc, SSOStateCookieName(state), appCookieSecure)
+}
+
+func expireSSOStateCookie(gc *gin.Context, name string, appCookieSecure bool) {
 	c := BuildSSOStateCookie("", appCookieSecure)
-	c.MaxAge = -1
 	gc.SetSameSite(c.SameSite)
-	gc.SetCookie(c.Name, c.Value, c.MaxAge, c.Path, c.Domain, c.Secure, c.HttpOnly)
+	gc.SetCookie(name, "", -1, c.Path, c.Domain, c.Secure, c.HttpOnly)
 }
