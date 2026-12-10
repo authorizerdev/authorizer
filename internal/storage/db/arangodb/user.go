@@ -20,6 +20,13 @@ func (p *provider) AddUser(ctx context.Context, user *schemas.User) (*schemas.Us
 		user.ID = uuid.New().String()
 		user.Key = user.ID
 	}
+	if user.Key == "" {
+		// A caller-supplied id becomes the document key, as a generated one
+		// does, instead of being replaced by a random key. The storage layer
+		// claims the user's email and phone under this id before the insert
+		// (see storage/user_identity.go), so the stored id must match it.
+		user.Key = user.ID[strings.LastIndex(user.ID, "/")+1:]
+	}
 
 	if user.Roles == "" {
 		user.Roles = strings.Join(p.config.DefaultRoles, ",")

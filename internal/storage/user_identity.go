@@ -41,8 +41,11 @@ import (
 // under a reserved user_id, with a deterministic UUIDv5 primary key derived
 // from the claimed value. No new table, so no schema change on any backend.
 //
-// A claim row: user_id = identityClaimNamespace, key_name = "<kind>:<value>",
-// token = the owning user's id, expires_at = far future (never reaped).
+// A claim row: id = UUIDv5 of "<kind>:<value>", user_id =
+// identityClaimNamespace + that id (one claim per user_id, so the user_id
+// index lookup is a point read on every backend rather than a scan of one
+// shared partition), key_name = "<kind>:<value>", token = the owning user's
+// id, expires_at = far future (never reaped).
 //
 // The claim is released when the owner is deleted or changes the identifier,
 // and when the write it guarded fails. A claim left behind by a crash between
@@ -51,10 +54,11 @@ import (
 // are still found by the ordinary lookup every write also performs, and a
 // concurrent race needs two writers, both of which go through a claim.
 const (
-	// identityClaimNamespace is the reserved session-token user_id for claim
-	// rows. It contains no ":" so DeleteSessionTokensByNamespace (prefix
-	// "<ns>:") cannot match it, and DeleteAllSessionTokensByUserID matches only
-	// an exact user id or a ":<userId>" suffix — neither can hit it.
+	// identityClaimNamespace prefixes the session-token user_id of claim rows
+	// (claimUserID). The result contains no ":" so DeleteSessionTokensByNamespace
+	// (prefix "<ns>:") cannot match it, and DeleteAllSessionTokensByUserID
+	// matches only an exact user id or a ":<userId>" suffix — neither can hit
+	// it.
 	identityClaimNamespace = "__authorizer_identity__"
 
 	identityKindEmail = "email"
@@ -133,6 +137,11 @@ func claimRowID(key string) string {
 	return uuid.NewSHA1(identityClaimIDNamespace, []byte(key)).String()
 }
 
+// claimUserID is the session-token user_id a claim on key is stored under.
+func claimUserID(key string) string {
+	return identityClaimNamespace + claimRowID(key)
+}
+
 func trimmedPtr(p *string) string { return strings.TrimSpace(refs.StringValue(p)) }
 
 // userIdentifiers returns the identifiers a user row holds, normalised.
@@ -165,7 +174,7 @@ func (g *identityGuard) claim(ctx context.Context, id identifier, ownerID string
 		now := time.Now().Unix()
 		row := &schemas.SessionToken{
 			ID:        claimRowID(key),
-			UserID:    identityClaimNamespace,
+			UserID:    claimUserID(key),
 			KeyName:   key,
 			Token:     ownerID,
 			ExpiresAt: identityClaimExpiresAt,
@@ -180,7 +189,7 @@ func (g *identityGuard) claim(ctx context.Context, id identifier, ownerID string
 		lastErr = err
 		// Not inserted: either held already, or the insert failed. The row
 		// itself tells which.
-		existing, gerr := g.Provider.GetSessionTokenByUserIDAndKey(ctx, identityClaimNamespace, key)
+		existing, gerr := g.Provider.GetSessionTokenByUserIDAndKey(ctx, claimUserID(key), key)
 		if gerr != nil {
 			if IsNotFound(gerr) {
 				continue // released meanwhile, or the insert failed: retry
@@ -245,7 +254,7 @@ func (g *identityGuard) claimState(ctx context.Context, id identifier, row *sche
 			return claimHeld, ctx.Err()
 		case <-time.After(holderPoll):
 		}
-		cur, err := g.Provider.GetSessionTokenByUserIDAndKey(ctx, identityClaimNamespace, id.key())
+		cur, err := g.Provider.GetSessionTokenByUserIDAndKey(ctx, claimUserID(id.key()), id.key())
 		if err != nil {
 			if IsNotFound(err) {
 				return claimGone, nil
@@ -261,11 +270,11 @@ func (g *identityGuard) claimState(ctx context.Context, id identifier, row *sche
 // removeClaimIfUnchanged deletes a stale claim, re-reading it first so a claim
 // that was meanwhile replaced by a fresh one is left alone.
 func (g *identityGuard) removeClaimIfUnchanged(ctx context.Context, stale *schemas.SessionToken) {
-	cur, err := g.Provider.GetSessionTokenByUserIDAndKey(ctx, identityClaimNamespace, stale.KeyName)
+	cur, err := g.Provider.GetSessionTokenByUserIDAndKey(ctx, stale.UserID, stale.KeyName)
 	if err != nil || cur.Token != stale.Token || cur.CreatedAt != stale.CreatedAt {
 		return
 	}
-	if _, err := g.Provider.DeleteSessionTokenByUserIDAndKey(ctx, identityClaimNamespace, stale.KeyName); err != nil {
+	if _, err := g.Provider.DeleteSessionTokenByUserIDAndKey(ctx, stale.UserID, stale.KeyName); err != nil {
 		g.log.Debug().Err(err).Msg("identity guard: could not remove a stale identifier claim")
 	}
 }
@@ -273,7 +282,7 @@ func (g *identityGuard) removeClaimIfUnchanged(ctx context.Context, stale *schem
 // release drops ownerID's claim on id. Best effort: a claim left behind is
 // reclaimed by the next writer once stale.
 func (g *identityGuard) release(ctx context.Context, id identifier, ownerID string) {
-	row, err := g.Provider.GetSessionTokenByUserIDAndKey(ctx, identityClaimNamespace, id.key())
+	row, err := g.Provider.GetSessionTokenByUserIDAndKey(ctx, claimUserID(id.key()), id.key())
 	if err != nil {
 		if !IsNotFound(err) {
 			g.log.Warn().Err(err).Str("user_id", ownerID).Str("kind", id.kind).Msg("identity guard: could not read identifier claim to release it")
@@ -283,7 +292,7 @@ func (g *identityGuard) release(ctx context.Context, id identifier, ownerID stri
 	if !ownerMatches(row.Token, ownerID) {
 		return
 	}
-	if _, err := g.Provider.DeleteSessionTokenByUserIDAndKey(ctx, identityClaimNamespace, id.key()); err != nil {
+	if _, err := g.Provider.DeleteSessionTokenByUserIDAndKey(ctx, claimUserID(id.key()), id.key()); err != nil {
 		g.log.Warn().Err(err).Str("user_id", ownerID).Str("kind", id.kind).Msg("identity guard: could not release identifier claim")
 	}
 }
@@ -342,10 +351,9 @@ func normalizeUserInPlace(u *schemas.User) {
 func (g *identityGuard) AddUser(ctx context.Context, user *schemas.User) (*schemas.User, error) {
 	normalizeUserInPlace(user)
 	if user.ID == "" {
-		// The claim needs the owner's id before the insert. Key mirrors it,
-		// as the backends do themselves when they generate the id.
+		// The claim needs the owner's id before the insert. Every backend
+		// stores a caller-supplied id as is (ArangoDB as the document key).
 		user.ID = uuid.New().String()
-		user.Key = user.ID
 	}
 	ownerID := user.ID
 	ids := userIdentifiers(user)

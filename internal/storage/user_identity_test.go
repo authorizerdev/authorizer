@@ -267,7 +267,7 @@ func TestUserIdentifierLifecycle(t *testing.T) {
 				// A claim with no user behind it, as a crash between claim and
 				// insert would leave.
 				key := identityKindEmail + ":" + email
-				orphan := &schemas.SessionToken{ID: claimRowID(key), UserID: identityClaimNamespace, KeyName: key,
+				orphan := &schemas.SessionToken{ID: claimRowID(key), UserID: claimUserID(key), KeyName: key,
 					Token: uuid.NewString(), ExpiresAt: identityClaimExpiresAt,
 					CreatedAt: time.Now().Add(-2 * staleClaimAge).Unix(), UpdatedAt: time.Now().Unix()}
 				orphan.Key = orphan.ID
@@ -287,13 +287,13 @@ func TestUserIdentifierLifecycle(t *testing.T) {
 				email := uniqueLocal("inflight") + "@example.com"
 				key := identityKindEmail + ":" + email
 				now := time.Now().Unix()
-				inflight := &schemas.SessionToken{ID: claimRowID(key), UserID: identityClaimNamespace, KeyName: key,
+				inflight := &schemas.SessionToken{ID: claimRowID(key), UserID: claimUserID(key), KeyName: key,
 					Token: uuid.NewString(), ExpiresAt: identityClaimExpiresAt, CreatedAt: now, UpdatedAt: now}
 				inflight.Key = inflight.ID
 				claimed, err := p.ClaimSessionToken(ctx, inflight)
 				require.NoError(t, err)
 				require.True(t, claimed)
-				t.Cleanup(func() { _, _ = p.DeleteSessionTokenByUserIDAndKey(ctx, identityClaimNamespace, key) })
+				t.Cleanup(func() { _, _ = p.DeleteSessionTokenByUserIDAndKey(ctx, claimUserID(key), key) })
 
 				dup, err := p.AddUser(ctx, newTestUser(refs.NewStringRef(email), nil))
 				if err == nil {
