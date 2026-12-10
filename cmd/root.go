@@ -137,9 +137,9 @@ func init() {
 	// listener which defaults to 8081 (and with the HTTP listener on 8080).
 	f.IntVar(&rootArgs.config.GRPCPort, "grpc-port", 9091, "Port the gRPC server listens on")
 	f.BoolVar(&rootArgs.config.EnableGRPCReflection, "enable-grpc-reflection", true, "Enable the gRPC server-reflection service")
-	f.StringVar(&rootArgs.config.GRPCTLSCert, "grpc-tls-cert", "", "Path to the TLS certificate for the gRPC server")
-	f.StringVar(&rootArgs.config.GRPCTLSKey, "grpc-tls-key", "", "Path to the TLS private key for the gRPC server")
-	f.BoolVar(&rootArgs.config.GRPCInsecure, "grpc-insecure", false, "Allow the gRPC server to run without TLS (dev only)")
+	f.StringVar(&rootArgs.config.GRPCTLSCert, "grpc-tls-cert", "", "Path to the PEM TLS certificate for the gRPC listener (requires --grpc-tls-key; when both are set the listener serves TLS only)")
+	f.StringVar(&rootArgs.config.GRPCTLSKey, "grpc-tls-key", "", "Path to the PEM TLS private key for the gRPC listener (requires --grpc-tls-cert)")
+	f.BoolVar(&rootArgs.config.GRPCInsecure, "grpc-insecure", false, "Acknowledge a cleartext gRPC listener when no TLS certificate/key is set, silencing the startup warning (dev only, or TLS terminated in front of the port)")
 
 	// MCP transport. Served at POST /mcp on the main HTTP listener (not its own
 	// port): it is plain HTTP that must be publicly reachable on the same origin

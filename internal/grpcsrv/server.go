@@ -6,16 +6,21 @@ package grpcsrv
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net"
+	"strings"
 
 	"github.com/rs/zerolog"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/health"
 	healthv1 "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/reflection"
 
 	"github.com/authorizerdev/authorizer/internal/config"
 	"github.com/authorizerdev/authorizer/internal/grpcsrv/handlers"
+	"github.com/authorizerdev/authorizer/internal/grpcsrv/inprocess"
 	"github.com/authorizerdev/authorizer/internal/grpcsrv/interceptors"
 	"github.com/authorizerdev/authorizer/internal/service"
 	"github.com/authorizerdev/authorizer/internal/token"
@@ -50,6 +55,8 @@ type Server struct {
 	addr   string
 	srv    *grpc.Server
 	health *health.Server
+	// tls is true when the network listener requires TLS.
+	tls bool
 }
 
 // New constructs a configured gRPC server. The server is not yet listening;
@@ -60,7 +67,19 @@ func New(addr string, deps *Dependencies) (*Server, error) {
 		return nil, err
 	}
 
-	srv := grpc.NewServer(
+	tlsCreds, err := serverTLS(deps.Config)
+	if err != nil {
+		return nil, err
+	}
+	var opts []grpc.ServerOption
+	if tlsCreds != nil {
+		// Network connections must complete a TLS handshake; the in-process
+		// REST gateway and MCP bridge (bufconn) skip it, since their bytes
+		// never leave the process. See inprocess.ServerCredentials.
+		opts = append(opts, grpc.Creds(inprocess.ServerCredentials(tlsCreds)))
+	}
+
+	srv := grpc.NewServer(append(opts,
 		grpc.ChainUnaryInterceptor(
 			interceptors.Recovery(deps.Log),
 			interceptors.Logging(deps.Log),
@@ -74,7 +93,7 @@ func New(addr string, deps *Dependencies) (*Server, error) {
 			// last — see interceptors.ErrorMap docs.
 			interceptors.ErrorMap(deps.Log),
 		),
-	)
+	)...)
 
 	// Register the single AuthorizerService. AuthorizerHandler embeds
 	// UnimplementedAuthorizerServiceServer, so any RPC whose method has
@@ -107,7 +126,28 @@ func New(addr string, deps *Dependencies) (*Server, error) {
 		addr:   addr,
 		srv:    srv,
 		health: hs,
+		tls:    tlsCreds != nil,
 	}, nil
+}
+
+// serverTLS loads the gRPC listener's TLS credentials from --grpc-tls-cert and
+// --grpc-tls-key. It returns nil credentials when neither is set (cleartext;
+// Run warns unless --grpc-insecure), and an error when only one is set or the
+// files cannot be loaded, so a TLS configuration mistake stops startup instead
+// of silently serving cleartext.
+func serverTLS(cfg *config.Config) (credentials.TransportCredentials, error) {
+	cert, key := strings.TrimSpace(cfg.GRPCTLSCert), strings.TrimSpace(cfg.GRPCTLSKey)
+	switch {
+	case cert == "" && key == "":
+		return nil, nil
+	case cert == "" || key == "":
+		return nil, errors.New("--grpc-tls-cert and --grpc-tls-key must be set together")
+	}
+	creds, err := credentials.NewServerTLSFromFile(cert, key)
+	if err != nil {
+		return nil, fmt.Errorf("load gRPC TLS certificate/key: %w", err)
+	}
+	return creds, nil
 }
 
 // GRPCServer exposes the underlying *grpc.Server. Used by the in-process
@@ -122,7 +162,15 @@ func (s *Server) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	s.deps.Log.Info().Str("addr", s.addr).Msg("Starting gRPC server")
+	switch {
+	case s.tls:
+		s.deps.Log.Info().Str("addr", s.addr).Bool("tls", true).Msg("Starting gRPC server")
+	case s.deps.Config.GRPCInsecure:
+		s.deps.Log.Info().Str("addr", s.addr).Bool("tls", false).Msg("Starting gRPC server (cleartext, --grpc-insecure)")
+	default:
+		s.deps.Log.Info().Str("addr", s.addr).Bool("tls", false).Msg("Starting gRPC server")
+		s.deps.Log.Warn().Str("addr", s.addr).Msg("gRPC listener is serving CLEARTEXT: credentials, tokens and the admin secret sent to it are readable on the network. Set --grpc-tls-cert and --grpc-tls-key to serve TLS, or --grpc-insecure to acknowledge cleartext (local dev, or TLS terminated in front of this port)")
+	}
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- s.srv.Serve(lis) }()
