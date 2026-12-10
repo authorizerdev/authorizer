@@ -567,6 +567,15 @@ func (p *errorBoundary) GetFederatedIdentity(ctx context.Context, orgID string, 
 	return r0, wrapErr(err)
 }
 
+func (p *errorBoundary) ListFederatedIdentitiesByUserID(ctx context.Context, userID string) ([]*schemas.FederatedIdentity, error) {
+	r0, err := p.next.ListFederatedIdentitiesByUserID(ctx, userID)
+	return r0, wrapErr(err)
+}
+
+func (p *errorBoundary) DeleteFederatedIdentity(ctx context.Context, identity *schemas.FederatedIdentity) error {
+	return wrapErr(p.next.DeleteFederatedIdentity(ctx, identity))
+}
+
 func (p *errorBoundary) AddScimEndpoint(ctx context.Context, endpoint *schemas.ScimEndpoint) (*schemas.ScimEndpoint, error) {
 	r0, err := p.next.AddScimEndpoint(ctx, endpoint)
 	return r0, wrapErr(err)

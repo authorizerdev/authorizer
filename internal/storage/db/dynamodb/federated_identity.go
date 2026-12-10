@@ -55,3 +55,29 @@ func (p *provider) GetFederatedIdentity(ctx context.Context, orgID, issuer, subj
 	}
 	return &identity, nil
 }
+
+// ListFederatedIdentitiesByUserID returns every federated identity mapped to
+// userID (served by the user_id GSI).
+func (p *provider) ListFederatedIdentitiesByUserID(ctx context.Context, userID string) ([]*schemas.FederatedIdentity, error) {
+	items, err := p.queryEq(ctx, schemas.Collections.FederatedIdentity, "user_id", "user_id", userID, nil)
+	if err != nil {
+		return nil, err
+	}
+	var identities []*schemas.FederatedIdentity
+	for _, it := range items {
+		var identity schemas.FederatedIdentity
+		if err := unmarshalItem(it, &identity); err != nil {
+			return nil, err
+		}
+		identities = append(identities, &identity)
+	}
+	return identities, nil
+}
+
+// DeleteFederatedIdentity removes a federated identity.
+func (p *provider) DeleteFederatedIdentity(ctx context.Context, identity *schemas.FederatedIdentity) error {
+	if identity == nil {
+		return nil
+	}
+	return p.deleteItemByHash(ctx, schemas.Collections.FederatedIdentity, "id", identity.ID)
+}

@@ -67,3 +67,38 @@ func (p *provider) GetFederatedIdentity(ctx context.Context, orgID, issuer, subj
 	}
 	return identity, nil
 }
+
+// ListFederatedIdentitiesByUserID returns every federated identity mapped to userID.
+func (p *provider) ListFederatedIdentitiesByUserID(ctx context.Context, userID string) ([]*schemas.FederatedIdentity, error) {
+	var identities []*schemas.FederatedIdentity
+	query := fmt.Sprintf(`SELECT %s FROM %s.%s WHERE user_id=$user_id`, federatedIdentityColumns, p.scopeName, schemas.Collections.FederatedIdentity)
+	queryResult, err := p.db.Query(query, &gocb.QueryOptions{
+		Context:         ctx,
+		ScanConsistency: gocb.QueryScanConsistencyRequestPlus,
+		NamedParameters: map[string]interface{}{"user_id": userID},
+	})
+	if err != nil {
+		return nil, err
+	}
+	for queryResult.Next() {
+		var raw json.RawMessage
+		if err := queryResult.Row(&raw); err != nil {
+			return nil, err
+		}
+		identity := &schemas.FederatedIdentity{}
+		if err := decodeDocument(raw, identity); err != nil {
+			return nil, err
+		}
+		identities = append(identities, identity)
+	}
+	if err := queryResult.Err(); err != nil {
+		return nil, err
+	}
+	return identities, nil
+}
+
+// DeleteFederatedIdentity removes a federated identity.
+func (p *provider) DeleteFederatedIdentity(ctx context.Context, identity *schemas.FederatedIdentity) error {
+	_, err := p.db.Collection(schemas.Collections.FederatedIdentity).Remove(identity.ID, &gocb.RemoveOptions{Context: ctx})
+	return err
+}

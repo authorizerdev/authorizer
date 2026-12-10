@@ -57,7 +57,6 @@ import (
 	"github.com/authorizerdev/authorizer/internal/parsers"
 	"github.com/authorizerdev/authorizer/internal/refs"
 	"github.com/authorizerdev/authorizer/internal/service"
-	"github.com/authorizerdev/authorizer/internal/storage"
 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
 	"github.com/authorizerdev/authorizer/internal/token"
 	"github.com/authorizerdev/authorizer/internal/utils"
@@ -732,29 +731,21 @@ func (h *httpProvider) jitProvisionFederatedUser(ctx context.Context, orgID, iss
 }
 
 // emailDomainVerifiedByOrg reports whether email's domain is one of orgID's
-// verified domains. The domain goes through the same canonical normalizer as
-// domain verification (lowercase, punycode), and the match is EXACT: a
-// verified "corp.example" does not cover "eu.corp.example" — each subdomain an
-// org wants its IdP to vouch for must be verified on its own. Only verified
-// rows exist in storage (a pending challenge lives in the memory store), so a
-// claimed-but-unproven domain never matches. Any lookup failure reports false,
-// which leaves the account unverified rather than blocking the login.
+// verified domains, by the exact-domain rule in service.EmailDomainVerifiedOrg:
+// a verified "corp.example" does not cover "eu.corp.example" — each subdomain an
+// org wants its IdP to vouch for must be verified on its own, and a pending
+// (unproven) claim never matches. Any lookup failure reports false, which
+// leaves the account unverified rather than blocking the login.
 func (h *httpProvider) emailDomainVerifiedByOrg(ctx context.Context, orgID, email string) bool {
 	if orgID == "" {
 		return false
 	}
-	domain, err := service.NormalizeEmailDomain(email)
+	domainOrg, err := service.EmailDomainVerifiedOrg(ctx, h.StorageProvider, email)
 	if err != nil {
+		h.Log.Debug().Err(err).Msg("org domain lookup failed during SSO provisioning; provisioning email as unverified")
 		return false
 	}
-	row, err := h.StorageProvider.GetOrgDomainByDomain(ctx, domain)
-	if err != nil {
-		if !storage.IsNotFound(err) {
-			h.Log.Debug().Err(err).Msg("org domain lookup failed during SSO provisioning; provisioning email as unverified")
-		}
-		return false
-	}
-	return row != nil && row.OrgID == orgID
+	return domainOrg == orgID
 }
 
 // applySSOMFAGate runs the MFA gate every other interactive login path applies

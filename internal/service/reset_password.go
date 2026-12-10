@@ -185,6 +185,9 @@ func (p *provider) ResetPassword(ctx context.Context, meta RequestMetadata, para
 		return nil, nil, err
 	}
 	if isTokenVerification {
+		// The emailed token proved control of the mailbox: an org IdP that
+		// does not own the address loses its way into the account.
+		p.pruneUnvouchedFederatedIdentities(ctx, meta, user)
 		// delete from verification table
 		err = p.StorageProvider.DeleteVerificationRequest(ctx, verificationRequest)
 		if err != nil {

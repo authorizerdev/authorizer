@@ -50,3 +50,28 @@ func (p *provider) GetFederatedIdentity(ctx context.Context, orgID, issuer, subj
 	}
 	return &identity, nil
 }
+
+// ListFederatedIdentitiesByUserID returns every federated identity mapped to
+// userID (served by the user_id secondary index).
+func (p *provider) ListFederatedIdentitiesByUserID(ctx context.Context, userID string) ([]*schemas.FederatedIdentity, error) {
+	var identities []*schemas.FederatedIdentity
+	query := fmt.Sprintf("SELECT %s FROM %s WHERE user_id = ? ALLOW FILTERING", federatedIdentityColumns, KeySpace+"."+schemas.Collections.FederatedIdentity)
+	scanner := p.db.Query(query, userID).WithContext(ctx).Iter().Scanner()
+	for scanner.Next() {
+		var identity schemas.FederatedIdentity
+		if err := scanFederatedIdentity(scanner.Scan, &identity); err != nil {
+			return nil, err
+		}
+		identities = append(identities, &identity)
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	return identities, nil
+}
+
+// DeleteFederatedIdentity removes a federated identity.
+func (p *provider) DeleteFederatedIdentity(ctx context.Context, identity *schemas.FederatedIdentity) error {
+	query := fmt.Sprintf("DELETE FROM %s WHERE id = ?", KeySpace+"."+schemas.Collections.FederatedIdentity)
+	return p.db.Query(query, identity.ID).WithContext(ctx).Exec()
+}

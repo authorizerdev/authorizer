@@ -204,6 +204,10 @@ const (
 	AuditSAMLACSSuccessEvent = "saml.acs_success"
 	// AuditSAMLACSFailedEvent is logged when an org SAML ACS assertion is rejected.
 	AuditSAMLACSFailedEvent = "saml.acs_failed"
+	// AuditFederatedIdentityRemovedEvent is logged when proving ownership of an
+	// account's email unlinks an org SSO identity whose org has not verified
+	// that email's domain.
+	AuditFederatedIdentityRemovedEvent = "sso.federated_identity_removed"
 	// AuditSAMLIDPAssertionIssuedEvent is logged when Authorizer (as SAML IdP)
 	// issues a signed assertion to a registered downstream SP.
 	AuditSAMLIDPAssertionIssuedEvent = "saml.idp_assertion_issued"
