@@ -189,17 +189,34 @@ func TestReleaseSmokeGRPCTLS(t *testing.T) {
 func TestReleaseSmokeGRPCTLSMisconfigured(t *testing.T) {
 	bin := buildBinary(t)
 	certPath, _ := writeSmokeCert(t, t.TempDir())
-	cmd := exec.Command(bin,
-		"--database-type=sqlite", "--database-url="+filepath.Join(t.TempDir(), "smoke.db"),
-		"--jwt-type=HS256", "--jwt-secret="+smokeJWTSecret,
-		"--admin-secret="+smokeAdminSecret,
-		"--client-id="+smokeClientID, "--client-secret="+smokeClientSecret,
+	t.Run("only the certificate", func(t *testing.T) {
+		assertTLSMisconfigRefused(t, bin, "--grpc-tls-cert and --grpc-tls-key must be set together",
+			"--grpc-tls-cert="+certPath)
+	})
+	t.Run("key file missing", func(t *testing.T) {
+		assertTLSMisconfigRefused(t, bin, "load gRPC TLS certificate/key",
+			"--grpc-tls-cert="+certPath, "--grpc-tls-key="+filepath.Join(t.TempDir(), "absent.pem"))
+	})
+}
+
+// assertTLSMisconfigRefused boots the binary with a broken gRPC TLS config and
+// requires it to exit non-zero with want in its output, BEFORE opening the
+// database: a config error must never leave a half-upgraded database behind
+// (storage start-up runs one-time migrations).
+func assertTLSMisconfigRefused(t *testing.T, bin, want string, tlsArgs ...string) {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "smoke.db")
+	args := append([]string{
+		"--database-type=sqlite", "--database-url=" + dbPath,
+		"--jwt-type=HS256", "--jwt-secret=" + smokeJWTSecret,
+		"--admin-secret=" + smokeAdminSecret,
+		"--client-id=" + smokeClientID, "--client-secret=" + smokeClientSecret,
 		fmt.Sprintf("--http-port=%d", freePort(t)),
 		fmt.Sprintf("--metrics-port=%d", freePort(t)),
 		fmt.Sprintf("--grpc-port=%d", freePort(t)),
-		"--grpc-tls-cert="+certPath,
 		"--url=http://127.0.0.1",
-	)
+	}, tlsArgs...)
+	cmd := exec.Command(bin, args...)
 	cmd.Dir = repoRoot(t)
 	done := make(chan error, 1)
 	var out strings.Builder
@@ -209,10 +226,12 @@ func TestReleaseSmokeGRPCTLSMisconfigured(t *testing.T) {
 	select {
 	case err := <-done:
 		require.Error(t, err, "binary must exit non-zero; output:\n%s", out.String())
-		assert.Contains(t, out.String(), "--grpc-tls-cert and --grpc-tls-key must be set together")
+		assert.Contains(t, out.String(), want)
+		_, statErr := os.Stat(dbPath)
+		assert.True(t, os.IsNotExist(statErr), "the database must not be opened (or migrated) before the TLS config is validated")
 	case <-time.After(60 * time.Second):
 		_ = cmd.Process.Kill()
-		t.Fatalf("binary kept running with only --grpc-tls-cert set; output:\n%s", out.String())
+		t.Fatalf("binary kept running with a broken gRPC TLS config; output:\n%s", out.String())
 	}
 }
 

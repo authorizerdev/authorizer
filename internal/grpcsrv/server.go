@@ -144,6 +144,15 @@ func New(addr string, deps *Dependencies) (*Server, error) {
 	}, nil
 }
 
+// ValidateTLSConfig reports a --grpc-tls-cert / --grpc-tls-key configuration
+// that New would refuse (one flag without the other, or files that cannot be
+// loaded). Start-up calls it before opening storage, so a bad TLS config fails
+// fast instead of exiting after storage migrations have already run.
+func ValidateTLSConfig(cfg *config.Config) error {
+	_, err := serverTLS(cfg)
+	return err
+}
+
 // serverTLS loads the gRPC listener's TLS credentials from --grpc-tls-cert and
 // --grpc-tls-key. It returns nil credentials when neither is set (cleartext;
 // Run warns unless --grpc-insecure), and an error when only one is set or the
