@@ -146,3 +146,30 @@ export function serverValidationURL(
 	merged.set('redirect_uri', raw);
 	return `${pathname}?${merged.toString()}`;
 }
+
+// Parameters that mark a page load as an OAuth /authorize request. Such a
+// request is resumed through /authorize after sign-in (see Root.tsx), never by
+// navigating to its redirect_uri directly.
+const AUTHORIZE_PARAMS = ['response_type', 'response_mode', 'client_id'];
+
+/**
+ * mfaReturnURL returns where to send the browser once the MFA step the server
+ * redirected this page to (mfa_required=1) completes, or null to stay on the
+ * login UI.
+ *
+ * An org SSO login held for MFA lands here with the app's redirect_uri and
+ * state instead of on the app itself. Once MFA completes, the browser goes to
+ * that redirect_uri with the state appended, exactly where the uninterrupted
+ * SSO login would have landed. Only a redirect_uri the server validated for
+ * this page (or on this origin) is used, and an /authorize request is left to
+ * the /authorize resumption.
+ */
+export function mfaReturnURL(ctx: RedirectContext): string | null {
+	const { query } = params(ctx);
+	if (query.get('mfa_required') !== '1') return null;
+	if (AUTHORIZE_PARAMS.some((k) => (query.get(k) || '') !== '')) return null;
+	const raw = query.get('redirect_uri') || '';
+	if (!raw || !isAccepted(raw, ctx)) return null;
+	const sep = raw.includes('?') ? '&' : '?';
+	return `${raw}${sep}state=${encodeURIComponent(query.get('state') || '')}`;
+}

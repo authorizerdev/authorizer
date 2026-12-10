@@ -69,6 +69,7 @@ import (
 	"github.com/authorizerdev/authorizer/internal/metrics"
 	"github.com/authorizerdev/authorizer/internal/parsers"
 	"github.com/authorizerdev/authorizer/internal/refs"
+	"github.com/authorizerdev/authorizer/internal/service"
 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
 	"github.com/authorizerdev/authorizer/internal/token"
 	"github.com/authorizerdev/authorizer/internal/utils"
@@ -307,6 +308,19 @@ func (h *httpProvider) SAMLACSHandler() gin.HandlerFunc {
 		// entity id is stored in conn.IssuerURL.
 		user, isSignUp, err := h.jitProvisionFederatedUser(ctx, conn.OrgID, conn.IssuerURL, subject, profile)
 		if err != nil {
+			var collision *ssoEmailCollisionError
+			if errors.As(err, &collision) && h.offerSSOLink(c, collision.existing, profile.Email, ssoPendingLink{
+				Protocol:    ssoLinkProtocolSAML,
+				ConnID:      conn.ID,
+				OrgID:       conn.OrgID,
+				OrgSlug:     slug,
+				Issuer:      conn.IssuerURL,
+				Subject:     subject,
+				AppRedirect: appRedirect,
+				AppState:    appState,
+			}) {
+				return
+			}
 			log.Debug().Err(err).Msg("saml JIT provisioning rejected")
 			// Do not echo the internal reason (e.g. "account with this email
 			// already exists") — an IdP-colluding actor could enumerate accounts.
@@ -315,7 +329,12 @@ func (h *httpProvider) SAMLACSHandler() gin.HandlerFunc {
 		}
 
 		roles := h.ssoSessionRoles(ctx, conn.OrgID, user)
-		withheld, err := h.applySSOMFAGate(c, appRedirect, user, roles)
+		withheld, err := h.applySSOMFAGate(c, appRedirect, appState, user, service.SSOMFALogin{
+			Roles:       roles,
+			IsSignUp:    isSignUp,
+			AuditAction: constants.AuditSAMLACSSuccessEvent,
+			OrgSlug:     slug,
+		})
 		if err != nil {
 			log.Debug().Err(err).Msg("MFA gate rejected saml login")
 			h.samlFail(c, &log, slug, "saml_mfa_failed", publicErrorMessage(&log, err))
@@ -339,7 +358,7 @@ func (h *httpProvider) SAMLACSHandler() gin.HandlerFunc {
 // final redirect is always a server-side value validated against AllowedOrigins.
 func (h *httpProvider) resolveSAMLResponseContext(c *gin.Context, sp *saml.ServiceProvider, slug string, log *zerolog.Logger) ([]string, string, string, bool) {
 	relayState := strings.TrimSpace(c.Request.PostForm.Get("RelayState"))
-	if relayState != "" && subtle.ConstantTimeCompare([]byte(cookie.GetSSOState(c)), []byte(relayState)) != 1 {
+	if relayState != "" && subtle.ConstantTimeCompare([]byte(cookie.GetSSOState(c, relayState)), []byte(relayState)) != 1 {
 		// Not bound to this browser. If it names a pending SP-initiated request,
 		// another browser started it: refuse (login CSRF) WITHOUT consuming it,
 		// so a forged POST cannot burn the legitimate login. Otherwise it is not
@@ -360,7 +379,7 @@ func (h *httpProvider) resolveSAMLResponseContext(c *gin.Context, sp *saml.Servi
 		if err != nil && !errors.Is(err, goredis.Nil) {
 			log.Debug().Err(err).Msg("failed to read saml flow state")
 		}
-		cookie.DeleteSSOState(c, h.Config.AppCookieSecure)
+		cookie.DeleteSSOState(c, relayState, h.Config.AppCookieSecure)
 		if strings.TrimSpace(raw) != "" {
 			var flow samlFlowState
 			if err := json.Unmarshal([]byte(raw), &flow); err != nil {

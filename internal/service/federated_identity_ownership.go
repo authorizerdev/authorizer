@@ -51,7 +51,9 @@ func EmailDomainVerifiedOrg(ctx context.Context, store storage.Provider, email s
 // existed). Once the real mailbox owner has taken the account over, that IdP
 // must not keep a way into it. Links from the org that owns the domain are
 // kept. After removal, the next login of that upstream principal is treated as
-// a first-time one and meets the usual email-collision refusal.
+// a first-time one and meets the usual email-collision refusal, unless the
+// account owner, freshly signed in with their own credential in that browser,
+// explicitly confirms re-linking it (http_handlers offerSSOLink).
 //
 // Best-effort: a failure is logged and never fails the caller's flow, so a
 // storage fault cannot block a user from resetting their password.

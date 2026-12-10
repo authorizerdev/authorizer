@@ -208,6 +208,10 @@ const (
 	// account's email unlinks an org SSO identity whose org has not verified
 	// that email's domain.
 	AuditFederatedIdentityRemovedEvent = "sso.federated_identity_removed"
+	// AuditFederatedIdentityLinkedEvent is logged when an account owner,
+	// signed in with their own credential, confirms linking an org SSO
+	// identity to their existing account.
+	AuditFederatedIdentityLinkedEvent = "sso.federated_identity_linked"
 	// AuditSAMLIDPAssertionIssuedEvent is logged when Authorizer (as SAML IdP)
 	// issues a signed assertion to a registered downstream SP.
 	AuditSAMLIDPAssertionIssuedEvent = "saml.idp_assertion_issued"

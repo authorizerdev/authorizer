@@ -5,6 +5,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/authorizerdev/authorizer/internal/audit"
+	"github.com/authorizerdev/authorizer/internal/constants"
+	"github.com/authorizerdev/authorizer/internal/refs"
 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
 )
 
@@ -92,12 +95,123 @@ func (p *provider) withMFAGrantedRoles(mfaSession string, user *schemas.User, ro
 	return out, nil
 }
 
-// copyMFAGrantedRoles hands the roles granted with from on to to, for a flow
-// that re-arms the MFA session mid-login (OTP/TOTP setup).
+// copyMFAGrantedRoles hands what the server carried with from — the granted
+// roles and the interrupted SSO login — on to to, for a flow that re-arms the
+// MFA session mid-login (OTP/TOTP setup, an OTP resend).
 func (p *provider) copyMFAGrantedRoles(from, to string, expiresAt int64) error {
 	granted, err := p.loadMFAGrantedRoles(from)
 	if err != nil {
 		return err
 	}
-	return p.carryMFAGrantedRoles(to, granted, expiresAt)
+	if err := p.carryMFAGrantedRoles(to, granted, expiresAt); err != nil {
+		return err
+	}
+	sso, err := p.loadMFASSOLogin(from)
+	if err != nil {
+		return err
+	}
+	return p.carryMFASSOLogin(to, sso, expiresAt)
+}
+
+// SSOMFALogin describes an org SSO login (OIDC or SAML) that the MFA gate
+// interrupted, as the SSO handler would have recorded it had it issued the
+// session itself.
+type SSOMFALogin struct {
+	// Roles the direct SSO session would carry (user roles plus this org's
+	// SCIM-group roles).
+	Roles []string
+	// IsSignUp: this login JIT-provisioned the account, so completing it is
+	// also the account's signup.
+	IsSignUp bool
+	// AuditAction is the SSO success audit event (sso.callback_success or
+	// saml.acs_success) to record when the login completes.
+	AuditAction string
+	// OrgSlug is the organization the login was for (audit metadata).
+	OrgSlug string
+}
+
+// mfaSSOLogin is the part of SSOMFALogin carried with the MFA session (roles
+// travel separately, through carryMFAGrantedRoles).
+type mfaSSOLogin struct {
+	IsSignUp    bool   `json:"is_sign_up"`
+	AuditAction string `json:"audit_action"`
+	OrgSlug     string `json:"org_slug"`
+}
+
+// mfaSSOLoginKey sits under mfaRolesKey's prefix like mfaGrantedRolesKey, so
+// dropMFARoles clears it with the rest of the session's carried state.
+func mfaSSOLoginKey(mfaSession string) string {
+	return mfaRolesKey(mfaSession) + ":sso"
+}
+
+// carryMFASSOLogin stores login with mfaSession until expiresAt. A failed write
+// is returned: without it the completed login would be recorded as a password
+// login, with the wrong session key, and a first login's signup event lost.
+func (p *provider) carryMFASSOLogin(mfaSession string, login *mfaSSOLogin, expiresAt int64) error {
+	if mfaSession == "" || login == nil {
+		return nil
+	}
+	ttl := expiresAt - time.Now().Unix()
+	if ttl <= 0 {
+		return nil
+	}
+	blob, err := json.Marshal(login)
+	if err != nil {
+		return err
+	}
+	return p.MemoryStoreProvider.SetCache(mfaSSOLoginKey(mfaSession), string(blob), ttl)
+}
+
+// loadMFASSOLogin returns the SSO login carried with mfaSession, or nil when
+// the MFA session did not interrupt an org SSO login.
+func (p *provider) loadMFASSOLogin(mfaSession string) (*mfaSSOLogin, error) {
+	if mfaSession == "" {
+		return nil, nil
+	}
+	blob, err := p.MemoryStoreProvider.GetCache(mfaSSOLoginKey(mfaSession))
+	if err != nil {
+		return nil, err
+	}
+	if blob == "" {
+		return nil, nil
+	}
+	var login mfaSSOLogin
+	if err := json.Unmarshal([]byte(blob), &login); err != nil {
+		return nil, err
+	}
+	return &login, nil
+}
+
+// mfaCompletionMethod returns the login method a completion endpoint issues
+// the token under: sso when mfaSession interrupted an org SSO login, else
+// fallback. Must be read before dropMFARoles spends the session's state.
+func (p *provider) mfaCompletionMethod(mfaSession, fallback string) (string, *mfaSSOLogin, error) {
+	sso, err := p.loadMFASSOLogin(mfaSession)
+	if err != nil {
+		return "", nil, err
+	}
+	if sso != nil {
+		return constants.AuthRecipeMethodSSO, sso, nil
+	}
+	return fallback, nil, nil
+}
+
+// auditSSOCompletion records the SSO success event the SSO handler would have
+// recorded had MFA not interrupted the login. No-op without an SSO login.
+func (p *provider) auditSSOCompletion(meta RequestMetadata, user *schemas.User, sso *mfaSSOLogin) {
+	if sso == nil || sso.AuditAction == "" {
+		return
+	}
+	p.AuditProvider.LogEvent(audit.Event{
+		Action:       sso.AuditAction,
+		Protocol:     meta.Protocol,
+		ActorID:      user.ID,
+		ActorType:    constants.AuditActorTypeUser,
+		ActorEmail:   refs.StringValue(user.Email),
+		ResourceType: constants.AuditResourceTypeSession,
+		ResourceID:   user.ID,
+		Metadata:     sso.OrgSlug,
+		IPAddress:    meta.IPAddress,
+		UserAgent:    meta.UserAgent,
+	})
 }

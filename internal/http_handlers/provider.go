@@ -130,6 +130,9 @@ type Provider interface {
 	SAMLLoginHandler() gin.HandlerFunc
 	// SAMLACSHandler consumes a per-org SAML assertion (Assertion Consumer Service).
 	SAMLACSHandler() gin.HandlerFunc
+	// SSOLinkHandler confirms linking an org SSO identity to the signed-in
+	// owner's existing account (POST /oauth/sso/link).
+	SSOLinkHandler() gin.HandlerFunc
 	// SAMLIDPMetadataHandler serves a per-org SAML IdP metadata document
 	// (Authorizer acting as the Identity Provider).
 	SAMLIDPMetadataHandler() gin.HandlerFunc

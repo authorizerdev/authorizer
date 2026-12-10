@@ -167,6 +167,10 @@ func (p *provider) resolveOTPSetupCallerIdentity(ctx context.Context, meta Reque
 // fresh one (TOTP secret, OTP authenticator, passkey) would let them complete
 // the login with it instead of the factor they were challenged for.
 //
+// "Verified factor" means exactly what Login's gate means by it
+// (usableMFAFactors): an email/SMS-OTP factor whose channel is switched off is
+// not one, so a user Login sent to setup because of it may enrol here.
+//
 // Shared by resolveOTPSetupCallerIdentity (TOTP / email-OTP / SMS-OTP) and
 // resolveWebauthnSetupCaller (passkeys) so the two cannot drift. The
 // bearer-token (settings page) path never reaches it: a fully signed-in user
@@ -175,7 +179,7 @@ func (p *provider) mfaSessionMayEnrollFactor(ctx context.Context, user *schemas.
 	gate := resolveMFAGate(
 		effectiveMFAEnabled(p.Config, user),
 		p.Config.EnforceMFA,
-		p.authenticatorVerified(ctx, user.ID),
+		p.usableMFAFactors(ctx, user).any(),
 		user.HasSkippedMFASetupAt != nil,
 	)
 	return gate == mfaGateOfferAll || gate == mfaGateBlockEnroll
