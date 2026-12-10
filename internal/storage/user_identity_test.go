@@ -402,9 +402,10 @@ func TestStoredMixedCaseEmailsAreNormalizedAtStartup(t *testing.T) {
 			assert.Equal(t, dupMixed, refs.StringValue(b.Email), "colliding rows are left unchanged, never merged")
 
 			// Each colliding row still resolves when typed exactly as stored,
-			// as it did before the upgrade. (Under MySQL's case-insensitive
-			// collation the backend itself cannot tell them apart.)
-			if dbType != constants.DbTypeMysql && dbType != constants.DbTypeMariaDB {
+			// as it did before the upgrade. (Under the case-insensitive default
+			// collations of MySQL, MariaDB and SQL Server the backend itself cannot
+			// tell them apart.)
+			if dbType != constants.DbTypeMysql && dbType != constants.DbTypeMariaDB && dbType != constants.DbTypeSqlserver {
 				byMixed, err := p.GetUserByEmail(ctx, dupMixed)
 				require.NoError(t, err)
 				assert.Equal(t, dupB.ID, byMixed.ID)
