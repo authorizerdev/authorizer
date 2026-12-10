@@ -366,7 +366,19 @@ func TestStoredMixedCaseEmailsAreNormalizedAtStartup(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = p.DeleteUser(ctx, dupB) })
 
-			normalizeStoredEmails(ctx, raw, &logger)
+			// Two case variants of one mailbox and no row storing it
+			// normalised: the plain lookup of the normalised address finds
+			// neither, so only the backfilled claim protects the address.
+			triLocal := uniqueLocal("tri")
+			triLower := triLocal + "@example.com"
+			triA, err := raw.AddUser(ctx, newTestUser(refs.NewStringRef("T"+triLocal[1:]+"@Example.com"), nil))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = p.DeleteUser(ctx, triA) })
+			triB, err := addLegacyDuplicate(ctx, raw, newTestUser(refs.NewStringRef(strings.ToUpper(triLocal)+"@EXAMPLE.COM"), nil))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = p.DeleteUser(ctx, triB) })
+
+			require.True(t, migrateUserIdentifiersOnce(ctx, raw, &logger), "every row must be handled")
 
 			got, err := p.GetUserByID(ctx, legacy.ID)
 			require.NoError(t, err)
@@ -405,6 +417,34 @@ func TestStoredMixedCaseEmailsAreNormalizedAtStartup(t *testing.T) {
 			b.GivenName = refs.NewStringRef("StillWorks")
 			_, err = p.UpdateUser(ctx, b)
 			require.NoError(t, err, "an unrelated update must not trip over the unnormalisable email")
+
+			// No new account, and no email change, can take an address only
+			// unnormalisable legacy rows hold — in any letter case.
+			for _, variant := range []string{triLower, "tRi" + triLocal[3:] + "@Example.COM"} {
+				dup, err := p.AddUser(ctx, newTestUser(refs.NewStringRef(variant), nil))
+				if err == nil {
+					_ = p.DeleteUser(ctx, dup)
+				}
+				require.ErrorIs(t, err, ErrUserEmailTaken, "signup of %q", variant)
+			}
+			other, err := p.AddUser(ctx, newTestUser(refs.NewStringRef(uniqueLocal("other")+"@example.com"), nil))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = p.DeleteUser(ctx, other) })
+			for _, variant := range []string{triLower, strings.ToUpper(triLower), strings.ToLower(dupMixed), strings.ToLower(legacyMixed)} {
+				o, err := p.GetUserByID(ctx, other.ID)
+				require.NoError(t, err)
+				o.Email = refs.NewStringRef(variant)
+				_, err = p.UpdateUser(ctx, o)
+				require.ErrorIs(t, err, ErrUserEmailTaken, "email change to %q", variant)
+			}
+			// Both unnormalisable rows still save unrelated changes.
+			for _, id := range []string{triA.ID, triB.ID} {
+				u, err := p.GetUserByID(ctx, id)
+				require.NoError(t, err)
+				u.Nickname = refs.NewStringRef("still")
+				_, err = p.UpdateUser(ctx, u)
+				require.NoError(t, err)
+			}
 		})
 	}
 }

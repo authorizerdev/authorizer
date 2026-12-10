@@ -22,7 +22,7 @@ import (
 // (schemas.NormalizeEmail: trimmed, lower-cased). Before this, every backend
 // but MySQL compared emails byte-for-byte, so "Victim@Example.com" signed up as
 // a second account beside "victim@example.com". Rows written by older releases
-// are lower-cased once at startup (normalizeStoredEmails); a lookup also tries
+// are lower-cased once at startup (migrateUserIdentifiers); a lookup also tries
 // the address exactly as given first, so a legacy row that could not be
 // normalised (because a case-variant duplicate already exists) keeps resolving
 // exactly as it did before.
@@ -114,7 +114,11 @@ func newIdentityGuard(next Provider, log *zerolog.Logger) *identityGuard {
 
 type identifier struct {
 	kind  string
-	value string
+	value string // normalised
+	// raw is the email exactly as submitted (trimmed) when that differs from
+	// value. ensureFree looks it up too, so a row an older release stored in
+	// exactly that form is found even if it was never normalised.
+	raw string
 }
 
 func (i identifier) key() string { return i.kind + ":" + i.value }
@@ -148,10 +152,10 @@ func trimmedPtr(p *string) string { return strings.TrimSpace(refs.StringValue(p)
 func userIdentifiers(u *schemas.User) []identifier {
 	var out []identifier
 	if e := schemas.NormalizeEmail(refs.StringValue(u.Email)); e != "" {
-		out = append(out, identifier{identityKindEmail, e})
+		out = append(out, identifier{kind: identityKindEmail, value: e})
 	}
 	if ph := trimmedPtr(u.PhoneNumber); ph != "" {
-		out = append(out, identifier{identityKindPhone, ph})
+		out = append(out, identifier{kind: identityKindPhone, value: ph})
 	}
 	return out
 }
@@ -243,6 +247,12 @@ func (g *identityGuard) claimState(ctx context.Context, id identifier, row *sche
 		if err != nil && !IsNotFound(err) {
 			return claimHeld, err
 		}
+		// The claim's owner may hold the value in a form the lookup does not
+		// match: a legacy row the startup migration could not normalise
+		// (case-variant duplicates), whose claim it backfilled.
+		if held, err := g.ownerHolds(ctx, id, row.Token); err != nil || held {
+			return claimHeld, err
+		}
 		if time.Since(time.Unix(row.CreatedAt, 0)) >= staleClaimAge {
 			return claimStale, nil
 		}
@@ -265,6 +275,27 @@ func (g *identityGuard) claimState(ctx context.Context, id identifier, row *sche
 			return claimGone, nil
 		}
 	}
+}
+
+// ownerHolds reports whether the user named by a claim's owner token still
+// exists and holds id.
+func (g *identityGuard) ownerHolds(ctx context.Context, id identifier, owner string) (bool, error) {
+	if owner == "" {
+		return false, nil
+	}
+	u, err := g.Provider.GetUserByID(ctx, owner)
+	if err != nil {
+		if IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	for _, have := range userIdentifiers(u) {
+		if have.kind == id.kind && have.value == id.value {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // removeClaimIfUnchanged deletes a stale claim, re-reading it first so a claim
@@ -316,22 +347,41 @@ func (g *identityGuard) claimAll(ctx context.Context, ids []identifier, ownerID 
 	return taken, nil
 }
 
-// ensureFree rejects ids another user already holds — rows created before
-// claims existed have no claim, so the lookup is what finds them.
+// ensureFree rejects ids another user already holds. Rows created before
+// claims existed have no claim, so the lookup is what finds them: the
+// normalised form finds every row the startup migration normalised, the form
+// as submitted finds a row stored exactly that way, and the rows the migration
+// could not normalise hold a claim it backfilled (migrateUserIdentifiers).
 func (g *identityGuard) ensureFree(ctx context.Context, ids []identifier, userID string) error {
 	for _, id := range ids {
-		u, err := g.lookup(ctx, id)
-		if err != nil {
-			if IsNotFound(err) {
-				continue
-			}
-			return err
+		forms := []identifier{id}
+		if id.raw != "" && id.raw != id.value {
+			forms = append(forms, identifier{kind: id.kind, value: id.raw})
 		}
-		if u != nil && u.ID != userID {
-			return id.takenErr()
+		for _, f := range forms {
+			u, err := g.lookup(ctx, f)
+			if err != nil {
+				if IsNotFound(err) {
+					continue
+				}
+				return err
+			}
+			if u != nil && !ownerMatches(userID, u.ID) && !ownerMatches(u.ID, userID) {
+				return id.takenErr()
+			}
 		}
 	}
 	return nil
+}
+
+// withRawEmail records the email as submitted on the email identifier in ids.
+func withRawEmail(ids []identifier, raw string) []identifier {
+	for i := range ids {
+		if ids[i].kind == identityKindEmail && raw != ids[i].value {
+			ids[i].raw = raw
+		}
+	}
+	return ids
 }
 
 func normalizeUserInPlace(u *schemas.User) {
@@ -349,6 +399,7 @@ func normalizeUserInPlace(u *schemas.User) {
 // before the insert, so concurrent signups for one identifier have exactly one
 // winner on every backend.
 func (g *identityGuard) AddUser(ctx context.Context, user *schemas.User) (*schemas.User, error) {
+	rawEmail := trimmedPtr(user.Email)
 	normalizeUserInPlace(user)
 	if user.ID == "" {
 		// The claim needs the owner's id before the insert. Every backend
@@ -356,7 +407,7 @@ func (g *identityGuard) AddUser(ctx context.Context, user *schemas.User) (*schem
 		user.ID = uuid.New().String()
 	}
 	ownerID := user.ID
-	ids := userIdentifiers(user)
+	ids := withRawEmail(userIdentifiers(user), rawEmail)
 	claimed, err := g.claimAll(ctx, ids, ownerID)
 	if err != nil {
 		return user, err
@@ -383,6 +434,7 @@ func identifierChanges(user, cur *schemas.User) (added, removed []identifier) {
 	if user.Email != nil && trimmedPtr(user.Email) == refs.StringValue(cur.Email) {
 		user.Email = cur.Email
 	} else {
+		rawEmail := trimmedPtr(user.Email)
 		if user.Email != nil {
 			e := schemas.NormalizeEmail(*user.Email)
 			user.Email = &e
@@ -390,10 +442,10 @@ func identifierChanges(user, cur *schemas.User) (added, removed []identifier) {
 		newE := schemas.NormalizeEmail(refs.StringValue(user.Email))
 		oldE := schemas.NormalizeEmail(refs.StringValue(cur.Email))
 		if newE != "" && (newE != oldE || refs.StringValue(user.Email) != refs.StringValue(cur.Email)) {
-			added = append(added, identifier{identityKindEmail, newE})
+			added = append(added, identifier{kind: identityKindEmail, value: newE, raw: rawEmail})
 		}
 		if oldE != "" && oldE != newE {
-			removed = append(removed, identifier{identityKindEmail, oldE})
+			removed = append(removed, identifier{kind: identityKindEmail, value: oldE})
 		}
 	}
 	newP, oldP := trimmedPtr(user.PhoneNumber), trimmedPtr(cur.PhoneNumber)
@@ -402,10 +454,10 @@ func identifierChanges(user, cur *schemas.User) (added, removed []identifier) {
 			user.PhoneNumber = &newP
 		}
 		if newP != "" {
-			added = append(added, identifier{identityKindPhone, newP})
+			added = append(added, identifier{kind: identityKindPhone, value: newP})
 		}
 		if oldP != "" {
-			removed = append(removed, identifier{identityKindPhone, oldP})
+			removed = append(removed, identifier{kind: identityKindPhone, value: oldP})
 		}
 	}
 	return added, removed
@@ -465,9 +517,11 @@ func (g *identityGuard) UpdateUsers(ctx context.Context, data map[string]interfa
 		}
 		if k == "email" {
 			if s != nil {
-				e := schemas.NormalizeEmail(*s)
+				// Normalised by identifierChanges below, which also keeps
+				// the form as submitted for ensureFree.
+				e := strings.TrimSpace(*s)
 				s = &e
-				data[k] = e
+				data[k] = schemas.NormalizeEmail(e)
 			}
 			newEmail = s
 		} else {

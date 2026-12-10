@@ -608,7 +608,7 @@ func New(config *config.Config, deps *Dependencies) (Provider, error) {
 	// Lower-case emails stored by releases that did not normalise them, then
 	// put the identity guard (email normalisation, atomic email/phone
 	// uniqueness) in front of the backend. See user_identity.go.
-	normalizeStoredEmails(context.Background(), provider, deps.Log)
+	migrateUserIdentifiers(context.Background(), provider, deps.Log)
 	// Mark every error the backend returns as a storage error so transports
 	// can keep raw driver text away from clients (see error_boundary.go).
 	return &errorBoundary{next: newIdentityGuard(provider, deps.Log)}, nil

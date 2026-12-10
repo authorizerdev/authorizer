@@ -126,6 +126,9 @@ func TestLegacyMixedCaseEmailUserKeepsWorking(t *testing.T) {
 	db, err := gorm.Open(sqlitedialect.Open(cfg.DatabaseURL+"?_pragma=busy_timeout(5000)"), &gorm.Config{})
 	require.NoError(t, err)
 	require.NoError(t, db.Exec("UPDATE authorizer_users SET email = ? WHERE id = ?", stored, userID).Error)
+	// A 2.5.2 database has never run the one-time migration: drop the marker
+	// this test server's own first start recorded.
+	require.NoError(t, db.Exec("DELETE FROM authorizer_session_tokens WHERE user_id LIKE ?", "__authorizer_migration__%").Error)
 	if sqlDB, err := db.DB(); err == nil {
 		_ = sqlDB.Close()
 	}
@@ -166,4 +169,63 @@ func TestLegacyMixedCaseEmailUserKeepsWorking(t *testing.T) {
 	login, err := ts.GraphQLProvider.Login(ctx, &model.LoginRequest{Email: refs.NewStringRef(stored), Password: newPw})
 	require.NoError(t, err)
 	require.NotNil(t, login)
+}
+
+// TestOwnEmailInAnotherCaseIsNotAChange: resubmitting one's own address in a
+// different letter case through update_profile or the admin _update_user is
+// not an email change and must not be refused as "already exists"; changing to
+// another account's address in a different case still is.
+func TestOwnEmailInAnotherCaseIsNotAChange(t *testing.T) {
+	cfg := getTestConfig()
+	ts := initTestSetup(t, cfg)
+	req, ctx := createContext(ts)
+	pw := "Password@123"
+
+	signup := func(prefix string) (string, *model.AuthResponse) {
+		email := prefix + "_" + uuid.NewString()[:8] + "@authorizer.dev"
+		res, err := ts.GraphQLProvider.SignUp(ctx, &model.SignUpRequest{Email: &email, Password: pw, ConfirmPassword: pw})
+		require.NoError(t, err)
+		require.NotNil(t, res.User)
+		return email, res
+	}
+	email, _ := signup("owncase")
+	otherEmail, other := signup("owncase_other")
+
+	login, err := ts.GraphQLProvider.Login(ctx, &model.LoginRequest{Email: &email, Password: pw})
+	require.NoError(t, err)
+	req.Header.Set("Authorization", "Bearer "+refs.StringValue(login.AccessToken))
+
+	t.Run("update_profile", func(t *testing.T) {
+		_, err := ts.GraphQLProvider.UpdateProfile(ctx, &model.UpdateProfileRequest{
+			Email:    refs.NewStringRef(strings.ToUpper(email)),
+			Nickname: refs.NewStringRef("same-mailbox"),
+		})
+		require.NoError(t, err, "own address in another case is not a change")
+		u, err := ts.StorageProvider.GetUserByEmail(ctx, email)
+		require.NoError(t, err)
+		assert.Equal(t, email, refs.StringValue(u.Email))
+		assert.Equal(t, "same-mailbox", refs.StringValue(u.Nickname))
+
+		_, err = ts.GraphQLProvider.UpdateProfile(ctx, &model.UpdateProfileRequest{Email: refs.NewStringRef(strings.ToUpper(otherEmail))})
+		require.Error(t, err, "another account's address in another case is taken")
+	})
+
+	t.Run("admin update_user", func(t *testing.T) {
+		h, err := newAdminSessionToken(ts)
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "")
+		req.Header.Set("Cookie", constants.AdminCookieName+"="+h)
+
+		u, err := ts.StorageProvider.GetUserByEmail(ctx, email)
+		require.NoError(t, err)
+		_, err = ts.GraphQLProvider.UpdateUser(ctx, &model.UpdateUserRequest{ID: u.ID, Email: refs.NewStringRef(strings.ToUpper(email))})
+		require.NoError(t, err, "own address in another case is not a change")
+		got, err := ts.StorageProvider.GetUserByID(ctx, u.ID)
+		require.NoError(t, err)
+		assert.Equal(t, email, refs.StringValue(got.Email))
+		assert.NotNil(t, got.EmailVerifiedAt, "a non-change must not reset verification")
+
+		_, err = ts.GraphQLProvider.UpdateUser(ctx, &model.UpdateUserRequest{ID: other.User.ID, Email: refs.NewStringRef(strings.ToUpper(email))})
+		require.Error(t, err, "another account's address in another case is taken")
+	})
 }
