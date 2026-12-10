@@ -299,8 +299,11 @@ func (p *provider) WebauthnLoginVerify(ctx context.Context, meta RequestMetadata
 func (p *provider) WebauthnCredentials(ctx context.Context, meta RequestMetadata) ([]*model.WebauthnCredentialInfo, error) {
 	log := p.Log.With().Str("func", "WebauthnCredentials").Logger()
 	tokenData, err := p.callerTokenData(ctx, meta)
-	if err != nil || tokenData == nil || tokenData.UserID == "" {
+	if err != nil {
 		log.Debug().Err(err).Msg("Failed to resolve caller")
+		return nil, callerError(err)
+	}
+	if tokenData == nil || tokenData.UserID == "" {
 		return nil, Unauthenticated("unauthorized")
 	}
 	creds, err := p.StorageProvider.ListWebauthnCredentialsByUserID(ctx, tokenData.UserID)
@@ -325,8 +328,11 @@ func (p *provider) WebauthnCredentials(ctx context.Context, meta RequestMetadata
 func (p *provider) WebauthnDeleteCredential(ctx context.Context, meta RequestMetadata, id string) (*model.Response, error) {
 	log := p.Log.With().Str("func", "WebauthnDeleteCredential").Logger()
 	tokenData, err := p.callerTokenData(ctx, meta)
-	if err != nil || tokenData == nil || tokenData.UserID == "" {
+	if err != nil {
 		log.Debug().Err(err).Msg("Failed to resolve caller")
+		return nil, callerError(err)
+	}
+	if tokenData == nil || tokenData.UserID == "" {
 		return nil, Unauthenticated("unauthorized")
 	}
 	cred, err := p.StorageProvider.GetWebauthnCredentialByID(ctx, id)

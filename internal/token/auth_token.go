@@ -37,6 +37,14 @@ import (
 // unauthorized (no side effect) — only a genuine reuse trips this.
 var ErrRefreshTokenReuse = errors.New("refresh token reuse detected")
 
+// ErrTemporarilyUnavailable reports that a token could not be validated
+// because a dependency (the client registry) could not be reached — not that
+// the token is invalid. Transports must answer it as "unavailable, retry"
+// (HTTP 503 / gRPC UNAVAILABLE), never as unauthenticated: SDKs treat a 401
+// as a logged-out session, so a database blip would otherwise sign out every
+// user of the affected client. It is never treated as acceptance either.
+var ErrTemporarilyUnavailable = errors.New("temporarily unavailable")
+
 // reservedClaims are security-critical JWT claims that custom scripts must not override.
 var reservedClaims = map[string]bool{
 	"sub":           true,
@@ -562,14 +570,23 @@ func (p *provider) ValidateUserInfoAccessToken(gc *gin.Context, accessToken stri
 // that signed in to it. Third-party apps reach the user's identity through
 // /userinfo (ValidateUserInfoAccessToken), which is scope-filtered.
 //
-// Fails CLOSED when the client cannot be looked up or no longer exists. Every
+// Fails CLOSED when the client no longer exists. Every
 // opaque audience other than the deployment's client_id was minted for a row
 // in the client registry (clientauth resolves the requesting client there; the
 // only non-registry fallback is the deployment's own client_id, handled above,
 // and CIMD clients carry a URL audience, refused below), so an absent row means
 // the client was deleted, and an audience that cannot be checked must not be
 // granted first-party authority. Tokens issued to the deployment's own client —
-// every login through the hosted UI or GraphQL — never reach the lookup.
+// every login through the hosted UI or GraphQL — never reach the lookup, and
+// neither do client_credentials tokens, whose audience is also that client_id.
+//
+// A lookup that FAILS (storage error) is not an answer: the token is refused
+// with ErrTemporarilyUnavailable, which transports map to 503 / UNAVAILABLE,
+// rather than with an auth error that would log the user out.
+//
+// Lookups are cached per audience for clientKindCacheTTL (see that constant for
+// what may go stale), so a client's tokens cost one registry read per instance
+// per TTL rather than one per request.
 func (p *provider) firstPartyAudienceOK(gc *gin.Context, aud string) error {
 	if err := p.clientBoundAudienceOK(aud); err != nil {
 		return err
@@ -580,21 +597,28 @@ func (p *provider) firstPartyAudienceOK(gc *gin.Context, aud string) error {
 	if p.dependencies.StorageProvider == nil {
 		return fmt.Errorf(`unauthorized: token audience cannot be verified`)
 	}
-	var ctx context.Context = gc
-	if gc == nil {
-		ctx = context.Background()
+	entry, cached := p.clientKinds.get(aud)
+	if !cached {
+		var ctx context.Context = gc
+		if gc == nil {
+			ctx = context.Background()
+		}
+		client, err := p.dependencies.StorageProvider.GetClientByClientID(ctx, aud)
+		if err != nil {
+			p.dependencies.Log.Warn().Err(err).Str("aud", aud).Msg("access token refused for now: could not look up the token's client")
+			return fmt.Errorf("token audience cannot be verified: %w", ErrTemporarilyUnavailable)
+		}
+		// GetClientByClientID reports an absent row as (nil, nil); see AGENTS.md.
+		if client != nil {
+			entry = clientKindEntry{exists: true, kind: client.Kind}
+		}
+		p.clientKinds.put(aud, entry.exists, entry.kind)
 	}
-	client, err := p.dependencies.StorageProvider.GetClientByClientID(ctx, aud)
-	if err != nil {
-		p.dependencies.Log.Warn().Err(err).Str("aud", aud).Msg("access token rejected: could not look up the token's client")
-		return fmt.Errorf(`unauthorized: token audience cannot be verified`)
-	}
-	// GetClientByClientID reports an absent row as (nil, nil); see AGENTS.md.
-	if client == nil {
+	if !entry.exists {
 		p.dependencies.Log.Debug().Str("aud", aud).Msg("access token rejected: token's client no longer exists")
 		return fmt.Errorf(`unauthorized: token audience is not a known client`)
 	}
-	if constants.IsSelfRegistered(client.Kind) {
+	if constants.IsSelfRegistered(entry.kind) {
 		p.dependencies.Log.Debug().Str("aud", aud).Msg("access token rejected: issued to a self-registered client, not valid at first-party APIs")
 		return fmt.Errorf(`unauthorized: token audience is a third-party client`)
 	}
@@ -1043,6 +1067,11 @@ func (p *provider) GetUserIDFromSessionOrAccessToken(gc *gin.Context) (*SessionO
 	}
 	// If not session, then validate the access token
 	claims, err := p.ValidateAccessToken(gc, token)
+	if errors.Is(err, ErrTemporarilyUnavailable) {
+		// Not a verdict on the token: surfaced as-is so the transport answers
+		// 503 / UNAVAILABLE instead of logging the caller out.
+		return nil, err
+	}
 	if err != nil {
 		// An RFC 8693 delegated token is stateless and therefore always fails
 		// the stateful check above (no nonce, no session entry). Fall back to

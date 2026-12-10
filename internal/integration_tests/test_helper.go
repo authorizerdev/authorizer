@@ -226,6 +226,19 @@ func withDBMemoryStore(t *testing.T, setup func() *testSetup) *testSetup {
 	return setup()
 }
 
+// testTokenStorage, when set, wraps the storage provider handed to the token
+// provider only, so a test can make the token layer's reads fail while the
+// rest of the server keeps working. Set it only through withTokenStorage.
+var testTokenStorage func(storage.Provider) storage.Provider
+
+// withTokenStorage runs setup with the token provider's storage wrapped.
+func withTokenStorage(t *testing.T, wrap func(storage.Provider) storage.Provider, setup func() *testSetup) *testSetup {
+	t.Helper()
+	testTokenStorage = wrap
+	defer func() { testTokenStorage = nil }()
+	return setup()
+}
+
 // getTestConfig returns config for integration tests using SQLite.
 // Integration tests validate business logic, not storage compatibility.
 func getTestConfig() *config.Config {
@@ -369,10 +382,14 @@ func initTestSetup(t *testing.T, cfg *config.Config) *testSetup {
 	})
 	require.NoError(t, err)
 
+	tokenStorage := storage.Provider(storageProvider)
+	if testTokenStorage != nil {
+		tokenStorage = testTokenStorage(storageProvider)
+	}
 	tokenProvider, err := token.New(cfg, &token.Dependencies{
 		Log:                 &logger,
 		MemoryStoreProvider: memoryStoreProvider,
-		StorageProvider:     storageProvider,
+		StorageProvider:     tokenStorage,
 	})
 	require.NoError(t, err)
 

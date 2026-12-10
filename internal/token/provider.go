@@ -31,6 +31,8 @@ type Dependencies struct {
 type provider struct {
 	config       *config.Config
 	dependencies *Dependencies
+	// clientKinds caches firstPartyAudienceOK's client-registry lookups.
+	clientKinds clientKindCache
 }
 
 var _ Provider = &provider{}

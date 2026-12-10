@@ -2,6 +2,7 @@ package interceptors
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 
@@ -55,6 +56,12 @@ var methodDescCache sync.Map // map[string]protoreflect.MethodDescriptor
 // override is per-server rather than per-request, no token can cross between the
 // two surfaces — see MCPTokenResolver.
 type TokenResolver func(gc *gin.Context) (*token.SessionOrAccessTokenData, error)
+
+// errCredentialUnverifiable answers a credential that could not be checked
+// because a dependency was unreachable (token.ErrTemporarilyUnavailable). It is
+// UNAVAILABLE (HTTP 503 over the gateway), not UNAUTHENTICATED: clients treat
+// the latter as a logged-out session.
+var errCredentialUnverifiable = status.Error(codes.Unavailable, "temporarily unavailable, please retry")
 
 // Auth returns a unary interceptor that enforces proto-declared auth policy.
 // log may be nil (rejections are then only counted, not logged).
@@ -198,6 +205,9 @@ func Auth(tp token.Provider, log *zerolog.Logger, resolve TokenResolver) grpc.Un
 			// now be reachable by any authenticated user, which is what
 			// TestAdminMethodsAreGated exists to prevent.
 			tokenData, err := resolve(gc)
+			if errors.Is(err, token.ErrTemporarilyUnavailable) {
+				return nil, errCredentialUnverifiable
+			}
 			if err != nil || tokenData == nil || tokenData.UserID == "" {
 				// No usable credential at all — reject before reaching a handler.
 				if isPublicMethod(methodDesc) {
@@ -255,6 +265,9 @@ func Auth(tp token.Provider, log *zerolog.Logger, resolve TokenResolver) grpc.Un
 		}
 
 		tokenData, err := resolve(gc)
+		if errors.Is(err, token.ErrTemporarilyUnavailable) {
+			return nil, errCredentialUnverifiable
+		}
 		if err != nil || tokenData == nil || tokenData.UserID == "" {
 			return nil, status.Error(codes.Unauthenticated, "unauthorized")
 		}
