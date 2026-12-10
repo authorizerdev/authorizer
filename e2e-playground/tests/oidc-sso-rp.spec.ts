@@ -68,13 +68,6 @@ test.describe('OIDC — SSO relying party (home-realm discovery)', () => {
       // to Authorizer with a session, landing back on /app (server issues a
       // 301 to the trailing-slash form, so match either).
       await page.waitForURL((url) => /^\/app\/?$/.test(url.pathname), { timeout: 10_000 });
-      // Org SSO runs the same MFA gate as every other login, so a brand-new
-      // user lands on the first-time MFA offer (MFA is on by default on this
-      // stack) — the same screen tests/social/helpers.ts dismisses.
-      await page
-        .getByRole('button', { name: 'Skip for now' })
-        .click({ timeout: 10_000 })
-        .catch(() => {});
       await expect(page.locator('body')).not.toContainText(/error/i);
       await expect(page.getByText(employeeEmail)).toBeVisible();
     }
