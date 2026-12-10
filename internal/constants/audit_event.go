@@ -349,3 +349,44 @@ const (
 	// AuditTokenClientCredentialsEvent.
 	AuditWorkloadAuthEvent = "token.workload_auth"
 )
+
+// SCIM provisioning audit constants. SCIM writes are driven by an organization's
+// external IdP through a per-org bearer token, so the actor is that org's SCIM
+// connection: ActorType is AuditActorTypeScim and ActorID is the org id (one
+// SCIM endpoint per org).
+const (
+	// AuditActorTypeScim identifies an organization's SCIM connection as the actor.
+	AuditActorTypeScim = "scim"
+	// AuditResourceTypeScimGroup represents an org's SCIM-provisioned group.
+	AuditResourceTypeScimGroup = "scim_group"
+
+	// AuditScimUserProvisionedEvent is logged when SCIM creates a user.
+	AuditScimUserProvisionedEvent = "scim.user_provisioned"
+	// AuditScimUserProvisionFailedEvent is logged when a SCIM user create fails.
+	AuditScimUserProvisionFailedEvent = "scim.user_provision_failed"
+	// AuditScimUserUpdatedEvent is logged when SCIM changes a user's attributes.
+	AuditScimUserUpdatedEvent = "scim.user_updated"
+	// AuditScimUserUpdateFailedEvent is logged when a SCIM user replace, patch,
+	// activation change or delete fails (including a refused identifier change).
+	AuditScimUserUpdateFailedEvent = "scim.user_update_failed"
+	// AuditScimUserDeprovisionedEvent is logged when SCIM deprovisions a user
+	// from its org (active:false or DELETE).
+	AuditScimUserDeprovisionedEvent = "scim.user_deprovisioned"
+	// AuditScimUserReprovisionedEvent is logged when SCIM reactivates a user in
+	// its org.
+	AuditScimUserReprovisionedEvent = "scim.user_reprovisioned"
+	// AuditScimGroupCreatedEvent is logged when SCIM creates a group.
+	AuditScimGroupCreatedEvent = "scim.group_created"
+	// AuditScimGroupCreateFailedEvent is logged when a SCIM group create fails.
+	AuditScimGroupCreateFailedEvent = "scim.group_create_failed"
+	// AuditScimGroupUpdatedEvent is logged when SCIM replaces or patches a group
+	// (name, external id or membership).
+	AuditScimGroupUpdatedEvent = "scim.group_updated"
+	// AuditScimGroupUpdateFailedEvent is logged when a SCIM group replace or
+	// patch fails.
+	AuditScimGroupUpdateFailedEvent = "scim.group_update_failed"
+	// AuditScimGroupDeletedEvent is logged when SCIM deletes a group.
+	AuditScimGroupDeletedEvent = "scim.group_deleted"
+	// AuditScimGroupDeleteFailedEvent is logged when a SCIM group delete fails.
+	AuditScimGroupDeleteFailedEvent = "scim.group_delete_failed"
+)

@@ -347,7 +347,17 @@ func TestOrgScopedAdmin(t *testing.T) {
 		require.Error(t, err)
 
 		// Promote a second org_admin, then removing a non-last admin is allowed.
-		admin2ID, _ := signupUser()
+		// An org-admin may only enrol an account with a verified email in one of
+		// the org's verified domains, so admin2 lives in one.
+		domain := "lastadmin-" + uuid.NewString() + ".test"
+		asSuperAdmin()
+		_, err = ts.GraphQLProvider.AddVerifiedOrgDomain(ctx, &model.AddVerifiedOrgDomainRequest{OrgID: orgID, Domain: domain})
+		require.NoError(t, err)
+		asAnon()
+		admin2Email := "admin2@" + domain
+		admin2, err := ts.GraphQLProvider.SignUp(ctx, &model.SignUpRequest{Email: &admin2Email, Password: "Password@123", ConfirmPassword: "Password@123"})
+		require.NoError(t, err)
+		admin2ID := admin2.User.ID
 		asUser(admin1Tok)
 		_, err = ts.GraphQLProvider.AddOrgMember(ctx, &model.AddOrgMemberRequest{
 			OrgID:  orgID,

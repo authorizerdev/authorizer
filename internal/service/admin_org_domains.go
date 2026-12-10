@@ -30,16 +30,16 @@ func (p *provider) RequestOrgDomain(ctx context.Context, meta RequestMetadata, p
 	}
 	orgID := strings.TrimSpace(params.OrgID)
 	if orgID == "" {
-		p.logOrgDomainFailure(meta, constants.AuditOrgDomainRequestFailedEvent, orgID)
+		p.logOrgDomainFailure(ctx, meta, constants.AuditOrgDomainRequestFailedEvent, orgID)
 		return nil, nil, InvalidArgument("org_id is required")
 	}
 	domain, err := normalizeDomain(params.Domain)
 	if err != nil {
-		p.logOrgDomainFailure(meta, constants.AuditOrgDomainRequestFailedEvent, orgID)
+		p.logOrgDomainFailure(ctx, meta, constants.AuditOrgDomainRequestFailedEvent, orgID)
 		return nil, nil, err
 	}
 	if err := guardVerifiableDomain(domain); err != nil {
-		p.logOrgDomainFailure(meta, constants.AuditOrgDomainRequestFailedEvent, orgID)
+		p.logOrgDomainFailure(ctx, meta, constants.AuditOrgDomainRequestFailedEvent, orgID)
 		return nil, nil, err
 	}
 	// Rate-limit challenge minting per org, mirroring VerifyOrgDomain — bounds
@@ -53,30 +53,26 @@ func (p *provider) RequestOrgDomain(ctx context.Context, meta RequestMetadata, p
 	}
 	if _, err := p.StorageProvider.GetOrganizationByID(ctx, orgID); err != nil {
 		log.Debug().Err(err).Msg("organization not found")
-		p.logOrgDomainFailure(meta, constants.AuditOrgDomainRequestFailedEvent, orgID)
+		p.logOrgDomainFailure(ctx, meta, constants.AuditOrgDomainRequestFailedEvent, orgID)
 		return nil, nil, NotFound("organization not found")
 	}
 
 	token, err := generateDomainChallengeToken()
 	if err != nil {
 		log.Debug().Err(err).Msg("failed to generate domain challenge token")
-		p.logOrgDomainFailure(meta, constants.AuditOrgDomainRequestFailedEvent, orgID)
+		p.logOrgDomainFailure(ctx, meta, constants.AuditOrgDomainRequestFailedEvent, orgID)
 		return nil, nil, err
 	}
 	if err := p.MemoryStoreProvider.SetCache(challengeKey(orgID, domain), token, int64(domainChallengeTTL.Seconds())); err != nil {
 		log.Debug().Err(err).Msg("failed to store domain challenge")
-		p.logOrgDomainFailure(meta, constants.AuditOrgDomainRequestFailedEvent, orgID)
+		p.logOrgDomainFailure(ctx, meta, constants.AuditOrgDomainRequestFailedEvent, orgID)
 		return nil, nil, err
 	}
 
-	p.AuditProvider.LogEvent(audit.Event{
+	p.logAdminEvent(ctx, meta, audit.Event{
 		Action:       constants.AuditOrgDomainRequestedEvent,
-		Protocol:     meta.Protocol,
-		ActorType:    constants.AuditActorTypeAdmin,
 		ResourceType: constants.AuditResourceTypeOrgDomain,
 		ResourceID:   domain,
-		IPAddress:    meta.IPAddress,
-		UserAgent:    meta.UserAgent,
 	})
 	// The token is returned to the caller (they publish it in DNS) but is NEVER
 	// written to the audit trail.
@@ -101,11 +97,11 @@ func (p *provider) VerifyOrgDomain(ctx context.Context, meta RequestMetadata, pa
 	orgID := strings.TrimSpace(params.OrgID)
 	domain, err := normalizeDomain(params.Domain)
 	if err != nil {
-		p.logOrgDomainFailure(meta, constants.AuditOrgDomainVerifyFailedEvent, orgID)
+		p.logOrgDomainFailure(ctx, meta, constants.AuditOrgDomainVerifyFailedEvent, orgID)
 		return nil, nil, err
 	}
 	if err := guardVerifiableDomain(domain); err != nil {
-		p.logOrgDomainFailure(meta, constants.AuditOrgDomainVerifyFailedEvent, orgID)
+		p.logOrgDomainFailure(ctx, meta, constants.AuditOrgDomainVerifyFailedEvent, orgID)
 		return nil, nil, err
 	}
 	if p.RateLimitProvider != nil {
@@ -122,26 +118,26 @@ func (p *provider) VerifyOrgDomain(ctx context.Context, meta RequestMetadata, pa
 		if existing.OrgID == orgID {
 			return existing.AsAPIOrgDomain(), nil, nil
 		}
-		p.logOrgDomainFailure(meta, constants.AuditOrgDomainVerifyFailedEvent, orgID)
+		p.logOrgDomainFailure(ctx, meta, constants.AuditOrgDomainVerifyFailedEvent, orgID)
 		return nil, nil, errDomainOwnedByAnotherOrg
 	}
 
 	token, err := p.MemoryStoreProvider.GetCache(challengeKey(orgID, domain))
 	if err != nil || token == "" {
 		log.Debug().Err(err).Msg("no pending domain challenge")
-		p.logOrgDomainFailure(meta, constants.AuditOrgDomainVerifyFailedEvent, orgID)
+		p.logOrgDomainFailure(ctx, meta, constants.AuditOrgDomainVerifyFailedEvent, orgID)
 		return nil, nil, FailedPrecondition("no pending verification challenge for this domain; request one first")
 	}
 
 	matched, dnsErr := p.lookupDomainTXTMatches(ctx, domain, token)
 	if dnsErr != nil {
 		log.Debug().Err(dnsErr).Msg("domain TXT lookup failed")
-		p.logOrgDomainFailure(meta, constants.AuditOrgDomainVerifyFailedEvent, orgID)
+		p.logOrgDomainFailure(ctx, meta, constants.AuditOrgDomainVerifyFailedEvent, orgID)
 		return nil, nil, FailedPrecondition("dns verification failed: could not resolve the challenge TXT record")
 	}
 	if !matched {
 		// Leave the challenge in place so the tenant can retry after DNS propagates.
-		p.logOrgDomainFailure(meta, constants.AuditOrgDomainVerifyFailedEvent, orgID)
+		p.logOrgDomainFailure(ctx, meta, constants.AuditOrgDomainVerifyFailedEvent, orgID)
 		return nil, nil, FailedPrecondition("dns verification failed: challenge TXT record not found or does not match")
 	}
 
@@ -152,7 +148,7 @@ func (p *provider) VerifyOrgDomain(ctx context.Context, meta RequestMetadata, pa
 		VerifiedAt: time.Now().Unix(),
 	})
 	if err != nil {
-		p.logOrgDomainFailure(meta, constants.AuditOrgDomainVerifyFailedEvent, orgID)
+		p.logOrgDomainFailure(ctx, meta, constants.AuditOrgDomainVerifyFailedEvent, orgID)
 		if errors.Is(err, schemas.ErrOrgDomainConflict) {
 			return nil, nil, errDomainOwnedByAnotherOrg
 		}
@@ -164,7 +160,7 @@ func (p *provider) VerifyOrgDomain(ctx context.Context, meta RequestMetadata, pa
 	// (unlike a prefix delete, which could clobber a sibling domain's challenge).
 	_ = p.MemoryStoreProvider.SetCache(challengeKey(orgID, domain), "", 1)
 
-	p.logOrgDomainVerified(meta, domain, "dns_txt")
+	p.logOrgDomainVerified(ctx, meta, domain, "dns_txt")
 	return row.AsAPIOrgDomain(), nil, nil
 }
 
@@ -178,21 +174,21 @@ func (p *provider) AddVerifiedOrgDomain(ctx context.Context, meta RequestMetadat
 	}
 	orgID := strings.TrimSpace(params.OrgID)
 	if orgID == "" {
-		p.logOrgDomainFailure(meta, constants.AuditOrgDomainVerifyFailedEvent, orgID)
+		p.logOrgDomainFailure(ctx, meta, constants.AuditOrgDomainVerifyFailedEvent, orgID)
 		return nil, nil, InvalidArgument("org_id is required")
 	}
 	domain, err := normalizeDomain(params.Domain)
 	if err != nil {
-		p.logOrgDomainFailure(meta, constants.AuditOrgDomainVerifyFailedEvent, orgID)
+		p.logOrgDomainFailure(ctx, meta, constants.AuditOrgDomainVerifyFailedEvent, orgID)
 		return nil, nil, err
 	}
 	if err := guardVerifiableDomain(domain); err != nil {
-		p.logOrgDomainFailure(meta, constants.AuditOrgDomainVerifyFailedEvent, orgID)
+		p.logOrgDomainFailure(ctx, meta, constants.AuditOrgDomainVerifyFailedEvent, orgID)
 		return nil, nil, err
 	}
 	if _, err := p.StorageProvider.GetOrganizationByID(ctx, orgID); err != nil {
 		log.Debug().Err(err).Msg("organization not found")
-		p.logOrgDomainFailure(meta, constants.AuditOrgDomainVerifyFailedEvent, orgID)
+		p.logOrgDomainFailure(ctx, meta, constants.AuditOrgDomainVerifyFailedEvent, orgID)
 		return nil, nil, NotFound("organization not found")
 	}
 
@@ -203,7 +199,7 @@ func (p *provider) AddVerifiedOrgDomain(ctx context.Context, meta RequestMetadat
 		VerifiedAt: time.Now().Unix(),
 	})
 	if err != nil {
-		p.logOrgDomainFailure(meta, constants.AuditOrgDomainVerifyFailedEvent, orgID)
+		p.logOrgDomainFailure(ctx, meta, constants.AuditOrgDomainVerifyFailedEvent, orgID)
 		if errors.Is(err, schemas.ErrOrgDomainConflict) {
 			return nil, nil, errDomainOwnedByAnotherOrg
 		}
@@ -212,7 +208,7 @@ func (p *provider) AddVerifiedOrgDomain(ctx context.Context, meta RequestMetadat
 	}
 	// If it was already verified by THIS org, AddOrgDomain returns the existing
 	// row idempotently — no error, correct.
-	p.logOrgDomainVerified(meta, domain, "trusted_assert")
+	p.logOrgDomainVerified(ctx, meta, domain, "trusted_assert")
 	return row.AsAPIOrgDomain(), nil, nil
 }
 
@@ -262,45 +258,33 @@ func (p *provider) DeleteOrgDomain(ctx context.Context, meta RequestMetadata, pa
 	}
 	if err := p.StorageProvider.DeleteOrgDomain(ctx, domain); err != nil {
 		log.Debug().Err(err).Msg("failed to delete org domain")
-		p.logOrgDomainFailure(meta, constants.AuditOrgDomainDeleteFailedEvent, row.OrgID)
+		p.logOrgDomainFailure(ctx, meta, constants.AuditOrgDomainDeleteFailedEvent, row.OrgID)
 		return nil, nil, err
 	}
-	p.AuditProvider.LogEvent(audit.Event{
+	p.logAdminEvent(ctx, meta, audit.Event{
 		Action:       constants.AuditOrgDomainDeletedEvent,
-		Protocol:     meta.Protocol,
-		ActorType:    constants.AuditActorTypeAdmin,
 		ResourceType: constants.AuditResourceTypeOrgDomain,
 		ResourceID:   domain,
-		IPAddress:    meta.IPAddress,
-		UserAgent:    meta.UserAgent,
 	})
 	return &model.Response{Message: "org domain deleted successfully"}, nil, nil
 }
 
 // logOrgDomainVerified records a successful verification, tagging the method
 // (dns_txt / trusted_assert) in the audit metadata. The token is never logged.
-func (p *provider) logOrgDomainVerified(meta RequestMetadata, domain, method string) {
-	p.AuditProvider.LogEvent(audit.Event{
+func (p *provider) logOrgDomainVerified(ctx context.Context, meta RequestMetadata, domain, method string) {
+	p.logAdminEvent(ctx, meta, audit.Event{
 		Action:       constants.AuditOrgDomainVerifiedEvent,
-		Protocol:     meta.Protocol,
-		ActorType:    constants.AuditActorTypeAdmin,
 		ResourceType: constants.AuditResourceTypeOrgDomain,
 		ResourceID:   domain,
-		IPAddress:    meta.IPAddress,
-		UserAgent:    meta.UserAgent,
 		Metadata:     fmt.Sprintf(`{"method":%q}`, method),
 	})
 }
 
 // logOrgDomainFailure records a failed domain admin operation.
-func (p *provider) logOrgDomainFailure(meta RequestMetadata, action, orgID string) {
-	p.AuditProvider.LogEvent(audit.Event{
+func (p *provider) logOrgDomainFailure(ctx context.Context, meta RequestMetadata, action, orgID string) {
+	p.logAdminEvent(ctx, meta, audit.Event{
 		Action:       action,
-		Protocol:     meta.Protocol,
-		ActorType:    constants.AuditActorTypeAdmin,
 		ResourceType: constants.AuditResourceTypeOrgDomain,
 		ResourceID:   orgID,
-		IPAddress:    meta.IPAddress,
-		UserAgent:    meta.UserAgent,
 	})
 }

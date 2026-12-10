@@ -99,7 +99,7 @@ func (p *provider) CreateSAMLServiceProvider(ctx context.Context, meta RequestMe
 		log.Debug().Err(err).Msg("failed AddSAMLServiceProvider")
 		return nil, nil, err
 	}
-	p.auditSAMLIDP(meta, constants.AuditSAMLIDPServiceProviderChangedEvent, saved.ID, "created")
+	p.auditSAMLIDP(ctx, meta, constants.AuditSAMLIDPServiceProviderChangedEvent, saved.ID, "created")
 	return saved.AsAPISAMLServiceProvider(), nil, nil
 }
 
@@ -183,7 +183,7 @@ func (p *provider) UpdateSAMLServiceProvider(ctx context.Context, meta RequestMe
 	if err != nil {
 		return nil, nil, err
 	}
-	p.auditSAMLIDP(meta, constants.AuditSAMLIDPServiceProviderChangedEvent, saved.ID, "updated")
+	p.auditSAMLIDP(ctx, meta, constants.AuditSAMLIDPServiceProviderChangedEvent, saved.ID, "updated")
 	return saved.AsAPISAMLServiceProvider(), nil, nil
 }
 
@@ -201,7 +201,7 @@ func (p *provider) DeleteSAMLServiceProvider(ctx context.Context, meta RequestMe
 	if err := p.StorageProvider.DeleteSAMLServiceProvider(ctx, existing); err != nil {
 		return nil, nil, err
 	}
-	p.auditSAMLIDP(meta, constants.AuditSAMLIDPServiceProviderChangedEvent, existing.ID, "deleted")
+	p.auditSAMLIDP(ctx, meta, constants.AuditSAMLIDPServiceProviderChangedEvent, existing.ID, "deleted")
 	return &model.Response{Message: "service provider deleted"}, nil, nil
 }
 
@@ -289,7 +289,7 @@ func (p *provider) RotateSAMLIDPCert(ctx context.Context, meta RequestMetadata, 
 	if err != nil {
 		return nil, nil, err
 	}
-	p.auditSAMLIDP(meta, constants.AuditSAMLIDPKeyRotatedEvent, newKey.ID, orgID)
+	p.auditSAMLIDP(ctx, meta, constants.AuditSAMLIDPKeyRotatedEvent, newKey.ID, orgID)
 	return asAPISAMLIDPKey(newKey), nil, nil
 }
 
@@ -315,7 +315,7 @@ func (p *provider) RetireSAMLIDPKey(ctx context.Context, meta RequestMetadata, p
 	if _, err := p.StorageProvider.UpdateSAMLIDPKey(ctx, key); err != nil {
 		return nil, nil, err
 	}
-	p.auditSAMLIDP(meta, constants.AuditSAMLIDPKeyRetiredEvent, key.ID, key.OrgID)
+	p.auditSAMLIDP(ctx, meta, constants.AuditSAMLIDPKeyRetiredEvent, key.ID, key.OrgID)
 	return &model.Response{Message: "signing key retired"}, nil, nil
 }
 
@@ -426,15 +426,11 @@ func trimmedRef(s *string) *string {
 }
 
 // auditSAMLIDP records an admin SAML-IdP configuration change.
-func (p *provider) auditSAMLIDP(meta RequestMetadata, action, resourceID, detail string) {
-	p.AuditProvider.LogEvent(audit.Event{
+func (p *provider) auditSAMLIDP(ctx context.Context, meta RequestMetadata, action, resourceID, detail string) {
+	p.logAdminEvent(ctx, meta, audit.Event{
 		Action:       action,
-		Protocol:     meta.Protocol,
-		ActorType:    constants.AuditActorTypeAdmin,
 		ResourceType: constants.AuditResourceTypeOrgSAMLConnection,
 		ResourceID:   resourceID,
 		Metadata:     detail,
-		IPAddress:    meta.IPAddress,
-		UserAgent:    meta.UserAgent,
 	})
 }

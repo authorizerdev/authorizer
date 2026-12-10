@@ -133,14 +133,10 @@ func (p *provider) CreateOrgOIDCConnection(ctx context.Context, meta RequestMeta
 		return nil, nil, err
 	}
 
-	p.AuditProvider.LogEvent(audit.Event{
+	p.logAdminEvent(ctx, meta, audit.Event{
 		Action:       constants.AuditOrgOIDCConnectionCreatedEvent,
-		Protocol:     meta.Protocol,
-		ActorType:    constants.AuditActorTypeAdmin,
 		ResourceType: constants.AuditResourceTypeOrgOIDCConnection,
 		ResourceID:   issuer.ID,
-		IPAddress:    meta.IPAddress,
-		UserAgent:    meta.UserAgent,
 	})
 	return asAPIOrgOIDCConnection(issuer), nil, nil
 }
@@ -206,14 +202,10 @@ func (p *provider) UpdateOrgOIDCConnection(ctx context.Context, meta RequestMeta
 		log.Debug().Err(err).Msg("failed UpdateTrustedIssuer (sso_oidc)")
 		return nil, nil, err
 	}
-	p.AuditProvider.LogEvent(audit.Event{
+	p.logAdminEvent(ctx, meta, audit.Event{
 		Action:       constants.AuditOrgOIDCConnectionUpdatedEvent,
-		Protocol:     meta.Protocol,
-		ActorType:    constants.AuditActorTypeAdmin,
 		ResourceType: constants.AuditResourceTypeOrgOIDCConnection,
 		ResourceID:   updated.ID,
-		IPAddress:    meta.IPAddress,
-		UserAgent:    meta.UserAgent,
 	})
 	return asAPIOrgOIDCConnection(updated), nil, nil
 }
@@ -258,14 +250,10 @@ func (p *provider) DeleteOrgOIDCConnection(ctx context.Context, meta RequestMeta
 		log.Debug().Err(err).Msg("failed DeleteTrustedIssuer (sso_oidc)")
 		return nil, nil, err
 	}
-	p.AuditProvider.LogEvent(audit.Event{
+	p.logAdminEvent(ctx, meta, audit.Event{
 		Action:       constants.AuditOrgOIDCConnectionDeletedEvent,
-		Protocol:     meta.Protocol,
-		ActorType:    constants.AuditActorTypeAdmin,
 		ResourceType: constants.AuditResourceTypeOrgOIDCConnection,
 		ResourceID:   issuer.ID,
-		IPAddress:    meta.IPAddress,
-		UserAgent:    meta.UserAgent,
 	})
 	return &model.Response{Message: "OIDC connection deleted"}, nil, nil
 }

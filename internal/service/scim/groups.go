@@ -2,7 +2,6 @@ package scim
 
 import (
 	"context"
-	"fmt"
 	"strings"
 	"time"
 
@@ -92,6 +91,13 @@ func (p *provider) ensureDisplayNameFree(ctx context.Context, orgID, displayName
 // that instead clashes on displayName with no matching externalId is a
 // uniqueness conflict (ErrGroupConflict → 409), never a silent 200.
 func (p *provider) CreateGroup(ctx context.Context, orgID string, in Group) (*schemas.ScimGroup, bool, error) {
+	var a writeAudit
+	group, existed, err := p.createGroup(ctx, orgID, in, &a)
+	p.recordGroupWrite(ctx, orgID, "create", "", constants.AuditScimGroupCreateFailedEvent, &a, err)
+	return group, existed, err
+}
+
+func (p *provider) createGroup(ctx context.Context, orgID string, in Group, a *writeAudit) (*schemas.ScimGroup, bool, error) {
 	log := p.Log.With().Str("func", "scim.CreateGroup").Str("org_id", orgID).Logger()
 	if p.AuthzEngine == nil {
 		return nil, false, ErrGroupsUnavailable
@@ -122,6 +128,9 @@ func (p *provider) CreateGroup(ctx context.Context, orgID string, in Group) (*sc
 			if err := p.syncMembers(ctx, orgID, existing.ID, in.Members, nil); err != nil {
 				return nil, false, err
 			}
+			// An idempotent re-create may still have renamed the group or synced
+			// its members, so it is recorded as an update.
+			a.set(constants.AuditScimGroupUpdatedEvent, existing.ID)
 			return existing, true, nil
 		}
 	}
@@ -152,8 +161,10 @@ func (p *provider) CreateGroup(ctx context.Context, orgID string, in Group) (*sc
 		return nil, false, err
 	}
 	if err := p.syncMembers(ctx, orgID, created.ID, in.Members, nil); err != nil {
+		a.resourceID = created.ID
 		return nil, false, err
 	}
+	a.set(constants.AuditScimGroupCreatedEvent, created.ID)
 	p.fireGroupEvent(ctx, constants.GroupCreatedWebhookEvent, created)
 	return created, false, nil
 }
@@ -175,6 +186,13 @@ func (p *provider) FindGroupByDisplayName(ctx context.Context, orgID, displayNam
 }
 
 func (p *provider) ReplaceGroup(ctx context.Context, orgID, groupID string, in Group) (*schemas.ScimGroup, error) {
+	var a writeAudit
+	group, err := p.replaceGroup(ctx, orgID, groupID, in, &a)
+	p.recordGroupWrite(ctx, orgID, "replace", groupID, constants.AuditScimGroupUpdateFailedEvent, &a, err)
+	return group, err
+}
+
+func (p *provider) replaceGroup(ctx context.Context, orgID, groupID string, in Group, a *writeAudit) (*schemas.ScimGroup, error) {
 	if p.AuthzEngine == nil {
 		return nil, ErrGroupsUnavailable
 	}
@@ -210,11 +228,19 @@ func (p *provider) ReplaceGroup(ctx context.Context, orgID, groupID string, in G
 	if err := p.replaceMembers(ctx, orgID, groupID, in.Members); err != nil {
 		return nil, err
 	}
+	a.set(constants.AuditScimGroupUpdatedEvent, groupID)
 	p.fireGroupEvent(ctx, constants.GroupUpdatedWebhookEvent, group)
 	return group, nil
 }
 
 func (p *provider) PatchGroup(ctx context.Context, orgID, groupID string, displayName, externalID *string, ops []MemberOp) (*schemas.ScimGroup, error) {
+	var a writeAudit
+	group, err := p.patchGroup(ctx, orgID, groupID, displayName, externalID, ops, &a)
+	p.recordGroupWrite(ctx, orgID, "patch", groupID, constants.AuditScimGroupUpdateFailedEvent, &a, err)
+	return group, err
+}
+
+func (p *provider) patchGroup(ctx context.Context, orgID, groupID string, displayName, externalID *string, ops []MemberOp, a *writeAudit) (*schemas.ScimGroup, error) {
 	if p.AuthzEngine == nil {
 		return nil, ErrGroupsUnavailable
 	}
@@ -271,11 +297,19 @@ func (p *provider) PatchGroup(ctx context.Context, orgID, groupID string, displa
 			}
 		}
 	}
+	a.set(constants.AuditScimGroupUpdatedEvent, groupID)
 	p.fireGroupEvent(ctx, constants.GroupUpdatedWebhookEvent, group)
 	return group, nil
 }
 
 func (p *provider) DeleteGroup(ctx context.Context, orgID, groupID string) error {
+	var a writeAudit
+	err := p.deleteGroup(ctx, orgID, groupID, &a)
+	p.recordGroupWrite(ctx, orgID, "delete", groupID, constants.AuditScimGroupDeleteFailedEvent, &a, err)
+	return err
+}
+
+func (p *provider) deleteGroup(ctx context.Context, orgID, groupID string, a *writeAudit) error {
 	log := p.Log.With().Str("func", "scim.DeleteGroup").Str("org_id", orgID).Str("group_id", groupID).Logger()
 	group, err := p.requireGroup(ctx, orgID, groupID)
 	if err != nil {
@@ -309,6 +343,7 @@ func (p *provider) DeleteGroup(ctx context.Context, orgID, groupID string) error
 	if err := p.StorageProvider.DeleteScimGroup(ctx, group); err != nil {
 		return err
 	}
+	a.set(constants.AuditScimGroupDeletedEvent, groupID)
 	p.fireGroupEvent(ctx, constants.GroupDeletedWebhookEvent, group)
 	return nil
 }
@@ -458,79 +493,6 @@ func dedupTrim(ids []string) []string {
 		out = append(out, id)
 	}
 	return out
-}
-
-// orgFgaPurgePageSize is the ReadTuples page size for purgeOrgFgaTuplesForUser.
-const orgFgaPurgePageSize = 100
-
-// purgeOrgFgaTuplesForUser deletes every FGA tuple that names this user inside
-// this ONE organization, and nothing outside it.
-//
-// This is what actually ends a SCIM-deprovisioned user's access to the org.
-// Deprovisioning used to work by stamping the global user.RevokedTimestamp, and
-// that single flag is what check_permissions, list_permissions and
-// required_relations were relying on. Now that the marker is deliberately
-// withheld for a user who is still active in another organization, the grants
-// themselves have to go, or the deprovision is cosmetic: the membership row says
-// inactive while the tuples keep answering "allowed".
-//
-// Tenant scoping is by the object's org prefix, the same boundary groupObject
-// builds: an org-scoped object id is always "<type>:<orgID>/<rest>", so
-// requiring that prefix cannot reach another org's objects. A tuple whose object
-// carries no org prefix is global and is left alone — it was not this org's
-// grant to give and is not this org's to take.
-func (p *provider) purgeOrgFgaTuplesForUser(ctx context.Context, orgID, userID string) error {
-	if p.AuthzEngine == nil {
-		return nil
-	}
-	orgID = strings.TrimSpace(orgID)
-	userID = strings.TrimSpace(userID)
-	if orgID == "" || userID == "" {
-		return nil
-	}
-	subject := userSubject(userID)
-	// "group:<org>/", "role:<org>/", … — match on the part after the type.
-	orgScope := orgID + "/"
-
-	var stale []engine.TupleKey
-	token := ""
-	for {
-		page, err := p.AuthzEngine.ReadTuples(ctx, engine.ReadTuplesFilter{
-			PageSize:          orgFgaPurgePageSize,
-			ContinuationToken: token,
-		})
-		if err != nil {
-			return fmt.Errorf("read tuples: %w", err)
-		}
-		for _, t := range page.Tuples {
-			// The user may appear on either side: as the subject of a grant, or
-			// as the object of one pointing at the account. Leaving either behind
-			// is a live grant to a dead membership.
-			if t.User != subject && t.Object != subject {
-				continue
-			}
-			other := t.Object
-			if t.Object == subject {
-				other = t.User
-			}
-			if objectOrgScope(other) == orgScope {
-				stale = append(stale, t)
-			}
-		}
-		if page.ContinuationToken == "" {
-			break
-		}
-		token = page.ContinuationToken
-	}
-	if len(stale) == 0 {
-		return nil
-	}
-	if err := p.AuthzEngine.DeleteTuples(ctx, stale); err != nil {
-		return fmt.Errorf("delete %d tuples: %w", len(stale), err)
-	}
-	p.Log.Debug().Str("func", "scim.purgeOrgFgaTuplesForUser").Str("org_id", orgID).
-		Str("user_id", userID).Int("deleted", len(stale)).Msg("purged org fga tuples")
-	return nil
 }
 
 // objectOrgScope returns the "<orgID>/" prefix of an FGA object id, or "" when
