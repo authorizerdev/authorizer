@@ -101,8 +101,12 @@ type Config struct {
 	// EnableGRPCReflection toggles the gRPC server-reflection service.
 	// Default: on (matches the playground). Disable in locked-down prod.
 	EnableGRPCReflection bool
-	// GRPCTLSCert / GRPCTLSKey set the TLS material for the gRPC listener.
-	// When unset and GRPCInsecure is false, the server refuses to start.
+	// GRPCTLSCert / GRPCTLSKey set the TLS material (PEM files) for the gRPC
+	// listener. Both set: the listener serves TLS only. Exactly one set: the
+	// server refuses to start. Neither set: the listener serves cleartext and
+	// logs a startup warning unless GRPCInsecure acknowledges it. The in-process
+	// REST gateway and MCP bridge never use the network, so TLS does not apply
+	// to them.
 	GRPCTLSCert string
 	GRPCTLSKey  string
 
@@ -173,8 +177,10 @@ type Config struct {
 	// CIBAAuthorizationDetailsTypes lists the RFC 9396 authorization_details
 	// types accepted on CIBA requests. Empty refuses all of them.
 	CIBAAuthorizationDetailsTypes []string
-	// GRPCInsecure permits cleartext gRPC. For local dev only; production
-	// should always set TLS material.
+	// GRPCInsecure acknowledges a cleartext gRPC listener (no TLS material set)
+	// and silences the startup warning. For local dev, or when TLS terminates
+	// in front of the listener; production should otherwise set TLS material.
+	// Ignored when TLS material is set.
 	GRPCInsecure bool
 
 	// Database Configurations

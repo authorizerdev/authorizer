@@ -137,9 +137,9 @@ func init() {
 	// listener which defaults to 8081 (and with the HTTP listener on 8080).
 	f.IntVar(&rootArgs.config.GRPCPort, "grpc-port", 9091, "Port the gRPC server listens on")
 	f.BoolVar(&rootArgs.config.EnableGRPCReflection, "enable-grpc-reflection", true, "Enable the gRPC server-reflection service")
-	f.StringVar(&rootArgs.config.GRPCTLSCert, "grpc-tls-cert", "", "Path to the TLS certificate for the gRPC server")
-	f.StringVar(&rootArgs.config.GRPCTLSKey, "grpc-tls-key", "", "Path to the TLS private key for the gRPC server")
-	f.BoolVar(&rootArgs.config.GRPCInsecure, "grpc-insecure", false, "Allow the gRPC server to run without TLS (dev only)")
+	f.StringVar(&rootArgs.config.GRPCTLSCert, "grpc-tls-cert", "", "Path to the PEM TLS certificate for the gRPC listener (requires --grpc-tls-key; when both are set the listener serves TLS only)")
+	f.StringVar(&rootArgs.config.GRPCTLSKey, "grpc-tls-key", "", "Path to the PEM TLS private key for the gRPC listener (requires --grpc-tls-cert)")
+	f.BoolVar(&rootArgs.config.GRPCInsecure, "grpc-insecure", false, "Acknowledge a cleartext gRPC listener when no TLS certificate/key is set, silencing the startup warning (dev only, or TLS terminated in front of the port)")
 
 	// MCP transport. Served at POST /mcp on the main HTTP listener (not its own
 	// port): it is plain HTTP that must be publicly reachable on the same origin
@@ -796,6 +796,12 @@ func runRoot(c *cobra.Command, args []string) {
 		Config:          &rootArgs.config,
 		ServiceProvider: serviceProvider,
 		TokenProvider:   tokenProvider,
+		// Same provider as the HTTP middleware: one per-IP budget across the
+		// HTTP listener and the gRPC listener's unauthenticated (`public`)
+		// methods; authenticated gRPC methods are not limited. (The MCP server
+		// below gets none: it is only reachable through POST /mcp, which the
+		// HTTP middleware limits.)
+		RateLimitProvider: rateLimitProvider,
 	})
 	if err != nil {
 		log.Fatal().Err(err).Msg("failed to create grpc server")

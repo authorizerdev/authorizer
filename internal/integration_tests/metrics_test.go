@@ -234,7 +234,7 @@ func TestGraphQLErrorMetrics(t *testing.T) {
 
 		metricsBody := w2.Body.String()
 		assert.Contains(t, metricsBody, "authorizer_graphql_request_duration_seconds")
-		assert.Contains(t, metricsBody, `authorizer_graphql_errors_total{operation="anonymous"}`)
+		assert.Contains(t, metricsBody, `authorizer_graphql_errors_total{operation="login"}`)
 	})
 
 	t.Run("captures_graphql_errors_with_named_operation", func(t *testing.T) {
@@ -252,8 +252,9 @@ func TestGraphQLErrorMetrics(t *testing.T) {
 		req2, err := http.NewRequest(http.MethodGet, "/metrics", nil)
 		require.NoError(t, err)
 		router.ServeHTTP(w2, req2)
-		loginOpLabel := metrics.GraphQLOperationPrometheusLabel("LoginOp")
-		assert.Contains(t, w2.Body.String(), `authorizer_graphql_errors_total{operation="`+loginOpLabel+`"}`)
+		// Labelled by the root field, not by the client-chosen operation name.
+		assert.Contains(t, w2.Body.String(), `authorizer_graphql_errors_total{operation="login"}`)
+		assert.NotContains(t, w2.Body.String(), `operation="LoginOp"`)
 	})
 }
 

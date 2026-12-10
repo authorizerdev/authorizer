@@ -315,13 +315,18 @@ func (h *httpProvider) gqlDelegatedScopeMiddleware() gql.FieldMiddleware {
 
 // gqlMetricsMiddleware records GraphQL operation duration and errors.
 // It captures errors returned in HTTP 200 responses (GraphQL convention).
+//
+// The metric label is derived from the validated operation's root field
+// (metrics.GraphQLOperationLabel), never from the client-chosen operationName,
+// so a caller cannot mint new label values. The raw name is only logged.
 func (h *httpProvider) gqlMetricsMiddleware() gql.OperationMiddleware {
 	return func(ctx context.Context, next gql.OperationHandler) gql.ResponseHandler {
 		operationName := ""
+		opMetricLabel := metrics.GraphQLOperationOther
 		if oc := gql.GetOperationContext(ctx); oc != nil {
 			operationName = oc.OperationName
+			opMetricLabel = metrics.GraphQLOperationLabel(oc.Operation)
 		}
-		opMetricLabel := metrics.GraphQLOperationPrometheusLabel(operationName)
 		start := time.Now()
 
 		collector := &resolvedFieldsCollector{}
@@ -345,7 +350,7 @@ func (h *httpProvider) gqlMetricsMiddleware() gql.OperationMiddleware {
 
 			opStatus := metrics.OperationStatusOK
 			if len(resp.Errors) > 0 {
-				metrics.RecordGraphQLError(operationName)
+				metrics.RecordGraphQLError(opMetricLabel)
 				opStatus = metrics.OperationStatusError
 			}
 			// Attribute the operation to the GraphQL protocol for the shared

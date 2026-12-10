@@ -247,6 +247,7 @@ service AuthorizerService {
       body: "*"
     };
     option (authorizer.v1.public) = true;
+    option (authorizer.v1.rate_limit_exempt) = true;
   }
 
   rpc ValidateSession(ValidateSessionRequest) returns (ValidateSessionResponse) {
@@ -255,6 +256,7 @@ service AuthorizerService {
       body: "*"
     };
     option (authorizer.v1.public) = true;
+    option (authorizer.v1.rate_limit_exempt) = true;
   }
 
   // === Server discovery + caller authz ===
@@ -263,6 +265,7 @@ service AuthorizerService {
   rpc Meta(MetaRequest) returns (authorizer.v1.Meta) {
     option (google.api.http) = {get: "/v1/meta"};
     option (authorizer.v1.public) = true;
+    option (authorizer.v1.rate_limit_exempt) = true;
     option (authorizer.v1.mcp_tool) = {exposed: true};
   }
 

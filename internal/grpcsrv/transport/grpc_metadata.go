@@ -19,6 +19,7 @@ import (
 	"google.golang.org/grpc/peer"
 
 	"github.com/authorizerdev/authorizer/internal/constants"
+	"github.com/authorizerdev/authorizer/internal/grpcsrv/inprocess"
 	"github.com/authorizerdev/authorizer/internal/parsers"
 	"github.com/authorizerdev/authorizer/internal/service"
 	"github.com/authorizerdev/authorizer/internal/utils"
@@ -30,20 +31,13 @@ import (
 // or via REST through the gateway.
 func MetaFromGRPC(ctx context.Context) service.RequestMetadata {
 	md, _ := metadata.FromIncomingContext(ctx)
-	// Distinguish a REST (grpc-gateway) call from a direct gRPC call: the
-	// gateway injects x-authorizer-transport=rest (see gateway.Handler's
-	// WithMetadata). Absent that marker, the call arrived over pure gRPC.
-	protocol := constants.ProtocolGRPC
-	if firstHeader(md, "x-authorizer-transport") == constants.ProtocolREST {
-		protocol = constants.ProtocolREST
-	}
 	meta := service.RequestMetadata{
 		HostURL:             hostURLFromGRPC(md),
 		IPAddress:           clientIPFromGRPC(ctx, md),
 		UserAgent:           firstHeader(md, "grpcgateway-user-agent", "user-agent"),
 		AuthorizationHeader: firstHeader(md, "authorization", "grpcgateway-authorization"),
 		Cookies:             cookiesFromMetadata(md),
-		Protocol:            protocol,
+		Protocol:            Protocol(ctx),
 	}
 	// Default the host URL when no header was set (pure-gRPC caller, no
 	// proxy headers). The :authority pseudo-header is the gRPC equivalent
@@ -72,13 +66,26 @@ func MetaFromGRPC(ctx context.Context) service.RequestMetadata {
 	return meta
 }
 
-// bufconnNetwork is the Network() reported by google.golang.org/grpc/test/bufconn.
-// The REST surface reaches the gRPC handlers over an in-process bufconn (see
-// package gateway), so this is how a gateway-originated call is told apart from
-// a real network gRPC call. It comes from the transport, not from the caller,
-// which is what makes it safe to branch on: a remote gRPC client cannot present
-// a bufconn peer no matter what metadata it sends.
-const bufconnNetwork = "bufconn"
+// Protocol reports the transport a call arrived over: constants.ProtocolREST
+// for the in-process REST gateway, constants.ProtocolGRPC otherwise.
+//
+// The answer comes from the connection (inprocess.IsGateway), never from
+// metadata. It labels audit events and the api-operations metric, and every
+// metadata key is one a direct gRPC client can set itself.
+func Protocol(ctx context.Context) string {
+	if inprocess.IsGateway(ctx) {
+		return constants.ProtocolREST
+	}
+	return constants.ProtocolGRPC
+}
+
+// ClientIP resolves the caller's address for a gRPC or REST call with the same
+// trusted-proxy rule as the HTTP surface (see clientIPFromGRPC). Used as the
+// per-IP rate-limit key on the gRPC listener.
+func ClientIP(ctx context.Context) string {
+	md, _ := metadata.FromIncomingContext(ctx)
+	return clientIPFromGRPC(ctx, md)
+}
 
 // clientIPFromGRPC resolves the caller's address for a gRPC or REST call.
 //
@@ -146,7 +153,11 @@ func clientIPFromGRPC(ctx context.Context, md metadata.MD) string {
 	peerAddr := ""
 	viaGateway := false
 	if pr, ok := peer.FromContext(ctx); ok && pr.Addr != nil {
-		if pr.Addr.Network() == bufconnNetwork {
+		// The REST surface reaches the gRPC handlers over an in-process
+		// bufconn (see package gateway). That comes from the transport, not
+		// from the caller: a remote gRPC client cannot present a bufconn peer
+		// no matter what metadata it sends.
+		if inprocess.IsInProcessAddr(pr.Addr) {
 			viaGateway = true
 		} else {
 			peerAddr = pr.Addr.String()

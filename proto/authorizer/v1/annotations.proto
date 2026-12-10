@@ -52,4 +52,11 @@ extend google.protobuf.MethodOptions {
   // When true, the auth interceptor allows unauthenticated callers. Use for
   // login, signup, magic-link request, password-reset request, etc.
   bool public = 50004;
+
+  // When true, the gRPC per-IP rate limiter does not charge calls to this
+  // method even though it is `public`. Only for read-only RPCs with no side
+  // effects that guess no user secret and serve as backend hot paths (token
+  // and session validation, server metadata). Has no effect on non-public
+  // methods, which the limiter never charges.
+  bool rate_limit_exempt = 50005;
 }
