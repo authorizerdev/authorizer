@@ -54,6 +54,8 @@ import (
 	"github.com/authorizerdev/authorizer/internal/metrics"
 	"github.com/authorizerdev/authorizer/internal/parsers"
 	"github.com/authorizerdev/authorizer/internal/refs"
+	"github.com/authorizerdev/authorizer/internal/service"
+	"github.com/authorizerdev/authorizer/internal/storage"
 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
 	"github.com/authorizerdev/authorizer/internal/token"
 	"github.com/authorizerdev/authorizer/internal/utils"
@@ -598,7 +600,10 @@ type federatedProfile struct {
 //   - a first-time principal whose email collides with ANY existing account is
 //     rejected fail-closed — never silently linked (account-takeover defense);
 //   - a partial provisioning (user created, federated-identity insert failed) is
-//     rolled back by deleting the orphaned user so a retry is clean.
+//     rolled back by deleting the orphaned user so a retry is clean;
+//   - a new account's email is marked verified only when the upstream attests
+//     it AND its domain is one of this org's verified domains
+//     (emailDomainVerifiedByOrg).
 func (h *httpProvider) jitProvisionFederatedUser(ctx context.Context, orgID, issuer, subject string, profile federatedProfile) (*schemas.User, bool, error) {
 	subject = strings.TrimSpace(subject)
 	if subject == "" {
@@ -646,7 +651,14 @@ func (h *httpProvider) jitProvisionFederatedUser(ctx context.Context, orgID, iss
 	}
 	if email != "" {
 		user.Email = refs.NewStringRef(email)
-		if profile.EmailVerified {
+		// The IdP's own attestation is necessary but not sufficient. An org's
+		// IdP is configured by that org's admin and can assert ANY address, so
+		// it is trusted to vouch only for addresses in a domain THIS org has
+		// verified. Anything else is provisioned unverified: the login still
+		// succeeds, but the account is not a verified identity for that
+		// address, so it cannot be presented as one to relying apps or be
+		// picked up by a later social login for the same address.
+		if profile.EmailVerified && h.emailDomainVerifiedByOrg(ctx, orgID, email) {
 			user.EmailVerifiedAt = &now
 		}
 	}
@@ -691,6 +703,32 @@ func (h *httpProvider) jitProvisionFederatedUser(ctx context.Context, orgID, iss
 		h.Log.Debug().Err(err).Msg("failed to add org membership (non-fatal)")
 	}
 	return user, true, nil
+}
+
+// emailDomainVerifiedByOrg reports whether email's domain is one of orgID's
+// verified domains. The domain goes through the same canonical normalizer as
+// domain verification (lowercase, punycode), and the match is EXACT: a
+// verified "corp.example" does not cover "eu.corp.example" — each subdomain an
+// org wants its IdP to vouch for must be verified on its own. Only verified
+// rows exist in storage (a pending challenge lives in the memory store), so a
+// claimed-but-unproven domain never matches. Any lookup failure reports false,
+// which leaves the account unverified rather than blocking the login.
+func (h *httpProvider) emailDomainVerifiedByOrg(ctx context.Context, orgID, email string) bool {
+	if orgID == "" {
+		return false
+	}
+	domain, err := service.NormalizeEmailDomain(email)
+	if err != nil {
+		return false
+	}
+	row, err := h.StorageProvider.GetOrgDomainByDomain(ctx, domain)
+	if err != nil {
+		if !storage.IsNotFound(err) {
+			h.Log.Debug().Err(err).Msg("org domain lookup failed during SSO provisioning; provisioning email as unverified")
+		}
+		return false
+	}
+	return row != nil && row.OrgID == orgID
 }
 
 // issueSSOSession mints the Authorizer session/tokens, sets the session cookie,

@@ -12,6 +12,7 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 
 	"github.com/authorizerdev/authorizer/internal/config"
 	"github.com/authorizerdev/authorizer/internal/refs"
@@ -31,6 +32,10 @@ type jitStore struct {
 	addFedCalls    int
 	deleteUserCall int
 	failAddFed     bool
+	// orgDomains holds VERIFIED org domains keyed by normalized domain, as
+	// GetOrgDomainByDomain sees them; orgDomainErr simulates a lookup failure.
+	orgDomains   map[string]*schemas.OrgDomain
+	orgDomainErr error
 }
 
 func newJITStore() *jitStore {
@@ -39,7 +44,18 @@ func newJITStore() *jitStore {
 		memberships:  map[string]*schemas.OrgMembership{},
 		usersByID:    map[string]*schemas.User{},
 		usersByEmail: map[string]*schemas.User{},
+		orgDomains:   map[string]*schemas.OrgDomain{},
 	}
+}
+
+func (s *jitStore) GetOrgDomainByDomain(_ context.Context, domain string) (*schemas.OrgDomain, error) {
+	if s.orgDomainErr != nil {
+		return nil, s.orgDomainErr
+	}
+	if d, ok := s.orgDomains[domain]; ok {
+		return d, nil
+	}
+	return nil, fmt.Errorf("org domain not found: %w", gorm.ErrRecordNotFound)
 }
 
 func fedKey(org, iss, sub string) string { return org + "|" + iss + "|" + sub }

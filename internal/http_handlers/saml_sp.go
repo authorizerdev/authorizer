@@ -497,8 +497,12 @@ func extractSAMLProfile(assertion *saml.Assertion, mappingJSON *string) federate
 		}
 	}
 	return federatedProfile{
-		Email:         samlAttr(assertion, mapping["email"]),
-		EmailVerified: true, // an assertion from a trusted corporate IdP asserts the identity
+		Email: samlAttr(assertion, mapping["email"]),
+		// SAML has no email_verified attribute: a validly signed assertion is
+		// the IdP's attestation. It is NOT enough to mark the account verified
+		// — jitProvisionFederatedUser additionally requires the address to be
+		// in one of this org's verified domains.
+		EmailVerified: true,
 		GivenName:     samlAttr(assertion, mapping["given_name"]),
 		FamilyName:    samlAttr(assertion, mapping["family_name"]),
 		Nickname:      samlAttr(assertion, mapping["nickname"]),
