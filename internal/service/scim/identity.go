@@ -2,10 +2,12 @@ package scim
 
 import (
 	"context"
+	"errors"
 	"strings"
 
 	"golang.org/x/net/idna"
 
+	"github.com/authorizerdev/authorizer/internal/constants"
 	"github.com/authorizerdev/authorizer/internal/refs"
 	"github.com/authorizerdev/authorizer/internal/storage"
 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
@@ -77,15 +79,16 @@ const signupMethodSCIM = "scim"
 // because sole membership alone is not ownership: a membership can be created
 // for an account the org has no claim to.
 //
-// The org manages the account when either
+// The org manages the account when any of
 //   - the account was provisioned by SCIM (and, with requireSoleMembership, this
 //     org is the only one it belongs to), or
 //   - the account's current email is in one of this org's verified domains (the
-//     org already controls that mailbox namespace).
+//     org already controls that mailbox namespace), or
+//   - the account exists only through this org's SSO (orgSSOOnlyAccount).
 //
-// A failed domain lookup answers "not managed": every caller then takes the
-// lesser action (refuse the identifier change, leave the global account alone),
-// so an outage can only withhold authority, never grant it.
+// A failed lookup answers "not managed": every caller then takes the lesser
+// action (refuse the identifier change, leave the global account alone), so an
+// outage can only withhold authority, never grant it.
 func (p *provider) orgManagesIdentity(ctx context.Context, orgID string, user *schemas.User) bool {
 	if user == nil {
 		return false
@@ -93,7 +96,68 @@ func (p *provider) orgManagesIdentity(ctx context.Context, orgID string, user *s
 	if scimProvisioned(user) {
 		return true
 	}
-	return p.inVerifiedOrgDomain(ctx, orgID, refs.StringValue(user.Email))
+	if p.inVerifiedOrgDomain(ctx, orgID, refs.StringValue(user.Email)) {
+		return true
+	}
+	return p.orgSSOOnlyAccount(ctx, orgID, user)
+}
+
+// orgSSOOnlyAccount reports whether the account can only be signed into
+// through this organization's SSO, so the org's IdP is already the sole
+// authority over it. All three must hold:
+//
+//   - its only sign-in method is SSO (signup methods are nothing but "sso": no
+//     password, magic link, social login or passkey the user set up themselves);
+//   - it has a federated identity at THIS org (it was JIT-provisioned, or
+//     linked, by this org's SSO connection — not another org's);
+//   - this org is its only organization (no membership, active or not,
+//     anywhere else).
+//
+// An account that also has a credential of its own, or that another
+// organization relies on, is never managed through this rule.
+func (p *provider) orgSSOOnlyAccount(ctx context.Context, orgID string, user *schemas.User) bool {
+	if !ssoOnlySignup(user) {
+		return false
+	}
+	log := p.Log.With().Str("func", "scim.orgSSOOnlyAccount").Str("org_id", orgID).Str("user_id", user.ID).Logger()
+	identities, err := p.StorageProvider.ListFederatedIdentitiesByUserID(ctx, user.ID)
+	if err != nil {
+		log.Warn().Err(err).Msg("federated identity lookup failed; treating the account as not managed by the org")
+		return false
+	}
+	linked := false
+	for _, fi := range identities {
+		if fi != nil && fi.OrgID == orgID {
+			linked = true
+			break
+		}
+	}
+	if !linked {
+		return false
+	}
+	if err := p.requireSoleMembership(ctx, orgID, user.ID); err != nil {
+		if !errors.Is(err, ErrSharedIdentifier) {
+			log.Warn().Err(err).Msg("membership lookup failed; treating the account as not managed by the org")
+		}
+		return false
+	}
+	return true
+}
+
+// ssoOnlySignup reports whether every signup method on the account is SSO.
+func ssoOnlySignup(user *schemas.User) bool {
+	found := false
+	for _, m := range strings.Split(user.SignupMethods, ",") {
+		m = strings.TrimSpace(m)
+		if m == "" {
+			continue
+		}
+		if m != constants.AuthRecipeMethodSSO {
+			return false
+		}
+		found = true
+	}
+	return found
 }
 
 // inVerifiedOrgDomain is EmailInVerifiedOrgDomain with a lookup failure logged

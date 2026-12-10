@@ -401,3 +401,21 @@ func TestSCIMWrites_AuditFailureDoesNotFailTheWrite(t *testing.T) {
 	_, _, err := p.CreateUser(context.Background(), "org-a", User{UserName: "a@acme.test", Active: true})
 	require.NoError(t, err)
 }
+
+func TestSSOOnlySignup(t *testing.T) {
+	for methods, want := range map[string]bool{
+		"sso":                  true,
+		" sso , sso":           true,
+		"":                     false,
+		"scim":                 false,
+		"sso,basic_auth":       false,
+		"basic_auth,sso":       false,
+		"sso,magic_link_login": false,
+		"sso,webauthn":         false,
+		"google":               false,
+	} {
+		if got := ssoOnlySignup(&schemas.User{SignupMethods: methods}); got != want {
+			t.Errorf("ssoOnlySignup(%q) = %v, want %v", methods, got, want)
+		}
+	}
+}
