@@ -266,7 +266,7 @@ func TestUserIdentifierLifecycle(t *testing.T) {
 				email := uniqueLocal("orphan") + "@example.com"
 				// A claim with no user behind it, as a crash between claim and
 				// insert would leave.
-				key := identityKindEmail + ":" + email
+				key := claimKey(identityKindEmail, email)
 				orphan := &schemas.SessionToken{ID: claimRowID(key), UserID: claimUserID(key), KeyName: key,
 					Token: uuid.NewString(), ExpiresAt: identityClaimExpiresAt,
 					CreatedAt: time.Now().Add(-2 * staleClaimAge).Unix(), UpdatedAt: time.Now().Unix()}
@@ -285,7 +285,7 @@ func TestUserIdentifierLifecycle(t *testing.T) {
 				holderWait = 200 * time.Millisecond
 				t.Cleanup(func() { holderWait = prevWait })
 				email := uniqueLocal("inflight") + "@example.com"
-				key := identityKindEmail + ":" + email
+				key := claimKey(identityKindEmail, email)
 				now := time.Now().Unix()
 				inflight := &schemas.SessionToken{ID: claimRowID(key), UserID: claimUserID(key), KeyName: key,
 					Token: uuid.NewString(), ExpiresAt: identityClaimExpiresAt, CreatedAt: now, UpdatedAt: now}

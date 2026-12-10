@@ -2,6 +2,8 @@ package storage
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -41,11 +43,11 @@ import (
 // under a reserved user_id, with a deterministic UUIDv5 primary key derived
 // from the claimed value. No new table, so no schema change on any backend.
 //
-// A claim row: id = UUIDv5 of "<kind>:<value>", user_id =
-// identityClaimNamespace + that id (one claim per user_id, so the user_id
-// index lookup is a point read on every backend rather than a scan of one
-// shared partition), key_name = "<kind>:<value>", token = the owning user's
-// id, expires_at = far future (never reaped).
+// A claim row: key_name = "<kind>:<hex sha256 of the normalised value>" (see
+// claimKey), id = UUIDv5 of that key, user_id = identityClaimNamespace + that
+// id (one claim per user_id, so the user_id index lookup is a point read on
+// every backend rather than a scan of one shared partition), token = the
+// owning user's id, expires_at = far future (never reaped).
 //
 // The claim is released when the owner is deleted or changes the identifier,
 // and when the write it guarded fails. A claim left behind by a crash between
@@ -121,7 +123,18 @@ type identifier struct {
 	raw string
 }
 
-func (i identifier) key() string { return i.kind + ":" + i.value }
+func (i identifier) key() string { return claimKey(i.kind, i.value) }
+
+// claimKey is the key_name of the claim on value: the kind and the hex SHA-256
+// of the (normalised) value, never the value itself. It is a fixed 70
+// characters whatever the value's length, so it always fits the 255-character
+// key_name column (a valid email address alone may be 254), and the table
+// holds no plaintext email address or phone number. The row id and user_id
+// derive from this key (claimRowID, claimUserID).
+func claimKey(kind, value string) string {
+	sum := sha256.Sum256([]byte(value))
+	return kind + ":" + hex.EncodeToString(sum[:])
+}
 
 func (i identifier) takenErr() error {
 	if i.kind == identityKindPhone {

@@ -120,6 +120,11 @@ func getTestDBConfig(dbType string) *config.Config {
 		// Must be a client-routable host (not bind address 0.0.0.0); matches integration_tests getDBURL.
 		cfg.DatabaseURL = "http://127.0.0.1:8000"
 	}
+	// TEST_DB_URL_<DBTYPE> (e.g. TEST_DB_URL_POSTGRES) points a backend at a
+	// database on a non-default address.
+	if v := os.Getenv("TEST_DB_URL_" + strings.ToUpper(dbType)); v != "" {
+		cfg.DatabaseURL = v
+	}
 
 	return cfg
 }
