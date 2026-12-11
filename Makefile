@@ -6,7 +6,7 @@ DOCKER_IMAGE ?= quay.io/authorizer/authorizer:$(VERSION)
 # Full module test run. Storage provider tests honour TEST_DBS (defaults to all).
 # Integration tests and memory_store/db tests always use SQLite.
 # Redis memory_store tests run only when TEST_ENABLE_REDIS=1.
-GO_TEST_ALL := go test -p 1 -v ./...
+GO_TEST_ALL := go test -p 1 -v -timeout 30m ./...
 # Pinned to a release line so the suite does not move under us.
 COCKROACH_IMAGE := cockroachdb/cockroach:latest-v24.3
 MYSQL_IMAGE := mysql:8.0.40
