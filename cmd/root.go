@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -889,8 +890,10 @@ func runRoot(c *cobra.Command, args []string) {
 		return svr.Run(ctx)
 	})
 
-	// Setup signal handler to allow for graceful termination
-	sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt)
+	// Setup signal handler to allow for graceful termination. SIGTERM is how
+	// container runtimes, Kubernetes and systemd stop a process; without it
+	// they killed the server outright, skipping the drain below.
+	sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 
 	// Wait for interrupt or failure in errgroup.
 	select {
