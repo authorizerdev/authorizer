@@ -277,6 +277,10 @@ func TestStorageProvider(t *testing.T) {
 				testDeleteUserCascade(t, ctx, provider)
 			})
 
+			t.Run("Session Token Lookup Among Several Tokens", func(t *testing.T) {
+				testSessionTokenLookupAmongSeveral(t, ctx, provider)
+			})
+
 			t.Run("Anchored Session Token Delete", func(t *testing.T) {
 				testAnchoredSessionTokenDelete(t, ctx, provider)
 			})
@@ -423,6 +427,46 @@ func testAddUserUniquenessWithEmailAndPhone(t *testing.T, ctx context.Context, p
 		require.Error(t, err, "duplicate phone must be rejected even when the email differs")
 		assert.Contains(t, err.Error(), "user with given phone number already exists")
 	})
+}
+
+// testSessionTokenLookupAmongSeveral pins that GetSessionTokenByUserIDAndKey
+// finds a token by its key whatever other tokens the same user holds. A login
+// writes several (session, access, refresh), so a backend that applied its
+// result limit before filtering by key returned "not found" for any token that
+// was not the first one stored for the user.
+func testSessionTokenLookupAmongSeveral(t *testing.T, ctx context.Context, provider Provider) {
+	userID := "basic_auth:lookup-" + uuid.New().String()
+	keys := []string{"session_token_a", "access_token_b", "refresh_token_c", "session_token_d"}
+	for _, key := range keys {
+		require.NoError(t, provider.AddSessionToken(ctx, &schemas.SessionToken{
+			UserID:    userID,
+			KeyName:   key,
+			Token:     "tok_" + key,
+			ExpiresAt: time.Now().Add(60 * time.Second).Unix(),
+		}))
+	}
+	for _, key := range keys {
+		got, err := provider.GetSessionTokenByUserIDAndKey(ctx, userID, key)
+		require.NoError(t, err, "token %q should be found", key)
+		assert.Equal(t, "tok_"+key, got.Token)
+	}
+	_, err := provider.GetSessionTokenByUserIDAndKey(ctx, userID, "missing_key")
+	assert.Error(t, err)
+
+	// MFA sessions are looked up the same way.
+	mfaUserID := "mfa-lookup-" + uuid.New().String()
+	mfaKeys := []string{"mfa_a", "mfa_b", "mfa_c"}
+	for _, key := range mfaKeys {
+		require.NoError(t, provider.AddMFASession(ctx, &schemas.MFASession{
+			UserID:    mfaUserID,
+			KeyName:   key,
+			ExpiresAt: time.Now().Add(60 * time.Second).Unix(),
+		}))
+	}
+	for _, key := range mfaKeys {
+		_, err := provider.GetMFASessionByUserIDAndKey(ctx, mfaUserID, key)
+		require.NoError(t, err, "MFA session %q should be found", key)
+	}
 }
 
 // testAnchoredSessionTokenDelete asserts DeleteAllSessionTokensByUserID deletes
