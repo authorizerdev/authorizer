@@ -28,6 +28,21 @@ func assertOTPsCoexist(t *testing.T, p Provider) {
 	run := uuid.NewString()[:8]
 	emails := []string{"otp-a-" + run + "@example.com", "otp-b-" + run + "@example.com"}
 	phones := []string{"+1555" + run[:4] + "001", "+1555" + run[:4] + "002"}
+	// Remove what this test stored: test packages share one database per
+	// backend, and leftover OTP rows with an empty phone_number break a later
+	// test that adds a UNIQUE constraint on that column.
+	t.Cleanup(func() {
+		for _, e := range emails {
+			if o, err := p.GetOTPByEmail(ctx, e); err == nil {
+				_ = p.DeleteOTP(ctx, o)
+			}
+		}
+		for _, ph := range phones {
+			if o, err := p.GetOTPByPhoneNumber(ctx, ph); err == nil {
+				_ = p.DeleteOTP(ctx, o)
+			}
+		}
+	})
 	for i, e := range emails {
 		_, err := p.UpsertOTP(ctx, &schemas.OTP{Email: e, Otp: "11111" + string(rune('0'+i)), ExpiresAt: exp})
 		require.NoError(t, err, "email OTP %d must be stored while others are pending", i)
