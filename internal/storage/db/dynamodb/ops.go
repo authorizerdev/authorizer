@@ -233,11 +233,26 @@ func (p *provider) queryEqLimit(ctx context.Context, table, indexName, pkAttr, p
 	if filter != nil {
 		in.FilterExpression = expr.Filter()
 	}
-	res, err := p.client.Query(ctx, in)
-	if err != nil {
-		return nil, err
+	if filter != nil {
+		// Limit applies before the filter, so page until enough filtered items.
+		in.Limit = nil
 	}
-	return res.Items, nil
+	var items []map[string]types.AttributeValue
+	for {
+		res, err := p.client.Query(ctx, in)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, res.Items...)
+		if int32(len(items)) >= limit || res.LastEvaluatedKey == nil {
+			break
+		}
+		in.ExclusiveStartKey = res.LastEvaluatedKey
+	}
+	if int32(len(items)) > limit {
+		items = items[:limit]
+	}
+	return items, nil
 }
 
 // queryEqUntil pages through the pkAttr=pkVal partition (like queryEq) but
