@@ -18,13 +18,25 @@ import (
 
 // One-time migration of the user identifiers written by releases that did not
 // normalise emails. New starts it in the background (startUserIdentifierMigration)
-// so startup never waits for it: until it reaches a row, the lookups resolve
-// that row by the address exactly as stored, as the older release did.
+// so startup never waits for it.
 //
-// Bookkeeping reuses the identity guard's storage: rows in
-// authorizer_session_tokens under a reserved user_id, written with the
-// first-writer-wins ClaimSessionToken. No new table, so no schema change.
+// It never rewrites a user row. Each row whose stored email is not in
+// normalised form gets a CLAIM on its normalised address (the identity guard's
+// first-writer-wins row, see user_identity.go) naming that row's user as the
+// owner. The guard resolves an address typed in any case through that claim,
+// and refuses the address to every other account. Leaving the rows as stored
+// keeps them working, unchanged, for instances still on an older release
+// during a rolling upgrade (which compare emails byte-for-byte) and after a
+// rollback; rewriting them would refuse those users on the older release and
+// free the old form for a duplicate signup there.
 //
+// Bookkeeping reuses the same storage: rows in authorizer_session_tokens under
+// a reserved user_id, written with ClaimSessionToken. No new table, so no
+// schema change.
+//
+//   - The STARTED row records when the migration first ran. The guard uses it
+//     to tell a pre-existing account from one an older release created later
+//     (see identityGuard.GetUserByEmail).
 //   - The DONE row records that the migration completed. Its presence makes
 //     every later start skip it with a single point read — no scan.
 //   - The LOCK row makes one instance run it while others start. An instance
@@ -36,10 +48,9 @@ import (
 //
 // The migration makes two passes, migrationRecheckDelay apart, and records
 // completion only after the second. During a rolling upgrade, instances still
-// on an older release keep writing un-normalised emails after the first pass;
-// the second pass catches the rows they wrote in the meantime. Rows an older
-// release writes after the second pass started are not normalised (see
-// migrateUserIdentifiers).
+// on an older release keep writing rows after the first pass; the second pass
+// claims the rows they wrote in the meantime. Rows an older release writes
+// after the second pass started are not claimed (see migrateUserIdentifiers).
 const (
 	migrationNamespace = "__authorizer_migration__"
 	// userIdentifiersMigration names this migration. Bump the suffix only to
@@ -231,6 +242,7 @@ func runUserIdentifierMigration(ctx context.Context, p Provider, log *zerolog.Lo
 		}
 		return false
 	}
+	recordMigrationStart(runCtx, p, log, owner)
 	log.Info().Msg("user identifier migration: started in the background")
 	if !migrateUserIdentifiersOnce(runCtx, p, log) {
 		if !stopped() {
@@ -345,63 +357,45 @@ func releaseMigrationLock(ctx context.Context, p Provider, owner string) {
 	}
 }
 
-// migrateUserIdentifiersOnce is one pass: it lower-cases
-// (schemas.NormalizeEmail) the email of every user row written before emails
-// were normalised, so those users are found by the normalised lookups — they
-// keep logging in, resetting their password and receiving OTPs whatever case
-// they type — and a case-variant signup or email change is refused for them
-// like for everyone else.
+// migrateUserIdentifiersOnce is one pass: it claims the normalised address of
+// every user row written before emails were normalised, for that row's user,
+// so the guard finds those users whatever case they type and refuses a
+// case-variant signup or email change for their address like for everyone
+// else. Rows are never rewritten (see the comment at the top of this file).
 //
-// Accounts are never merged or deleted. When normalising would give two
-// accounts the same address — two stored case variants of one address, or a
-// variant of an address another account already stores in normalised form —
-// every account involved is left exactly as it is and a warning names their
-// ids so an operator can resolve it. Such a legacy row still resolves when the
-// address is typed exactly as stored (see identityGuard.GetUserByEmail), and
-// the normalised address is claimed for one of them (the identity guard's
-// claim, see user_identity.go), so no new account can take it in any case.
+// Accounts are never merged or deleted. When two accounts already hold one
+// address — two stored case variants of it, or a variant of an address another
+// account stores in normalised form — the claim goes to one of them (the
+// normalised row when there is one) and a warning names both ids so an
+// operator can resolve it. Each still resolves when its address is typed
+// exactly as stored (see identityGuard.GetUserByEmail), and no new account can
+// take the address in any case.
 //
-// The users table is read in pages (migrationPageSize), twice, so memory does
-// not grow with the number of users:
-//
-//  1. Claim: each un-normalised row claims its normalised address, exactly as
-//     a signup would. A row whose address another account already holds — a
-//     normalised row, or the claim of another case variant — is a collision.
-//  2. Normalise: each row that holds its claim and is in no collision is
-//     lower-cased, and a pending email OTP stored under its old form is moved
-//     to the new one.
-//
-// Only the normalised addresses of collisions are kept in memory, and the
-// claims taken in step 1 stay, as a signup's would. Rows already normalised
-// are not touched and need no claim: the guard's duplicate check looks the
-// normalised form up directly.
-//
-// Pending verification requests are deliberately left as stored: their emailed
-// token is checked against the request's email byte-for-byte, so rewriting it
-// would invalidate links already sent; their lookups try the address as given
-// first.
+// The users table is read in pages (migrationPageSize), so memory does not
+// grow with the number of users. Rows already stored in normalised form need
+// no claim: the guard's lookups find them directly.
 //
 // It reports whether every row was handled; if not, the caller does not
 // record completion and the next start runs it again.
 func migrateUserIdentifiersOnce(ctx context.Context, p Provider, log *zerolog.Logger) bool {
 	g := newIdentityGuard(p, log)
-	collided := map[string]struct{}{}
 	complete := true
+	claimed, collisions := 0, 0
 	warnCollision := func(userID, otherID string) {
+		collisions++
 		log.Warn().Str("user_id", userID).Str("other_user_id", otherID).
 			Msg("user identifier migration: this account stores a case variant of an email address another account holds; left unchanged — resolve manually")
 	}
 
-	claimed, err := forEachUnnormalizedUser(ctx, p, log, "claim", func(u *schemas.User) {
+	seen, err := forEachUnnormalizedUser(ctx, p, log, "claim", func(u *schemas.User) {
 		norm := schemas.NormalizeEmail(*u.Email)
 		other, err := otherHolder(ctx, p, norm, u.ID)
 		if err != nil {
-			log.Warn().Err(err).Str("user_id", u.ID).Msg("user identifier migration: lookup failed; row left unchanged")
+			log.Warn().Err(err).Str("user_id", u.ID).Msg("user identifier migration: lookup failed; row not claimed")
 			complete = false
 			return
 		}
 		if other != "" {
-			collided[norm] = struct{}{}
 			warnCollision(u.ID, other)
 			if !claimLegacyEmail(ctx, p, log, norm, other) {
 				complete = false
@@ -411,15 +405,15 @@ func migrateUserIdentifiersOnce(ctx context.Context, p Provider, log *zerolog.Lo
 		id := identifier{kind: identityKindEmail, value: norm}
 		switch err := g.claim(ctx, id, u.ID); {
 		case err == nil:
+			claimed++
 		case errors.Is(err, ErrUserEmailTaken):
-			collided[norm] = struct{}{}
 			holder := ""
 			if row, gerr := p.GetSessionTokenByUserIDAndKey(ctx, claimUserID(id.key()), id.key()); gerr == nil {
 				holder = row.Token
 			}
 			warnCollision(u.ID, holder)
 		default:
-			log.Warn().Err(err).Str("user_id", u.ID).Msg("user identifier migration: could not claim the email address; row left unchanged")
+			log.Warn().Err(err).Str("user_id", u.ID).Msg("user identifier migration: could not claim the email address")
 			complete = false
 		}
 	})
@@ -427,66 +421,7 @@ func migrateUserIdentifiersOnce(ctx context.Context, p Provider, log *zerolog.Lo
 		log.Warn().Err(err).Msg("user identifier migration: could not list users")
 		return false
 	}
-
-	normalized, skipped := 0, 0
-	_, err = forEachUnnormalizedUser(ctx, p, log, "normalise", func(u *schemas.User) {
-		norm := schemas.NormalizeEmail(*u.Email)
-		if _, ok := collided[norm]; ok {
-			skipped++
-			return
-		}
-		// An older release may have stored norm for another account since
-		// step 1.
-		other, err := otherHolder(ctx, p, norm, u.ID)
-		if err != nil {
-			log.Warn().Err(err).Str("user_id", u.ID).Msg("user identifier migration: lookup failed; row left unchanged")
-			complete = false
-			return
-		}
-		if other != "" {
-			skipped++
-			warnCollision(u.ID, other)
-			return
-		}
-		key := identifier{kind: identityKindEmail, value: norm}.key()
-		row, err := p.GetSessionTokenByUserIDAndKey(ctx, claimUserID(key), key)
-		if err != nil {
-			if !IsNotFound(err) {
-				log.Warn().Err(err).Str("user_id", u.ID).Msg("user identifier migration: could not read the email claim; row left unchanged")
-				complete = false
-			}
-			// No claim: the row appeared after step 1. The next pass claims it.
-			return
-		}
-		if !ownerMatches(row.Token, u.ID) {
-			return // claimed for another account: handled as a collision
-		}
-		full, err := p.GetUserByID(ctx, u.ID)
-		if err != nil {
-			if !IsNotFound(err) {
-				log.Warn().Err(err).Str("user_id", u.ID).Msg("user identifier migration: could not load user; row left unchanged")
-				complete = false
-			}
-			return
-		}
-		if !schemas.EmailNeedsNormalization(full.Email) || schemas.NormalizeEmail(*full.Email) != norm {
-			return // changed since it was listed
-		}
-		stored := *full.Email
-		full.Email = &norm
-		if _, err := p.UpdateUser(ctx, full); err != nil {
-			log.Warn().Err(err).Str("user_id", u.ID).Msg("user identifier migration: update failed; row left unchanged")
-			complete = false
-			return
-		}
-		normalized++
-		moveEmailOTP(ctx, p, log, stored, norm)
-	})
-	if err != nil {
-		log.Warn().Err(err).Msg("user identifier migration: could not list users")
-		return false
-	}
-	log.Info().Int("mixed_case_users", claimed).Int("normalized", normalized).Int("left_unchanged", skipped).
+	log.Info().Int("mixed_case_users", seen).Int("claimed", claimed).Int("left_unchanged", collisions).
 		Msg("user identifier migration: pass finished")
 	return complete
 }
@@ -529,31 +464,6 @@ func forEachUnnormalizedUser(ctx context.Context, p Provider, log *zerolog.Logge
 	}
 }
 
-// moveEmailOTP re-stores a pending email OTP kept under from (a user's email
-// before normalisation) under to, so the lookups by the user's now-normalised
-// email find it. Best effort: an OTP is short-lived, and one that is lost only
-// means requesting a new code.
-func moveEmailOTP(ctx context.Context, p Provider, log *zerolog.Logger, from, to string) {
-	otp, err := p.GetOTPByEmail(ctx, from)
-	if err != nil || otp.Email != from || otp.ExpiresAt <= time.Now().Unix() {
-		// None, an error, a case-insensitive match of another row (the
-		// collation already resolves it), or expired.
-		return
-	}
-	if _, err := p.GetOTPByEmail(ctx, to); !IsNotFound(err) {
-		return // one under the normalised form is newer, or the lookup failed
-	}
-	// Delete first: a backend may hold a unique index on a column both rows
-	// share (MongoDB's phone_number, empty on email OTPs).
-	if err := p.DeleteOTP(ctx, otp); err != nil {
-		log.Debug().Err(err).Msg("user identifier migration: could not move a pending OTP")
-		return
-	}
-	if _, err := p.UpsertOTP(ctx, &schemas.OTP{Email: to, PhoneNumber: otp.PhoneNumber, Otp: otp.Otp, ExpiresAt: otp.ExpiresAt}); err != nil {
-		log.Debug().Err(err).Msg("user identifier migration: could not move a pending OTP; the user requests a new code")
-	}
-}
-
 // claimLegacyEmail claims the normalised address norm for ownerID, so the
 // identity guard refuses it to every other account even though no row stores
 // it in normalised form. It reports false only when the claim could not be
@@ -582,6 +492,12 @@ func claimLegacyEmail(ctx context.Context, p Provider, log *zerolog.Logger, norm
 	return false
 }
 
+// emailVariantLister is implemented by backends that can list the users whose
+// email compares equal to an address under the database's own collation.
+type emailVariantLister interface {
+	ListUsersByEmail(ctx context.Context, email string) ([]*schemas.User, error)
+}
+
 // otherHolder returns the id of a user other than selfID whose email is norm
 // (already normalised), or "" when there is none.
 //
@@ -589,7 +505,9 @@ func claimLegacyEmail(ctx context.Context, p Provider, log *zerolog.Logger, norm
 // byte-for-byte. Under a case-insensitive SQL collation (MySQL, MariaDB and SQL
 // Server by default) that lookup may return selfID's own mixed-case row while
 // another row stores norm, so when the lookup matched a row whose stored email
-// is not byte-equal to norm, every case-insensitive match is examined.
+// is not byte-equal to norm, every case-insensitive match is examined: through
+// the email index when the backend offers ListUsersByEmail (SQL), else through
+// ListUsers' substring search, which scans the table.
 func otherHolder(ctx context.Context, p Provider, norm, selfID string) (string, error) {
 	holder, err := p.GetUserByEmail(ctx, norm)
 	if err != nil {
@@ -604,7 +522,12 @@ func otherHolder(ctx context.Context, p Provider, norm, selfID string) (string, 
 	if refs.StringValue(holder.Email) == norm {
 		return "", nil
 	}
-	users, _, err := p.ListUsers(ctx, &model.Pagination{Limit: 100}, schemas.ListUsersOptions{Query: norm})
+	var users []*schemas.User
+	if l, ok := p.(emailVariantLister); ok {
+		users, err = l.ListUsersByEmail(ctx, norm)
+	} else {
+		users, _, err = p.ListUsers(ctx, &model.Pagination{Limit: 100}, schemas.ListUsersOptions{Query: norm})
+	}
 	if err != nil {
 		return "", err
 	}
@@ -614,4 +537,31 @@ func otherHolder(ctx context.Context, p Provider, norm, selfID string) (string, 
 		}
 	}
 	return "", nil
+}
+
+// migrationStartKey names the row recording when the migration first ran.
+const migrationStartKey = userIdentifiersMigration + ":started"
+
+// recordMigrationStart stores the STARTED row unless one exists: the first
+// run's time is the one that counts. Best effort: without it the guard treats
+// every account as pre-existing, as it did before this row existed.
+func recordMigrationStart(ctx context.Context, p Provider, log *zerolog.Logger, owner string) {
+	row := migrationRow(migrationStartKey)
+	row.Token = owner
+	if ok, err := p.ClaimSessionToken(ctx, row); !ok && err != nil {
+		if _, gerr := p.GetSessionTokenByUserIDAndKey(ctx, row.UserID, row.KeyName); gerr != nil {
+			log.Warn().Err(err).Msg("user identifier migration: could not record its start")
+		}
+	}
+}
+
+// migrationStartedAt returns the Unix time the migration first ran, or 0 when
+// it has not (or the row cannot be read).
+func migrationStartedAt(ctx context.Context, p Provider) int64 {
+	row := migrationRow(migrationStartKey)
+	got, err := p.GetSessionTokenByUserIDAndKey(ctx, row.UserID, row.KeyName)
+	if err != nil {
+		return 0
+	}
+	return got.CreatedAt
 }

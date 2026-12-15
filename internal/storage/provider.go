@@ -616,8 +616,9 @@ func New(config *config.Config, deps *Dependencies) (Provider, error) {
 		return nil, err
 	}
 	// Put the identity guard (email normalisation, atomic email/phone
-	// uniqueness) in front of the backend, and lower-case the emails stored by
-	// releases that did not normalise them in the background; Close stops it.
+	// uniqueness) in front of the backend, and claim, in the background, the
+	// mixed-case emails stored by releases that did not normalise them, so they
+	// resolve in any letter case (rows are never rewritten); Close stops it.
 	// See user_identity.go and email_normalization.go.
 	guard := newIdentityGuard(provider, deps.Log)
 	if autoMigrateUserIdentifiers {

@@ -29,8 +29,8 @@ func TestMain(m *testing.M) {
 }
 
 // scansPerRun is the number of full user scans one completed migration makes:
-// two passes of two steps (claim, normalise).
-const scansPerRun = 4
+// two passes of one step (claim).
+const scansPerRun = 2
 
 // scanCounter counts the full user scans the identifier migration starts, can
 // make them fail, and can run a hook when a scan has read its last page.
@@ -59,7 +59,7 @@ func (c *scanCounter) ListUsersWithUnnormalizedEmail(ctx context.Context, cursor
 }
 
 func resetMigrationState(ctx context.Context, p Provider) {
-	for _, suffix := range []string{":done", ":lock"} {
+	for _, suffix := range []string{":done", ":lock", ":started"} {
 		r := migrationRow(userIdentifiersMigration + suffix)
 		_, _ = p.DeleteSessionTokenByUserIDAndKey(ctx, r.UserID, r.KeyName)
 	}
@@ -187,7 +187,7 @@ func TestUserIdentifierMigrationRunsOnce(t *testing.T) {
 					defer close(finished)
 					migrateUserIdentifiers(runCtx, c, &logger)
 				}()
-				require.Eventually(t, func() bool { return c.scans.Load() == 2 }, 10*time.Second, 10*time.Millisecond,
+				require.Eventually(t, func() bool { return c.scans.Load() == scansPerRun/2 }, 10*time.Second, 10*time.Millisecond,
 					"the first pass runs")
 				cancel()
 				select {
@@ -243,7 +243,8 @@ func TestUserIdentifierMigrationRenewsItsLock(t *testing.T) {
 
 // TestUserIdentifierMigrationSecondPass: a mixed-case row an older release
 // writes after the first pass (a replica not yet upgraded, during a rolling
-// upgrade) is normalised by the second pass before completion is recorded.
+// upgrade) is claimed by the second pass before completion is recorded, and
+// left exactly as stored.
 func TestUserIdentifierMigrationSecondPass(t *testing.T) {
 	shortenMigrationTimings(t, 50*time.Millisecond, 15*time.Minute)
 	for _, dbType := range getTestDBTypes() {
@@ -270,7 +271,7 @@ func TestUserIdentifierMigrationSecondPass(t *testing.T) {
 
 			got, err := p.GetUserByID(ctx, late.ID)
 			require.NoError(t, err)
-			assert.Equal(t, strings.ToLower(mixed), refs.StringValue(got.Email), "the late row is normalised")
+			assert.Equal(t, mixed, refs.StringValue(got.Email), "the late row is never rewritten")
 			byLower, err := p.GetUserByEmail(ctx, strings.ToLower(mixed))
 			require.NoError(t, err)
 			assert.Equal(t, late.ID, byLower.ID)
@@ -311,7 +312,10 @@ func TestStartupDoesNotWaitForMigration(t *testing.T) {
 			require.NoError(t, WaitForUserIdentifierMigration(wctx, bg))
 			u, err := raw.GetUserByID(ctx, legacy.ID)
 			require.NoError(t, err)
-			assert.Equal(t, strings.ToLower(mixed), refs.StringValue(u.Email), "the first pass ran in the background")
+			assert.Equal(t, mixed, refs.StringValue(u.Email), "the row is never rewritten")
+			byLower, err := p.GetUserByEmail(ctx, strings.ToLower(mixed))
+			require.NoError(t, err, "the first pass ran in the background and claimed the address")
+			assert.Equal(t, legacy.ID, byLower.ID)
 			assert.True(t, migrationLocked(ctx, t, raw), "the run holds its lock until the second pass")
 
 			start := time.Now()
@@ -319,46 +323,6 @@ func TestStartupDoesNotWaitForMigration(t *testing.T) {
 			assert.Less(t, time.Since(start), 5*time.Second, "Close stops the migration promptly")
 			assert.False(t, migrationLocked(ctx, t, raw), "Close releases the lock")
 			assert.False(t, migrationDone(ctx, t, raw), "an interrupted run records nothing")
-		})
-	}
-}
-
-// TestUserIdentifierMigrationMovesPendingOTP: an email OTP stored by an older
-// release under a user's mixed-case address is found by the user's normalised
-// address once the migration has normalised the user.
-func TestUserIdentifierMigrationMovesPendingOTP(t *testing.T) {
-	for _, dbType := range getTestDBTypes() {
-		t.Run(dbType, func(t *testing.T) {
-			p, raw := identityTestProvider(t, dbType)
-			ctx := context.Background()
-			logger := zerolog.New(zerolog.NewTestWriter(t)).Level(zerolog.WarnLevel)
-			local := uniqueLocal("otp")
-			mixed := "O" + local[1:] + "@Example.com"
-			lower := strings.ToLower(mixed)
-			u, err := raw.AddUser(ctx, newTestUser(refs.NewStringRef(mixed), nil))
-			require.NoError(t, err)
-			t.Cleanup(func() { _ = p.DeleteUser(ctx, u) })
-			pending, err := raw.UpsertOTP(ctx, &schemas.OTP{Email: mixed, Otp: "digest-" + local, ExpiresAt: time.Now().Add(5 * time.Minute).Unix()})
-			require.NoError(t, err)
-			t.Cleanup(func() { _ = raw.DeleteOTP(ctx, pending) })
-
-			require.True(t, migrateUserIdentifiersOnce(ctx, raw, &logger))
-
-			got, err := p.GetUserByID(ctx, u.ID)
-			require.NoError(t, err)
-			require.Equal(t, lower, refs.StringValue(got.Email))
-			otp, err := p.GetOTPByEmail(ctx, refs.StringValue(got.Email))
-			require.NoError(t, err, "the pending OTP is found by the user's normalised address")
-			t.Cleanup(func() { _ = raw.DeleteOTP(ctx, otp) })
-			assert.Equal(t, "digest-"+local, otp.Otp)
-			if !caseInsensitiveEmails(dbType) {
-				// Under a case-insensitive collation the row already matches
-				// both forms and is left as stored.
-				assert.Equal(t, lower, otp.Email)
-			}
-			otp, err = p.GetOTPByEmail(ctx, mixed)
-			require.NoError(t, err, "and by the address as the user typed it")
-			assert.Equal(t, "digest-"+local, otp.Otp)
 		})
 	}
 }
@@ -437,8 +401,53 @@ func TestUnmigratedRowBlocksItsOwnForm(t *testing.T) {
 	}
 }
 
-// caseInsensitiveEmails reports whether dbType compares emails
-// case-insensitively by default (its SQL collation).
-func caseInsensitiveEmails(dbType string) bool {
-	return dbType == constants.DbTypeMysql || dbType == constants.DbTypeMariaDB || dbType == constants.DbTypeSqlserver
+// TestMigrationFindsCaseVariantsThroughTheIndex: on databases whose collation
+// ignores case, every mixed-case email makes the migration list the rows that
+// compare equal to its lowercase form. Through ListUsers' substring search
+// that is a table scan per account (a two-pass run took hours on 200,000
+// users); the SQL backend answers it from the email index instead.
+func TestMigrationFindsCaseVariantsThroughTheIndex(t *testing.T) {
+	for _, dbType := range getTestDBTypes() {
+		t.Run(dbType, func(t *testing.T) {
+			_, raw := identityTestProvider(t, dbType)
+			l, ok := raw.(emailVariantLister)
+			switch dbType {
+			case constants.DbTypePostgres, constants.DbTypeSqlite, constants.DbTypeLibSQL, constants.DbTypeMysql,
+				constants.DbTypeMariaDB, constants.DbTypeSqlserver, constants.DbTypeCockroachDB, constants.DbTypeYugabyte,
+				constants.DbTypePlanetScaleDB:
+				require.True(t, ok, "the SQL backend must offer the indexed lookup")
+			default:
+				if !ok {
+					t.Skip("compares emails byte-for-byte: the migration never needs it")
+				}
+			}
+			ctx := context.Background()
+			local := uniqueLocal("variants")
+			lower := local + "@example.com"
+			mixed := strings.ToUpper(local[:1]) + local[1:] + "@Example.com"
+			u, err := raw.AddUser(ctx, newTestUser(refs.NewStringRef(mixed), nil))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = raw.DeleteUser(ctx, u) })
+
+			users, err := l.ListUsersByEmail(ctx, lower)
+			require.NoError(t, err)
+			if caseInsensitiveEmailCollation(dbType) {
+				require.Len(t, users, 1, "the database compares emails ignoring case, so the stored variant is listed")
+				require.Equal(t, u.ID, users[0].ID)
+			} else {
+				require.Empty(t, users, "the database compares emails exactly")
+			}
+			users, err = l.ListUsersByEmail(ctx, mixed)
+			require.NoError(t, err)
+			require.Len(t, users, 1, "the address as stored is listed")
+		})
+	}
+}
+
+func caseInsensitiveEmailCollation(dbType string) bool {
+	switch dbType {
+	case constants.DbTypeMysql, constants.DbTypeMariaDB, constants.DbTypeSqlserver, constants.DbTypePlanetScaleDB:
+		return true
+	}
+	return false
 }

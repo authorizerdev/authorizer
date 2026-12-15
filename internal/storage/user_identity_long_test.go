@@ -107,6 +107,7 @@ func TestUserIdentifierMigrationHandlesMaxLengthEmails(t *testing.T) {
 			p, raw := identityTestProvider(t, dbType)
 			ctx := context.Background()
 			logger := zerolog.New(zerolog.NewTestWriter(t)).Level(zerolog.WarnLevel)
+			withoutIdentifierIndexes(t, raw)
 
 			lower := maxLengthEmail(t)
 			mixedA := "L" + lower[1:]
@@ -127,7 +128,10 @@ func TestUserIdentifierMigrationHandlesMaxLengthEmails(t *testing.T) {
 
 			got, err := p.GetUserByID(ctx, c.ID)
 			require.NoError(t, err)
-			assert.Equal(t, single, refs.StringValue(got.Email))
+			assert.Equal(t, strings.ToUpper(single[:10])+single[10:], refs.StringValue(got.Email), "never rewritten")
+			byLower, err := p.GetUserByEmail(ctx, single)
+			require.NoError(t, err, "claimed: found by its normalised form")
+			assert.Equal(t, c.ID, byLower.ID)
 
 			dup, err := p.AddUser(ctx, newTestUser(refs.NewStringRef(lower), nil))
 			if err == nil {

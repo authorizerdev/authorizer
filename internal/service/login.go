@@ -351,6 +351,10 @@ func (p *provider) Login(ctx context.Context, meta RequestMetadata, params *mode
 		user, err = p.StorageProvider.GetUserByEmail(ctx, email)
 		if err == nil {
 			log.Debug().Str("email", email).Msg("User found by email")
+			// Carry on with the address the account stores (an account an
+			// older release stored in mixed case keeps that form): pending
+			// verification requests and OTP emails use it.
+			email = refs.StringValue(user.Email)
 		}
 	} else {
 		user, err = p.StorageProvider.GetUserByPhoneNumber(ctx, phoneNumber)

@@ -336,17 +336,20 @@ func TestEmailKeyedRowsAreCaseInsensitive(t *testing.T) {
 	}
 }
 
-// TestStoredMixedCaseEmailsAreNormalizedAtStartup: rows written by a release
-// that did not normalise emails are lower-cased when the provider opens, so
-// those users are found by any case variant and their address cannot be
-// signed up again. Rows that would collide with another account are left
-// untouched and still resolve when typed exactly as stored.
-func TestStoredMixedCaseEmailsAreNormalizedAtStartup(t *testing.T) {
+// TestStoredMixedCaseEmailsAreClaimedAtStartup: rows written by a release that
+// did not normalise emails are claimed, never rewritten, when the provider
+// opens, so those users are found by any case variant and their address cannot
+// be signed up again. Rows that collide with another account keep resolving
+// when typed exactly as stored.
+func TestStoredMixedCaseEmailsAreClaimedAtStartup(t *testing.T) {
 	for _, dbType := range getTestDBTypes() {
 		t.Run(dbType, func(t *testing.T) {
 			p, raw := identityTestProvider(t, dbType)
 			ctx := context.Background()
 			logger := zerolog.New(zerolog.NewTestWriter(t))
+			// A database an older release wrote: no unique identifier index,
+			// so it may hold case-variant duplicates.
+			withoutIdentifierIndexes(t, raw)
 
 			// Legacy rows, written straight to the backend as 2.5.2 did.
 			legacyLocal := uniqueLocal("legacy")
@@ -382,7 +385,7 @@ func TestStoredMixedCaseEmailsAreNormalizedAtStartup(t *testing.T) {
 
 			got, err := p.GetUserByID(ctx, legacy.ID)
 			require.NoError(t, err)
-			assert.Equal(t, strings.ToLower(legacyMixed), refs.StringValue(got.Email), "a legacy mixed-case email must be normalised")
+			assert.Equal(t, legacyMixed, refs.StringValue(got.Email), "a legacy row is never rewritten")
 			for _, variant := range []string{legacyMixed, strings.ToLower(legacyMixed), strings.ToUpper(legacyMixed)} {
 				u, err := p.GetUserByEmail(ctx, variant)
 				require.NoError(t, err, "legacy user must be found by %q", variant)

@@ -2,6 +2,7 @@ package mongodb
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -83,6 +84,17 @@ func NewProvider(config *config.Config, deps *Dependencies) (*provider, error) {
 		// created before this fix). Warn clearly instead of crash-looping.
 		if deps != nil && deps.Log != nil {
 			deps.Log.Warn().Err(err).Msg("failed to create unique index on authorizer_users(email) - duplicate email values likely exist; email uniqueness is enforced at the application layer only until you dedupe and restart")
+		}
+	}
+	// The index above compares emails byte-for-byte. This one makes them
+	// unique case-insensitively (collation strength 2), so the database itself
+	// refuses a second account for one address in another case — including
+	// one written by an instance still on an older release during a rolling
+	// upgrade, which bypasses the storage layer's identity guard. Same partial
+	// filter: absent and empty emails stay unconstrained.
+	if _, err := userCollection.Indexes().CreateOne(ctx, emailCIIndexModel()); err != nil {
+		if deps != nil && deps.Log != nil {
+			deps.Log.Warn().Err(err).Msg("failed to create case-insensitive unique index on authorizer_users(email) - two accounts likely store one address in different letter case; uniqueness is enforced at the application layer only until you resolve them and restart")
 		}
 	}
 	if _, err := userCollection.Indexes().CreateMany(ctx, []mongo.IndexModel{
@@ -439,5 +451,37 @@ func ensureNonEmptyUniqueIndex(ctx context.Context, coll *mongo.Collection, fiel
 		Keys:    bson.D{{Key: field, Value: 1}},
 		Options: options.Index().SetName(name).SetUnique(true).SetPartialFilterExpression(filter),
 	})
+	return err
+}
+
+// emailCIIndexName names the case-insensitive unique index on
+// authorizer_users.email.
+const emailCIIndexName = "email_ci_unique"
+
+func emailCIIndexModel() mongo.IndexModel {
+	return mongo.IndexModel{
+		Keys: bson.D{{Key: "email", Value: 1}},
+		Options: options.Index().SetName(emailCIIndexName).SetUnique(true).
+			SetCollation(&options.Collation{Locale: "en", Strength: 2}).
+			SetPartialFilterExpression(bson.M{"email": bson.M{"$type": "string", "$gt": ""}}),
+	}
+}
+
+// EnsureIdentifierIndexes creates the case-insensitive unique email index if
+// it does not exist (NewProvider already tries at startup).
+func (p *provider) EnsureIdentifierIndexes(ctx context.Context) error {
+	_, err := p.db.Collection(schemas.Collections.User).Indexes().CreateOne(ctx, emailCIIndexModel())
+	return err
+}
+
+// DropIdentifierIndexes removes the case-insensitive unique email index. Tests
+// use it to recreate a database written by an older release, which never had
+// it.
+func (p *provider) DropIdentifierIndexes(ctx context.Context) error {
+	_, err := p.db.Collection(schemas.Collections.User).Indexes().DropOne(ctx, emailCIIndexName)
+	var cmdErr mongo.CommandError
+	if errors.As(err, &cmdErr) && cmdErr.Name == "IndexNotFound" {
+		return nil
+	}
 	return err
 }

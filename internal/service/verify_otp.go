@@ -98,6 +98,11 @@ func (p *provider) VerifyOTP(ctx context.Context, meta RequestMetadata, params *
 		user, err = p.StorageProvider.GetUserByEmail(ctx, refs.StringValue(params.Email))
 		if err != nil {
 			log.Debug().Err(err).Msg("Failed to get user by email")
+		} else if user != nil {
+			// The OTP is stored under the address the account stores, which
+			// may differ in letter case from the one typed (an account an
+			// older release stored in mixed case keeps that form).
+			email = strings.TrimSpace(refs.StringValue(user.Email))
 		}
 	} else {
 		user, err = p.StorageProvider.GetUserByPhoneNumber(ctx, refs.StringValue(params.PhoneNumber))

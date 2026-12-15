@@ -104,9 +104,9 @@ func TestConcurrentSignupCreatesOneAccount(t *testing.T) {
 }
 
 // TestLegacyMixedCaseEmailUserKeepsWorking: a user whose mixed-case address was
-// stored by a release that did not normalise emails is migrated when the
-// server starts, and can then log in and reset the password whatever case
-// they type, while a case-variant signup for their address is refused.
+// stored by a release that did not normalise emails is claimed (not rewritten)
+// when the server starts, and can then log in and reset the password whatever
+// case they type, while a case-variant signup for their address is refused.
 func TestLegacyMixedCaseEmailUserKeepsWorking(t *testing.T) {
 	cfg := getTestConfig()
 	ts := initTestSetup(t, cfg)
@@ -143,7 +143,7 @@ func TestLegacyMixedCaseEmailUserKeepsWorking(t *testing.T) {
 	_ = restarted.Close()
 	u, err := ts.StorageProvider.GetUserByID(ctx, userID)
 	require.NoError(t, err)
-	assert.Equal(t, lower, refs.StringValue(u.Email), "startup must normalise the legacy address")
+	assert.Equal(t, stored, refs.StringValue(u.Email), "startup never rewrites the legacy address (older instances still use it as stored)")
 
 	for _, variant := range []string{stored, lower, strings.ToUpper(stored)} {
 		v := variant
@@ -171,6 +171,27 @@ func TestLegacyMixedCaseEmailUserKeepsWorking(t *testing.T) {
 	login, err := ts.GraphQLProvider.Login(ctx, &model.LoginRequest{Email: refs.NewStringRef(stored), Password: newPw})
 	require.NoError(t, err)
 	require.NotNil(t, login)
+
+	// The same, typed in lower case: the row still stores the mixed-case
+	// form, so every step must carry on with the stored address.
+	_, err = ts.GraphQLProvider.ForgotPassword(ctx, &model.ForgotPasswordRequest{Email: refs.NewStringRef(lower)})
+	require.NoError(t, err)
+	vr, err = ts.StorageProvider.GetVerificationRequestByEmail(ctx, stored, constants.VerificationTypeForgotPassword)
+	require.NoError(t, err, "the reset request is stored under the account's stored address")
+	link, err = url.Parse(utils.GetForgotPasswordURL(vr.Token, vr.RedirectURI))
+	require.NoError(t, err)
+	lowerPw := "LowerCase@789"
+	_, err = ts.GraphQLProvider.ResetPassword(ctx, &model.ResetPasswordRequest{
+		Token: refs.NewStringRef(link.Query().Get("token")), Password: lowerPw, ConfirmPassword: lowerPw,
+	})
+	require.NoError(t, err, "the reset link requested in lower case must work")
+	for _, variant := range []string{stored, lower, strings.ToUpper(stored)} {
+		v := variant
+		login, err := ts.GraphQLProvider.Login(ctx, &model.LoginRequest{Email: &v, Password: lowerPw})
+		require.NoError(t, err, "login as %q after the reset", v)
+		require.NotNil(t, login)
+		assert.Equal(t, userID, login.User.ID)
+	}
 }
 
 // TestOwnEmailInAnotherCaseIsNotAChange: resubmitting one's own address in a
@@ -254,6 +275,10 @@ func TestCaseVariantOnlyLegacyAddressIsRefused(t *testing.T) {
 	}
 	db, err := gorm.Open(sqlitedialect.Open(cfg.DatabaseURL+"?_pragma=busy_timeout(5000)"), &gorm.Config{})
 	require.NoError(t, err)
+	// An older release's database: no case-insensitive unique index, so it
+	// can hold both variants. (The restart below cannot build the index over
+	// them and keeps running without it.)
+	require.NoError(t, db.Exec("DROP INDEX IF EXISTS uq_authorizer_users_email_ci").Error)
 	for id, form := range stored {
 		require.NoError(t, db.Exec("UPDATE authorizer_users SET email = ? WHERE id = ?", form, id).Error)
 	}

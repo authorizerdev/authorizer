@@ -180,6 +180,9 @@ func NewProviderWithOptions(
 	if err = migrate(sqlDB); err != nil {
 		return nil, err
 	}
+	// After the migration: the table exists, and the legacy-uniqueness cleanup
+	// above has run (it leaves these indexes alone).
+	_ = ensureIdentifierIndexes(sqlDB, dbType, deps.Log)
 
 	// IMPACT: Request user to manually delete: UQ_phone_number constraint
 	// unique constraint on phone number does not work with multiple null values for sqlserver
@@ -278,6 +281,9 @@ func clearLegacyColumnUniqueness(db *gorm.DB, dbType string, log *zerolog.Logger
 				columnsByConstraint[r.ConstraintName] = append(columnsByConstraint[r.ConstraintName], r.ColumnName)
 			}
 			for name, cols := range columnsByConstraint {
+				if isIdentifierUniqueIndex(name) {
+					continue
+				}
 				if len(cols) == 1 && targets[cols[0]] {
 					err := db.Migrator().DropConstraint(t.model, name)
 					if err != nil && dbType == constants.DbTypeCockroachDB {
@@ -305,6 +311,9 @@ func clearLegacyColumnUniqueness(db *gorm.DB, dbType string, log *zerolog.Logger
 		for _, idx := range indexes {
 			if unique, ok := idx.Unique(); !ok || !unique {
 				continue
+			}
+			if isIdentifierUniqueIndex(idx.Name()) {
+				continue // the current release's own (see identifier_indexes.go)
 			}
 			if cols := idx.Columns(); len(cols) == 1 && targets[cols[0]] {
 				if err := db.Migrator().DropIndex(t.model, idx.Name()); err != nil {

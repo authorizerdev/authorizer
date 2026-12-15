@@ -61,6 +61,9 @@ func seedCaseVariantLegacyPair(t *testing.T, ts *testSetup, cfg *config.Config) 
 	}
 	db, err := gorm.Open(sqlitedialect.Open(cfg.DatabaseURL+"?_pragma=busy_timeout(5000)"), &gorm.Config{})
 	require.NoError(t, err)
+	// An older release's database: no case-insensitive unique index, so it
+	// can hold both variants.
+	require.NoError(t, db.Exec("DROP INDEX IF EXISTS uq_authorizer_users_email_ci").Error)
 	for id, form := range stored {
 		require.NoError(t, db.Exec("UPDATE authorizer_users SET email = ?, email_verified_at = NULL WHERE id = ?", form, id).Error)
 	}
@@ -258,4 +261,105 @@ func TestInviteMembersSkipsCaseVariantLegacyAddress(t *testing.T) {
 	}
 	assert.True(t, invited[fresh], "the other address in the request is still invited")
 	assert.False(t, invited[lower], "the held address is not invited again")
+}
+
+// TestLegacyMixedCaseUserVerifiesOTPTypedInAnotherCase: an unverified account
+// an older release stored in mixed case logs in and proves the emailed code
+// while typing its address in lower case. The startup migration claims the
+// address but never rewrites the row, so the login and the code check must
+// carry on with the address the account stores: the code is kept under it.
+func TestLegacyMixedCaseUserVerifiesOTPTypedInAnotherCase(t *testing.T) {
+	cfg := getTestConfig()
+	cfg.IsEmailServiceEnabled = true
+	ts := initTestSetup(t, cfg)
+	req, ctx := createContext(ts)
+	const pw, knownOTP = "Password@123", "246810"
+
+	local := "legacyotp_" + uuid.NewString()[:8]
+	lower := local + "@authorizer.dev"
+	stored := "L" + local[1:] + "@Authorizer.dev"
+	hash, err := crypto.EncryptPassword(pw)
+	require.NoError(t, err)
+	u, err := ts.StorageProvider.AddUser(ctx, &schemas.User{
+		Email: refs.NewStringRef(lower), Password: &hash,
+		SignupMethods: constants.AuthRecipeMethodBasicAuth, Roles: "user",
+	})
+	require.NoError(t, err)
+
+	// What 2.5.2 stored, and a database that has never run the migration.
+	db, err := gorm.Open(sqlitedialect.Open(cfg.DatabaseURL+"?_pragma=busy_timeout(5000)"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.Exec("UPDATE authorizer_users SET email = ? WHERE id = ?", stored, u.ID).Error)
+	require.NoError(t, db.Exec("DELETE FROM authorizer_session_tokens WHERE user_id LIKE ?", "__authorizer_migration__%").Error)
+	require.NoError(t, db.Exec("DELETE FROM authorizer_session_tokens WHERE user_id LIKE ?", "__authorizer_identity__%").Error)
+	if sqlDB, err := db.DB(); err == nil {
+		_ = sqlDB.Close()
+	}
+	restarted, err := storage.New(cfg, &storage.Dependencies{Log: ts.Logger})
+	require.NoError(t, err)
+	require.NoError(t, storage.WaitForUserIdentifierMigration(ctx, restarted))
+	_ = restarted.Close()
+
+	loginRes, err := ts.GraphQLProvider.Login(ctx, &model.LoginRequest{Email: refs.NewStringRef(lower), Password: pw})
+	require.NoError(t, err)
+	require.True(t, refs.BoolValue(loginRes.ShouldShowEmailOtpScreen), "an unverified account is sent a code")
+
+	// Replace the emailed code with a known one, under the address the
+	// account stores (where the login put it).
+	_, err = ts.StorageProvider.UpsertOTP(ctx, &schemas.OTP{
+		Email: stored, Otp: crypto.HashOTP(knownOTP, cfg.JWTSecret), ExpiresAt: time.Now().Add(5 * time.Minute).Unix(),
+	})
+	require.NoError(t, err)
+	req.Header.Set("Cookie", constants.MfaCookieName+"_session="+latestMfaSessionCookie(ts))
+	res, err := ts.GraphQLProvider.VerifyOTP(ctx, &model.VerifyOTPRequest{Email: refs.NewStringRef(lower), Otp: knownOTP})
+	require.NoError(t, err, "the code must verify when the address is typed in another case")
+	require.NotNil(t, res.AccessToken)
+}
+
+// TestLegacyMixedCaseUserPendingVerificationTypedInAnotherCase: while an
+// unverified legacy account (stored in mixed case) still has a pending signup
+// verification, a login typed in lower case is refused exactly as one typed
+// as stored, instead of skipping past the pending request.
+func TestLegacyMixedCaseUserPendingVerificationTypedInAnotherCase(t *testing.T) {
+	cfg := getTestConfig()
+	cfg.IsEmailServiceEnabled = true
+	ts := initTestSetup(t, cfg)
+	_, ctx := createContext(ts)
+	const pw = "Password@123"
+
+	local := "legacypending_" + uuid.NewString()[:8]
+	lower := local + "@authorizer.dev"
+	stored := "L" + local[1:] + "@Authorizer.dev"
+	hash, err := crypto.EncryptPassword(pw)
+	require.NoError(t, err)
+	u, err := ts.StorageProvider.AddUser(ctx, &schemas.User{
+		Email: refs.NewStringRef(lower), Password: &hash,
+		SignupMethods: constants.AuthRecipeMethodBasicAuth, Roles: "user",
+	})
+	require.NoError(t, err)
+	db, err := gorm.Open(sqlitedialect.Open(cfg.DatabaseURL+"?_pragma=busy_timeout(5000)"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.Exec("UPDATE authorizer_users SET email = ? WHERE id = ?", stored, u.ID).Error)
+	require.NoError(t, db.Exec("DELETE FROM authorizer_session_tokens WHERE user_id LIKE ?", "__authorizer_migration__%").Error)
+	require.NoError(t, db.Exec("DELETE FROM authorizer_session_tokens WHERE user_id LIKE ?", "__authorizer_identity__%").Error)
+	if sqlDB, err := db.DB(); err == nil {
+		_ = sqlDB.Close()
+	}
+	restarted, err := storage.New(cfg, &storage.Dependencies{Log: ts.Logger})
+	require.NoError(t, err)
+	require.NoError(t, storage.WaitForUserIdentifierMigration(ctx, restarted))
+	_ = restarted.Close()
+
+	// The signup verification 2.5.2 stored under the address as typed then.
+	_, err = ts.StorageProvider.AddVerificationRequest(ctx, &schemas.VerificationRequest{
+		Token: "pending-" + uuid.NewString(), Identifier: constants.VerificationTypeBasicAuthSignup,
+		ExpiresAt: time.Now().Add(time.Hour).Unix(), Email: stored, Nonce: "n",
+	})
+	require.NoError(t, err)
+
+	for _, typed := range []string{stored, lower} {
+		res, err := ts.GraphQLProvider.Login(ctx, &model.LoginRequest{Email: refs.NewStringRef(typed), Password: pw})
+		require.Error(t, err, "login typed %q while verification is pending", typed)
+		assert.Nil(t, res)
+	}
 }

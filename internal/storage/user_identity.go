@@ -24,10 +24,16 @@ import (
 // (schemas.NormalizeEmail: trimmed, lower-cased). Before this, every backend
 // but MySQL compared emails byte-for-byte, so "Victim@Example.com" signed up as
 // a second account beside "victim@example.com". Rows written by older releases
-// are lower-cased once at startup (migrateUserIdentifiers); a lookup also tries
-// the address exactly as given first, so a legacy row that could not be
-// normalised (because a case-variant duplicate already exists) keeps resolving
-// exactly as it did before.
+// keep their address exactly as stored: at startup each gets a claim on its
+// normalised address (migrateUserIdentifiers), and GetUserByEmail resolves any
+// case through that claim. A lookup also tries the address exactly as given
+// first, so a legacy row resolves exactly as it did before.
+//
+// Where the database can, it also refuses a second account for one address
+// itself (a case-insensitive unique index on the email, and a unique index on
+// the phone number, both ignoring empty values; see the backends'
+// EnsureIdentifierIndexes). That covers writes from instances still on an
+// older release during a rolling upgrade, which bypass this guard.
 //
 // RACES. Every backend enforced uniqueness with check-then-insert, and no
 // backend has a uniqueness constraint behind it (v2 deliberately dropped the
@@ -426,6 +432,15 @@ func (g *identityGuard) Close() error {
 func (g *identityGuard) AddUser(ctx context.Context, user *schemas.User) (*schemas.User, error) {
 	rawEmail := trimmedPtr(user.Email)
 	normalizeUserInPlace(user)
+	// An empty email or phone number is "none": store it as absent, so the
+	// databases' unique indexes, which skip absent values, never see two
+	// phone-only (or email-only) accounts as sharing an empty identifier.
+	if refs.StringValue(user.Email) == "" {
+		user.Email = nil
+	}
+	if refs.StringValue(user.PhoneNumber) == "" {
+		user.PhoneNumber = nil
+	}
 	if user.ID == "" {
 		// The claim needs the owner's id before the insert. Every backend
 		// stores a caller-supplied id as is (ArangoDB as the document key).
@@ -446,9 +461,34 @@ func (g *identityGuard) AddUser(ctx context.Context, user *schemas.User) (*schem
 	created, err := g.Provider.AddUser(ctx, user)
 	if err != nil {
 		g.releaseAll(ctx, claimed, ownerID)
-		return created, err
+		return created, g.writeError(ctx, err, ids, ownerID)
 	}
 	return created, nil
+}
+
+// writeError explains a failed write: when another account now holds one of
+// ids — the backend's own duplicate check, or the database's unique index,
+// refused the write — it returns that identifier's typed "already exists"
+// error, so callers answer with a conflict rather than a server error.
+// Otherwise it returns err unchanged.
+func (g *identityGuard) writeError(ctx context.Context, err error, ids []identifier, selfID string) error {
+	for _, id := range ids {
+		var holder *schemas.User
+		var lerr error
+		if id.kind == identityKindPhone {
+			holder, lerr = g.Provider.GetUserByPhoneNumber(ctx, id.value)
+		} else {
+			typed := id.raw
+			if typed == "" {
+				typed = id.value
+			}
+			holder, lerr = g.GetUserByEmail(ctx, typed)
+		}
+		if lerr == nil && holder != nil && !ownerMatches(selfID, holder.ID) && !ownerMatches(holder.ID, selfID) {
+			return id.takenErr()
+		}
+	}
+	return err
 }
 
 // identifierChanges compares the identifiers being saved with the stored row.
@@ -514,7 +554,7 @@ func (g *identityGuard) UpdateUser(ctx context.Context, user *schemas.User) (*sc
 	updated, err := g.Provider.UpdateUser(ctx, user)
 	if err != nil {
 		g.releaseAll(ctx, claimed, user.ID)
-		return updated, err
+		return updated, g.writeError(ctx, err, added, user.ID)
 	}
 	g.releaseAll(ctx, removed, user.ID)
 	return updated, nil
@@ -594,7 +634,7 @@ func (g *identityGuard) UpdateUsers(ctx context.Context, data map[string]interfa
 	}
 	if err := g.Provider.UpdateUsers(ctx, data, ids); err != nil {
 		g.releaseAll(ctx, claimed, cur.ID)
-		return err
+		return g.writeError(ctx, err, added, cur.ID)
 	}
 	g.releaseAll(ctx, removed, cur.ID)
 	return nil
@@ -636,8 +676,62 @@ func lookupEmail[T any](email string, get func(string) (*T, error)) (*T, error) 
 }
 
 // GetUserByEmail finds the account for an address regardless of letter case.
+//
+// The row stored under the address (exactly as typed, then normalised) is the
+// candidate. The claim on the normalised address names the account that holds
+// it: an account created through this guard, or one the startup migration
+// claimed. When the claim names another account that still holds the address,
+// that account wins, unless the candidate existed before the migration first
+// ran:
+//
+//   - A pre-existing pair of accounts differing only by case keeps resolving
+//     exactly as stored, as it did before the upgrade.
+//   - A row an older release created later — during a rolling upgrade, on a
+//     backend whose database cannot refuse it — cannot take the address from
+//     the account that holds it. It is reported once per lookup at WARN.
+//
+// Without a claim (no migration yet, or a row written after it), the
+// candidate is the answer, as before.
 func (g *identityGuard) GetUserByEmail(ctx context.Context, email string) (*schemas.User, error) {
-	return lookupEmail(email, func(e string) (*schemas.User, error) { return g.Provider.GetUserByEmail(ctx, e) })
+	cand, err := lookupEmail(email, func(e string) (*schemas.User, error) { return g.Provider.GetUserByEmail(ctx, e) })
+	if err != nil && !IsNotFound(err) {
+		return nil, err
+	}
+	norm := schemas.NormalizeEmail(email)
+	if norm == "" {
+		return cand, err
+	}
+	key := identifier{kind: identityKindEmail, value: norm}.key()
+	claim, cerr := g.Provider.GetSessionTokenByUserIDAndKey(ctx, claimUserID(key), key)
+	if cerr != nil {
+		if IsNotFound(cerr) {
+			return cand, err
+		}
+		return nil, cerr
+	}
+	if cand != nil && ownerMatches(claim.Token, cand.ID) {
+		return cand, nil
+	}
+	owner, oerr := g.Provider.GetUserByID(ctx, claim.Token)
+	if oerr != nil {
+		if IsNotFound(oerr) {
+			return cand, err // a claim left by a deleted account
+		}
+		return nil, oerr
+	}
+	if schemas.NormalizeEmail(refs.StringValue(owner.Email)) != norm {
+		return cand, err // the owner has moved to another address
+	}
+	if cand == nil {
+		return owner, nil
+	}
+	started := migrationStartedAt(ctx, g.Provider)
+	if started == 0 || cand.CreatedAt <= started {
+		return cand, nil
+	}
+	g.log.Warn().Str("user_id", cand.ID).Str("holder_user_id", owner.ID).
+		Msg("identity guard: an account created by an older release duplicates an address another account holds; resolved to the holder — resolve the duplicate manually")
+	return owner, nil
 }
 
 // GetOTPByEmail finds an OTP regardless of the letter case of the address.

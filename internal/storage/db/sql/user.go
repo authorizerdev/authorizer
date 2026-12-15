@@ -161,6 +161,19 @@ func (p *provider) GetUserByEmail(ctx context.Context, email string) (*schemas.U
 	return user, nil
 }
 
+// ListUsersByEmail returns up to 100 users whose email compares equal to email
+// under the column's collation: every letter-case variant on MySQL, MariaDB
+// and SQL Server (case-insensitive by default), the exact address elsewhere.
+// It uses the email index, unlike ListUsers' substring search. The user
+// identifier migration uses it to find case variants on those databases.
+func (p *provider) ListUsersByEmail(ctx context.Context, email string) ([]*schemas.User, error) {
+	var users []*schemas.User
+	if err := p.db.WithContext(ctx).Where("email = ?", email).Limit(100).Find(&users).Error; err != nil {
+		return nil, err
+	}
+	return users, nil
+}
+
 // GetUserByID to get user information from database using user ID
 func (p *provider) GetUserByID(ctx context.Context, id string) (*schemas.User, error) {
 	var user *schemas.User
