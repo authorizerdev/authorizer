@@ -213,3 +213,22 @@ type AuthorizationEngine interface {
 	// only way to remove a model.
 	Reset(ctx context.Context) error
 }
+
+// MaxTuplesPerWrite is the most tuples one WriteTuples or DeleteTuples call
+// may carry: OpenFGA's default per-write limit, which the embedded server
+// keeps. A larger request is refused whole.
+const MaxTuplesPerWrite = 100
+
+// DeleteTuplesInBatches deletes tuples in calls of at most MaxTuplesPerWrite.
+// Unlike one DeleteTuples call it is not atomic: if a batch fails, the batches
+// before it stay deleted. Use it only where a partial result is safe to retry,
+// such as purging every grant of a user, which re-reads what is left.
+func DeleteTuplesInBatches(ctx context.Context, eng AuthorizationEngine, tuples []TupleKey) error {
+	for start := 0; start < len(tuples); start += MaxTuplesPerWrite {
+		end := min(start+MaxTuplesPerWrite, len(tuples))
+		if err := eng.DeleteTuples(ctx, tuples[start:end]); err != nil {
+			return err
+		}
+	}
+	return nil
+}

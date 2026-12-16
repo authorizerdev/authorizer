@@ -371,17 +371,28 @@ func (p *provider) RemoveOrgMember(ctx context.Context, meta RequestMetadata, pa
 		}
 	}
 
+	// Drop every FGA grant the org gave this user, exactly as SCIM deprovisioning
+	// does; otherwise the removed member keeps all of the org's permissions. A
+	// failure is a hard error, as in SCIM: the caller must not be told the member
+	// is gone while their grants survive.
+	//
+	// Purged first, while the membership still exists, so a failure leaves the
+	// call safely retryable: a retry after deleting the membership would stop at
+	// "membership not found" and never reach the purge. Purged again after the
+	// delete, to catch a grant written in between (SCIM group writes require a
+	// membership, so none can be added once it is gone).
+	if err := scim.PurgeOrgFgaTuplesForUser(ctx, p.AuthzEngine, p.Log, orgID, userID); err != nil {
+		log.Error().Err(err).Str("org_id", orgID).Str("user_id", userID).Msg("purging the member's org fga tuples failed; membership kept")
+		p.logOrgMemberRemoveFailure(ctx, meta, orgID)
+		return nil, nil, fmt.Errorf("could not revoke the member's organization permissions; the member was not removed")
+	}
+
 	if err := p.StorageProvider.DeleteOrgMembership(ctx, membership); err != nil {
 		log.Debug().Err(err).Msg("failed DeleteOrgMembership")
 		p.logOrgMemberRemoveFailure(ctx, meta, orgID)
 		return nil, nil, err
 	}
 
-	// Drop every FGA grant the org gave this user, exactly as SCIM deprovisioning
-	// does; otherwise the removed member keeps all of the org's permissions.
-	// Purged after the delete so no grant can be re-added in between (SCIM group
-	// writes require a membership). A failure is a hard error, as in SCIM: the
-	// caller must not be told the member is gone while their grants survive.
 	if err := scim.PurgeOrgFgaTuplesForUser(ctx, p.AuthzEngine, p.Log, orgID, userID); err != nil {
 		log.Error().Err(err).Str("org_id", orgID).Str("user_id", userID).Msg("membership removed but purging the member's org fga tuples failed")
 		p.logOrgMemberRemoveFailure(ctx, meta, orgID)

@@ -136,6 +136,9 @@ func orgSSORouterFor(h http_handlers.Provider) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
 	r.LoadHTMLFiles("../../web/templates/sso_link_confirm.tmpl", "../../web/templates/au_shell.tmpl")
+	// As in production (http_routes.go), every route sits behind the CSRF
+	// middleware: a handler that works only on a bare router fails for users.
+	r.Use(h.CSRFMiddleware())
 	r.POST("/oauth/sso/link", h.SSOLinkHandler())
 	r.GET("/oauth/saml/:org_slug/login", h.SAMLLoginHandler())
 	r.POST("/oauth/saml/:org_slug/acs", h.SAMLACSHandler())

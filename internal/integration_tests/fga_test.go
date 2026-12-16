@@ -50,6 +50,13 @@ type document
 // (memory store) into both the GraphQL and HTTP providers, so the runtime/admin
 // FGA resolvers are routed.
 func initFGATestSetup(t *testing.T, cfg *config.Config) (*testSetup, engine.AuthorizationEngine) {
+	return initFGATestSetupWrapped(t, cfg, nil)
+}
+
+// initFGATestSetupWrapped is initFGATestSetup with the providers given
+// wrap(engine) instead of the engine itself, to inject engine failures. It
+// still returns the unwrapped engine, for the test's own reads and checks.
+func initFGATestSetupWrapped(t *testing.T, cfg *config.Config, wrap func(engine.AuthorizationEngine) engine.AuthorizationEngine) (*testSetup, engine.AuthorizationEngine) {
 	logger := zerolog.New(zerolog.NewTestWriter(t)).With().Timestamp().Logger()
 
 	cfg.DatabaseURL = t.TempDir() + "/authorizer_fga.db"
@@ -81,6 +88,10 @@ func initFGATestSetup(t *testing.T, cfg *config.Config) (*testSetup, engine.Auth
 		&fgaengine.Dependencies{Log: &logger},
 	)
 	require.NoError(t, err)
+	rawEngine := fgaEngine
+	if wrap != nil {
+		fgaEngine = wrap(fgaEngine)
+	}
 
 	// Transport-agnostic service layer for migrated public ops. The FGA-gated
 	// ops (session/validate_*/check_permissions/list_permissions) now live here,
@@ -140,7 +151,7 @@ func initFGATestSetup(t *testing.T, cfg *config.Config) (*testSetup, engine.Auth
 
 	t.Cleanup(func() {
 		server.Close()
-		if closer, ok := fgaEngine.(interface{ Close() }); ok {
+		if closer, ok := rawEngine.(interface{ Close() }); ok {
 			closer.Close()
 		}
 		if storageProvider != nil {
@@ -162,7 +173,7 @@ func initFGATestSetup(t *testing.T, cfg *config.Config) (*testSetup, engine.Auth
 		AuthenticatorProvider: authProvider,
 		TokenProvider:         tokenProvider,
 		ServiceProvider:       serviceProvider,
-	}, fgaEngine
+	}, rawEngine
 }
 
 // setAdminCookie authenticates the current gin request as super admin.

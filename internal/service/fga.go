@@ -446,7 +446,9 @@ func (p *provider) purgeFgaTuplesForUser(ctx context.Context, userID string) err
 	if len(stale) == 0 {
 		return nil
 	}
-	if err := p.AuthzEngine.DeleteTuples(ctx, stale); err != nil {
+	// In batches: one user can hold more grants than one OpenFGA write
+	// accepts, and a single call would then never succeed.
+	if err := engine.DeleteTuplesInBatches(ctx, p.AuthzEngine, stale); err != nil {
 		return fmt.Errorf("delete %d tuples: %w", len(stale), err)
 	}
 	return nil

@@ -73,16 +73,12 @@ func (p *provider) evaluateExternalLoginMFAGate(ctx context.Context, meta Reques
 		return false, "", FailedPrecondition("your account's multi-factor authentication is locked; contact your administrator to regain access")
 	}
 
-	webauthnCreds, _ := p.StorageProvider.ListWebauthnCredentialsByUserID(ctx, user.ID)
-	totpAuthenticator, _ := p.StorageProvider.GetAuthenticatorDetailsByUserId(ctx, user.ID, constants.EnvKeyTOTPAuthenticator)
-	totpVerified := totpAuthenticator != nil && totpAuthenticator.VerifiedAt != nil
-	emailOTPAuthenticator, _ := p.StorageProvider.GetAuthenticatorDetailsByUserId(ctx, user.ID, constants.EnvKeyEmailOTPAuthenticator)
-	emailOTPVerified := emailOTPAuthenticator != nil && emailOTPAuthenticator.VerifiedAt != nil
-	smsOTPAuthenticator, _ := p.StorageProvider.GetAuthenticatorDetailsByUserId(ctx, user.ID, constants.EnvKeySMSOTPAuthenticator)
-	smsOTPVerified := smsOTPAuthenticator != nil && smsOTPAuthenticator.VerifiedAt != nil
-	authenticatorVerified := totpVerified || len(webauthnCreds) > 0 || emailOTPVerified || smsOTPVerified
+	// The factors password login challenges (usableMFAFactors): an email or SMS
+	// factor counts only while its channel can deliver a code. Counting one
+	// whose channel is off would hold the login for a code that never arrives.
+	factors := p.usableMFAFactors(ctx, user)
 
-	gate := resolveMFAGate(effectiveMFAEnabled(p.Config, user), p.Config.EnforceMFA, authenticatorVerified, user.HasSkippedMFASetupAt != nil)
+	gate := resolveMFAGate(effectiveMFAEnabled(p.Config, user), p.Config.EnforceMFA, factors.any(), user.HasSkippedMFASetupAt != nil)
 	switch gate {
 	case mfaGateNone, mfaGateSkippedSetup:
 		return false, "", nil
@@ -107,16 +103,16 @@ func (p *provider) evaluateExternalLoginMFAGate(ctx context.Context, meta Reques
 	methods := []string{}
 	switch gate {
 	case mfaGateBlockVerify:
-		if totpVerified {
+		if factors.totp {
 			methods = append(methods, constants.EnvKeyTOTPAuthenticator)
 		}
-		if len(webauthnCreds) > 0 {
+		if factors.webauthn {
 			methods = append(methods, constants.AuthRecipeMethodWebauthn)
 		}
-		if emailOTPVerified {
+		if factors.emailOTP {
 			methods = append(methods, constants.EnvKeyEmailOTPAuthenticator)
 		}
-		if smsOTPVerified {
+		if factors.smsOTP {
 			methods = append(methods, constants.EnvKeySMSOTPAuthenticator)
 		}
 	case mfaGateBlockEnroll, mfaGateOfferAll:

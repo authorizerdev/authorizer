@@ -83,7 +83,9 @@ func PurgeOrgFgaTuplesForUser(ctx context.Context, eng engine.AuthorizationEngin
 	if len(stale) == 0 {
 		return nil
 	}
-	if err := eng.DeleteTuples(ctx, stale); err != nil {
+	// In batches: one user can hold more grants in an org than one OpenFGA
+	// write accepts, and a single call would then never succeed.
+	if err := engine.DeleteTuplesInBatches(ctx, eng, stale); err != nil {
 		return fmt.Errorf("delete %d tuples: %w", len(stale), err)
 	}
 	if log != nil {

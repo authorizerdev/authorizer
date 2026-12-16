@@ -107,6 +107,18 @@ func (h *httpProvider) CSRFMiddleware() gin.HandlerFunc {
 			return
 		}
 
+		// Exempt the org SSO link confirmation form (POST /oauth/sso/link), for
+		// the same reason as the consent and CIBA approval forms: it is a plain
+		// HTML form, so it can send neither header the generic check demands.
+		// SSOLinkHandler carries its own synchronizer token: a single-use
+		// form_token that exists only in the page this server rendered, bound
+		// to the pending login it was issued for, and it also requires a
+		// same-origin Origin header.
+		if c.Request.URL.Path == "/oauth/sso/link" {
+			c.Next()
+			return
+		}
+
 		// Exempt the MCP surface. Same rationale, and it holds structurally
 		// rather than by convention: MCPAuthMiddleware authenticates only a
 		// bearer token whose audience names this MCP server, the interceptor

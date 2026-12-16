@@ -70,6 +70,11 @@ func confirmPage(t *testing.T, w *httptest.ResponseRecorder, email string) strin
 	body := w.Body.String()
 	assert.Contains(t, body, "Link your account "+email+" to ")
 	assert.Contains(t, body, `action="/oauth/sso/link"`)
+	// The form posts to its own origin. Under no-referrer a browser sends
+	// "Origin: null" with a POST (Fetch, "append a request Origin header"),
+	// which the CSRF middleware and SSOLinkHandler both refuse.
+	assert.Contains(t, body, `<meta name="referrer" content="same-origin" />`)
+	assert.NotContains(t, body, "no-referrer")
 	csp := w.Header().Get("Content-Security-Policy")
 	assert.Contains(t, csp, "frame-ancestors 'none'")
 	assert.Contains(t, csp, "'nonce-")
