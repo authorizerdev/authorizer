@@ -881,13 +881,14 @@ func (f mfaFactorSet) any() bool {
 }
 
 // usableMFAFactors is the single definition of "usable verified second factor"
-// shared by Login's gate and mfaSessionMayEnrollFactor:
+// shared by Login's gate, the SSO/social-login gate, SkipMFASetup and
+// mfaSessionMayEnrollFactor:
 //
 //   - a verified TOTP authenticator, or a registered passkey;
-//   - a verified email-OTP factor only while MFA applies to the user and email
-//     OTP is enabled with a working email service;
-//   - a verified SMS-OTP factor only while MFA applies to the user and SMS OTP
-//     is enabled with a working SMS service.
+//   - a verified email-OTP factor only while MFA applies to the user (or is
+//     enforced) and email OTP is enabled with a working email service;
+//   - a verified SMS-OTP factor only while MFA applies to the user (or is
+//     enforced) and SMS OTP is enabled with a working SMS service.
 //
 // An OTP factor whose channel has since been switched off cannot be
 // challenged, so Login treats the user as having no factor and offers setup;
@@ -901,7 +902,10 @@ func (p *provider) usableMFAFactors(ctx context.Context, user *schemas.User) mfa
 	if creds, _ := p.StorageProvider.ListWebauthnCredentialsByUserID(ctx, user.ID); len(creds) > 0 {
 		f.webauthn = true
 	}
-	otpApplies := effectiveMFAEnabled(p.Config, user) && p.Config.EnableMFA
+	// --enforce-mfa overrides the user's own opt-out (resolveMFAGate), so an
+	// enforced login must still challenge the OTP factor they already have:
+	// treating it as absent would offer enrolment of a new factor instead.
+	otpApplies := (effectiveMFAEnabled(p.Config, user) || p.Config.EnforceMFA) && p.Config.EnableMFA
 	if otpApplies && p.Config.EnableEmailOTP && p.Config.IsEmailServiceEnabled {
 		if a, _ := p.StorageProvider.GetAuthenticatorDetailsByUserId(ctx, user.ID, constants.EnvKeyEmailOTPAuthenticator); a != nil && a.VerifiedAt != nil {
 			f.emailOTP = true

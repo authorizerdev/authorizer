@@ -33,17 +33,20 @@ func (e *flakyDeleteEngine) DeleteTuples(ctx context.Context, tuples []engine.Tu
 // removeMemberHarness boots an FGA-enabled server whose engine can be made to
 // fail, with an org, an org admin and a member.
 type removeMemberHarness struct {
-	t        *testing.T
-	ts       *testSetup
-	eng      engine.AuthorizationEngine
-	flaky    *flakyDeleteEngine
-	ctx      context.Context
-	orgID    string
-	memberID string
-	adminTok string
+	t         *testing.T
+	ts        *testSetup
+	eng       engine.AuthorizationEngine
+	flaky     *flakyDeleteEngine
+	ctx       context.Context
+	orgID     string
+	memberID  string
+	memberTok string
+	adminTok  string
 }
 
-func newRemoveMemberHarness(t *testing.T) *removeMemberHarness {
+// newRemoveMemberHarness makes the member an org admin too when memberRoles
+// says so.
+func newRemoveMemberHarness(t *testing.T, memberRoles ...string) *removeMemberHarness {
 	h := &removeMemberHarness{t: t}
 	h.ts, h.eng = initFGATestSetupWrapped(t, getTestConfig(), func(e engine.AuthorizationEngine) engine.AuthorizationEngine {
 		h.flaky = &flakyDeleteEngine{AuthorizationEngine: e}
@@ -70,12 +73,12 @@ func newRemoveMemberHarness(t *testing.T) *removeMemberHarness {
 	h.orgID = org.ID
 
 	adminID, adminTok := signup()
-	memberID, _ := signup()
-	h.memberID, h.adminTok = memberID, adminTok
+	memberID, memberTok := signup()
+	h.memberID, h.memberTok, h.adminTok = memberID, memberTok, adminTok
 	for _, m := range []struct {
 		id    string
 		roles []string
-	}{{adminID, []string{constants.OrgRoleAdmin}}, {memberID, nil}} {
+	}{{adminID, []string{constants.OrgRoleAdmin}}, {memberID, memberRoles}} {
 		clearCookies(h.ts)
 		h.ts.GinContext.Request.Header.Del("Authorization")
 		setAdminCookie(t, h.ts)
@@ -114,17 +117,29 @@ func (h *removeMemberHarness) canView(doc string) bool {
 }
 
 // TestRemoveOrgMemberRetryAfterFailedPurge: when revoking the member's FGA
-// grants fails, the member is not removed, so retrying the removal finishes
-// the job. Removing the membership first left a retry stuck at "membership not
-// found" with the grants still live.
+// grants fails, the member already holds no org authority (the membership is
+// deprovisioned first), and retrying the removal finishes the job. Removing the
+// membership first left a retry stuck at "membership not found" with the grants
+// still live; keeping it active until the purge succeeded let an FGA outage
+// keep a removed org admin in charge.
 func TestRemoveOrgMemberRetryAfterFailedPurge(t *testing.T) {
-	h := newRemoveMemberHarness(t)
+	h := newRemoveMemberHarness(t, constants.OrgRoleAdmin)
 	docs := h.grant(3)
+
+	asMember := func() error {
+		clearCookies(h.ts)
+		h.ts.GinContext.Request.Header.Set("Authorization", "Bearer "+h.memberTok)
+		_, err := h.ts.GraphQLProvider.OrgMembers(h.ctx, &model.ListOrgMembersRequest{OrgID: h.orgID})
+		return err
+	}
+	require.NoError(t, asMember(), "precondition: the member is an org admin")
 
 	h.flaky.failDeletes.Store(1)
 	require.Error(t, h.remove(), "a failed revocation must be reported")
-	_, err := h.ts.StorageProvider.GetOrgMembership(h.ctx, h.orgID, h.memberID)
-	require.NoError(t, err, "the member must stay a member while their grants survive, so the removal can be retried")
+	m, err := h.ts.StorageProvider.GetOrgMembership(h.ctx, h.orgID, h.memberID)
+	require.NoError(t, err, "the membership is kept, so the removal can be retried")
+	assert.False(t, m.Active(), "but deprovisioned at once")
+	assert.Error(t, asMember(), "a removed org admin must lose org-admin authority even while the purge fails")
 
 	require.NoError(t, h.remove(), "the retry must succeed")
 	_, err = h.ts.StorageProvider.GetOrgMembership(h.ctx, h.orgID, h.memberID)

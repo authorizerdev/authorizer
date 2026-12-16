@@ -224,9 +224,20 @@ const MaxTuplesPerWrite = 100
 // before it stay deleted. Use it only where a partial result is safe to retry,
 // such as purging every grant of a user, which re-reads what is left.
 func DeleteTuplesInBatches(ctx context.Context, eng AuthorizationEngine, tuples []TupleKey) error {
+	return inBatches(tuples, func(batch []TupleKey) error { return eng.DeleteTuples(ctx, batch) })
+}
+
+// WriteTuplesInBatches writes tuples in calls of at most MaxTuplesPerWrite,
+// with the same caveat as DeleteTuplesInBatches: not atomic, so only for
+// callers whose retry recomputes what is still missing.
+func WriteTuplesInBatches(ctx context.Context, eng AuthorizationEngine, tuples []TupleKey) error {
+	return inBatches(tuples, func(batch []TupleKey) error { return eng.WriteTuples(ctx, batch) })
+}
+
+func inBatches(tuples []TupleKey, apply func([]TupleKey) error) error {
 	for start := 0; start < len(tuples); start += MaxTuplesPerWrite {
 		end := min(start+MaxTuplesPerWrite, len(tuples))
-		if err := eng.DeleteTuples(ctx, tuples[start:end]); err != nil {
+		if err := apply(tuples[start:end]); err != nil {
 			return err
 		}
 	}

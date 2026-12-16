@@ -91,13 +91,10 @@ func effectiveMFAEnabled(cfg *config.Config, user *schemas.User) bool {
 // constants.EnvKeySMSOTPAuthenticator ("sms_otp"). Never nil — an empty slice
 // means nothing is enrolled.
 //
-// It applies the exact same verified checks as authenticatorVerified /
-// oauth_mfa_gate.go, but reports the complete set instead of short-circuiting,
-// so unlike authenticatorVerified it always runs all four storage reads. That
-// is fine because this is only ever invoked lazily by the
-// User.enrolled_mfa_methods GraphQL field resolver (when the field is
-// selected) — never on the hot login path, where authenticatorVerified's
-// short-circuit stays in use.
+// It reports every verified factor the user has, whether or not its channel
+// can deliver a code right now; the login gates use usableMFAFactors instead.
+// It is only ever invoked lazily by the User.enrolled_mfa_methods GraphQL field
+// resolver (when the field is selected), never on the login path.
 //
 // Storage lookup errors are treated as "not enrolled" (mirroring the existing
 // `a, _ :=` pattern), since a missing authenticator row surfaces as an error
@@ -117,25 +114,4 @@ func (p *provider) EnrolledMFAMethods(ctx context.Context, userID string) ([]str
 		methods = append(methods, constants.EnvKeySMSOTPAuthenticator)
 	}
 	return methods, nil
-}
-
-// authenticatorVerified reports whether userID has any completed/verified MFA
-// method: a verified TOTP authenticator, a registered WebAuthn credential, a
-// verified Email-OTP, or a verified SMS-OTP authenticator. This is the user's
-// own opted-in second factor — its presence maps to mfaGateBlockVerify (never
-// skippable). Mirrors the four-way check oauth_mfa_gate.go already performs.
-func (p *provider) authenticatorVerified(ctx context.Context, userID string) bool {
-	if a, _ := p.StorageProvider.GetAuthenticatorDetailsByUserId(ctx, userID, constants.EnvKeyTOTPAuthenticator); a != nil && a.VerifiedAt != nil {
-		return true
-	}
-	if creds, _ := p.StorageProvider.ListWebauthnCredentialsByUserID(ctx, userID); len(creds) > 0 {
-		return true
-	}
-	if a, _ := p.StorageProvider.GetAuthenticatorDetailsByUserId(ctx, userID, constants.EnvKeyEmailOTPAuthenticator); a != nil && a.VerifiedAt != nil {
-		return true
-	}
-	if a, _ := p.StorageProvider.GetAuthenticatorDetailsByUserId(ctx, userID, constants.EnvKeySMSOTPAuthenticator); a != nil && a.VerifiedAt != nil {
-		return true
-	}
-	return false
 }

@@ -22,10 +22,9 @@ import (
 // (something you have — the provider's own session) and does not itself
 // satisfy an MFA requirement. Unlike login.go, OAuth has no
 // isEmailLogin/isMobileLogin concept to short-circuit into an inline
-// "send the OTP now" branch, so a verified Email/SMS-OTP authenticator is
-// folded directly into authenticatorVerified here — same enrollment check
-// (GetAuthenticatorDetailsByUserId + VerifiedAt) login.go already uses to
-// decide whether to take its own email/SMS branches. The frontend resolves
+// "send the OTP now" branch, so a verified Email/SMS-OTP authenticator counts
+// as the user's factor here, judged by usableMFAFactors exactly as login.go's
+// gate judges it. The frontend resolves
 // a mfaGateBlockVerify+email_otp/sms_otp hint via ResendOTP, which sends
 // the code and sets the MFA session cookie for the verify step.
 func (p *provider) EvaluateMFAGateForOAuth(ctx context.Context, meta RequestMetadata, side *ResponseSideEffects, user *schemas.User) (bool, string, error) {

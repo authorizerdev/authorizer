@@ -335,7 +335,9 @@ func (p *provider) deleteGroup(ctx context.Context, orgID, groupID string, a *wr
 			// logged: a failure leaves membership tuples pointing at a
 			// soon-to-be-gone group, which is exactly the kind of authorization
 			// drift that needs an operator's attention rather than silent loss.
-			if err := p.AuthzEngine.DeleteTuples(ctx, tuples); err != nil {
+			// In batches: a group can have more members than one OpenFGA
+			// write accepts, and a single call would then always fail.
+			if err := engine.DeleteTuplesInBatches(ctx, p.AuthzEngine, tuples); err != nil {
 				log.Warn().Err(err).Int("member_count", len(tuples)).Msg("failed to delete group membership tuples on group delete — tuples may be orphaned")
 			}
 		}
@@ -418,14 +420,17 @@ func (p *provider) syncMembers(ctx context.Context, orgID, groupID string, add, 
 		deletes = append(deletes, engine.TupleKey{User: subj, Relation: groupMemberRelation, Object: obj})
 		present[subj] = false
 	}
+	// In batches: one sync can add or remove more members than one OpenFGA
+	// write accepts. Not atomic, which is safe here: the IdP retries a failed
+	// sync, and each sync recomputes the difference from the stored tuples.
 	if len(writes) > 0 {
-		if err := p.AuthzEngine.WriteTuples(ctx, writes); err != nil {
+		if err := engine.WriteTuplesInBatches(ctx, p.AuthzEngine, writes); err != nil {
 			log.Warn().Err(err).Str("group_id", groupID).Int("count", len(writes)).Msg("failed to write group membership tuples")
 			return err
 		}
 	}
 	if len(deletes) > 0 {
-		if err := p.AuthzEngine.DeleteTuples(ctx, deletes); err != nil {
+		if err := engine.DeleteTuplesInBatches(ctx, p.AuthzEngine, deletes); err != nil {
 			log.Warn().Err(err).Str("group_id", groupID).Int("count", len(deletes)).Msg("failed to delete group membership tuples")
 			return err
 		}
