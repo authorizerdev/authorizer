@@ -4,11 +4,13 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/authorizerdev/authorizer/internal/audit"
 	"github.com/authorizerdev/authorizer/internal/constants"
 	"github.com/authorizerdev/authorizer/internal/graph/model"
+	"github.com/authorizerdev/authorizer/internal/service/scim"
 	"github.com/authorizerdev/authorizer/internal/storage"
 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
 	"github.com/authorizerdev/authorizer/internal/utils"
@@ -42,12 +44,12 @@ func (p *provider) CreateOrganization(ctx context.Context, meta RequestMetadata,
 	name := strings.TrimSpace(params.Name)
 	if name == "" {
 		log.Debug().Msg("name is required")
-		p.logOrgFailure(meta, constants.AuditOrganizationCreateFailedEvent, "")
+		p.logOrgFailure(ctx, meta, constants.AuditOrganizationCreateFailedEvent, "")
 		return nil, nil, InvalidArgument("name is required")
 	}
 	if err := validateOrgSlug(name); err != nil {
 		log.Debug().Err(err).Msg("invalid organization name")
-		p.logOrgFailure(meta, constants.AuditOrganizationCreateFailedEvent, "")
+		p.logOrgFailure(ctx, meta, constants.AuditOrganizationCreateFailedEvent, "")
 		return nil, nil, err
 	}
 
@@ -55,7 +57,7 @@ func (p *provider) CreateOrganization(ctx context.Context, meta RequestMetadata,
 	// index / check-then-insert); this yields a clear error before the write.
 	if existing, _ := p.StorageProvider.GetOrganizationByName(ctx, name); existing != nil {
 		log.Debug().Msg("organization name already exists")
-		p.logOrgFailure(meta, constants.AuditOrganizationCreateFailedEvent, "")
+		p.logOrgFailure(ctx, meta, constants.AuditOrganizationCreateFailedEvent, "")
 		return nil, nil, AlreadyExists("an organization with this name already exists")
 	}
 
@@ -68,7 +70,7 @@ func (p *provider) CreateOrganization(ctx context.Context, meta RequestMetadata,
 	})
 	if err != nil {
 		log.Debug().Err(err).Msg("failed to add organization")
-		p.logOrgFailure(meta, constants.AuditOrganizationCreateFailedEvent, "")
+		p.logOrgFailure(ctx, meta, constants.AuditOrganizationCreateFailedEvent, "")
 		// Lost a race with a concurrent create: the backend's own conflict
 		// error would otherwise be masked as a 500 (see conflict.go).
 		if existing, gerr := p.StorageProvider.GetOrganizationByName(ctx, name); gerr == nil && existing != nil {
@@ -77,13 +79,10 @@ func (p *provider) CreateOrganization(ctx context.Context, meta RequestMetadata,
 		return nil, nil, err
 	}
 
-	p.AuditProvider.LogEvent(audit.Event{
-		Action:   constants.AuditOrganizationCreatedEvent,
-		Protocol: meta.Protocol, ActorType: constants.AuditActorTypeAdmin,
+	p.logAdminEvent(ctx, meta, audit.Event{
+		Action:       constants.AuditOrganizationCreatedEvent,
 		ResourceType: constants.AuditResourceTypeOrganization,
 		ResourceID:   org.ID,
-		IPAddress:    meta.IPAddress,
-		UserAgent:    meta.UserAgent,
 	})
 
 	return org.AsAPIOrganization(), nil, nil
@@ -101,7 +100,7 @@ func (p *provider) UpdateOrganization(ctx context.Context, meta RequestMetadata,
 	org, err := p.StorageProvider.GetOrganizationByID(ctx, params.ID)
 	if err != nil {
 		log.Debug().Err(err).Msg("failed GetOrganizationByID")
-		p.logOrgFailure(meta, constants.AuditOrganizationUpdateFailedEvent, params.ID)
+		p.logOrgFailure(ctx, meta, constants.AuditOrganizationUpdateFailedEvent, params.ID)
 		if storage.IsNotFound(err) {
 			return nil, nil, NotFound("organization not found")
 		}
@@ -112,18 +111,18 @@ func (p *provider) UpdateOrganization(ctx context.Context, meta RequestMetadata,
 		name := strings.TrimSpace(*params.Name)
 		if name == "" {
 			log.Debug().Msg("name cannot be empty")
-			p.logOrgFailure(meta, constants.AuditOrganizationUpdateFailedEvent, params.ID)
+			p.logOrgFailure(ctx, meta, constants.AuditOrganizationUpdateFailedEvent, params.ID)
 			return nil, nil, InvalidArgument("name cannot be empty")
 		}
 		if err := validateOrgSlug(name); err != nil {
 			log.Debug().Err(err).Msg("invalid organization name")
-			p.logOrgFailure(meta, constants.AuditOrganizationUpdateFailedEvent, params.ID)
+			p.logOrgFailure(ctx, meta, constants.AuditOrganizationUpdateFailedEvent, params.ID)
 			return nil, nil, err
 		}
 		if name != org.Name {
 			if existing, _ := p.StorageProvider.GetOrganizationByName(ctx, name); existing != nil {
 				log.Debug().Msg("organization name already exists")
-				p.logOrgFailure(meta, constants.AuditOrganizationUpdateFailedEvent, params.ID)
+				p.logOrgFailure(ctx, meta, constants.AuditOrganizationUpdateFailedEvent, params.ID)
 				return nil, nil, AlreadyExists("an organization with this name already exists")
 			}
 			org.Name = name
@@ -139,17 +138,14 @@ func (p *provider) UpdateOrganization(ctx context.Context, meta RequestMetadata,
 	updated, err := p.StorageProvider.UpdateOrganization(ctx, org)
 	if err != nil {
 		log.Debug().Err(err).Msg("failed UpdateOrganization")
-		p.logOrgFailure(meta, constants.AuditOrganizationUpdateFailedEvent, params.ID)
+		p.logOrgFailure(ctx, meta, constants.AuditOrganizationUpdateFailedEvent, params.ID)
 		return nil, nil, err
 	}
 
-	p.AuditProvider.LogEvent(audit.Event{
-		Action:   constants.AuditOrganizationUpdatedEvent,
-		Protocol: meta.Protocol, ActorType: constants.AuditActorTypeAdmin,
+	p.logAdminEvent(ctx, meta, audit.Event{
+		Action:       constants.AuditOrganizationUpdatedEvent,
 		ResourceType: constants.AuditResourceTypeOrganization,
 		ResourceID:   updated.ID,
-		IPAddress:    meta.IPAddress,
-		UserAgent:    meta.UserAgent,
 	})
 
 	return updated.AsAPIOrganization(), nil, nil
@@ -165,33 +161,56 @@ func (p *provider) DeleteOrganization(ctx context.Context, meta RequestMetadata,
 
 	if params.ID == "" {
 		log.Debug().Msg("organization ID required")
-		p.logOrgFailure(meta, constants.AuditOrganizationDeleteFailedEvent, "")
+		p.logOrgFailure(ctx, meta, constants.AuditOrganizationDeleteFailedEvent, "")
 		return nil, nil, InvalidArgument("organization ID required")
 	}
 
 	org, err := p.StorageProvider.GetOrganizationByID(ctx, params.ID)
 	if err != nil {
 		log.Debug().Err(err).Msg("failed GetOrganizationByID")
-		p.logOrgFailure(meta, constants.AuditOrganizationDeleteFailedEvent, params.ID)
+		p.logOrgFailure(ctx, meta, constants.AuditOrganizationDeleteFailedEvent, params.ID)
 		if storage.IsNotFound(err) {
 			return nil, nil, NotFound("organization not found")
 		}
 		return nil, nil, err
 	}
 
+	// From here on the work continues if the caller gives up waiting: the
+	// revocation below reads the whole tuple store, which can outlast a client
+	// timeout on a large store, and a cancelled scan would restart from zero
+	// on every retry.
+	ctx = context.WithoutCancel(ctx)
+
+	// Disable first: a disabled organization's SSO, SAML and SCIM stop at once,
+	// and a SCIM group write already under way undoes its grant when it
+	// re-checks the org (scim grantsLostDuringWrite). Then revoke every grant
+	// scoped to the org, as RemoveOrgMember does per member, and fail if that
+	// fails: the org stays, disabled, so retrying the delete finishes the job.
+	// Deleting first left every grant the org's groups held in place for good.
+	if org.Enabled {
+		org.Enabled = false
+		if _, err := p.StorageProvider.UpdateOrganization(ctx, org); err != nil {
+			log.Debug().Err(err).Msg("failed to disable the organization before deleting it")
+			p.logOrgFailure(ctx, meta, constants.AuditOrganizationDeleteFailedEvent, params.ID)
+			return nil, nil, err
+		}
+	}
+	if err := scim.PurgeOrgFgaTuples(ctx, p.AuthzEngine, p.Log, org.ID); err != nil {
+		log.Error().Err(err).Str("org_id", org.ID).Msg("revoking the organization's fga grants failed; organization disabled but not deleted")
+		p.logOrgFailure(ctx, meta, constants.AuditOrganizationDeleteFailedEvent, params.ID)
+		return nil, nil, fmt.Errorf("the organization was disabled, but revoking its permissions failed; retry to finish deleting it")
+	}
+
 	if err := p.StorageProvider.DeleteOrganization(ctx, org); err != nil {
 		log.Debug().Err(err).Msg("failed DeleteOrganization")
-		p.logOrgFailure(meta, constants.AuditOrganizationDeleteFailedEvent, params.ID)
+		p.logOrgFailure(ctx, meta, constants.AuditOrganizationDeleteFailedEvent, params.ID)
 		return nil, nil, err
 	}
 
-	p.AuditProvider.LogEvent(audit.Event{
-		Action:   constants.AuditOrganizationDeletedEvent,
-		Protocol: meta.Protocol, ActorType: constants.AuditActorTypeAdmin,
+	p.logAdminEvent(ctx, meta, audit.Event{
+		Action:       constants.AuditOrganizationDeletedEvent,
 		ResourceType: constants.AuditResourceTypeOrganization,
 		ResourceID:   params.ID,
-		IPAddress:    meta.IPAddress,
-		UserAgent:    meta.UserAgent,
 	})
 
 	return &model.Response{
@@ -267,27 +286,49 @@ func (p *provider) AddOrgMember(ctx context.Context, meta RequestMetadata, param
 	userID := strings.TrimSpace(params.UserID)
 	if orgID == "" || userID == "" {
 		log.Debug().Msg("org_id and user_id are required")
-		p.logOrgMemberFailure(meta, orgID)
+		p.logOrgMemberFailure(ctx, meta, orgID)
 		return nil, nil, InvalidArgument("org_id and user_id are required")
 	}
 
 	if _, err := p.StorageProvider.GetOrganizationByID(ctx, orgID); err != nil {
 		log.Debug().Err(err).Msg("organization not found")
-		p.logOrgMemberFailure(meta, orgID)
+		p.logOrgMemberFailure(ctx, meta, orgID)
 		return nil, nil, NotFound("organization not found")
 	}
 
-	if _, err := p.StorageProvider.GetUserByID(ctx, userID); err != nil {
+	user, err := p.StorageProvider.GetUserByID(ctx, userID)
+	if err != nil || user == nil {
 		log.Debug().Err(err).Msg("user not found")
-		p.logOrgMemberFailure(meta, orgID)
+		p.logOrgMemberFailure(ctx, meta, orgID)
 		return nil, nil, NotFound("user not found")
 	}
 
 	// Membership uniqueness pre-check. The storage layer also enforces it.
 	if existing, _ := p.StorageProvider.GetOrgMembership(ctx, orgID, userID); existing != nil {
 		log.Debug().Msg("user is already a member of this organization")
-		p.logOrgMemberFailure(meta, orgID)
+		p.logOrgMemberFailure(ctx, meta, orgID)
 		return nil, nil, AlreadyExists("user is already a member of this organization")
+	}
+
+	// An org-admin may only enrol an existing account the org already controls:
+	// a verified email in one of this org's verified domains. Membership is what
+	// the org's SCIM connection and SSO treat as "this org's user", so letting a
+	// tenant admin enrol an arbitrary account would hand that tenant authority
+	// over someone else's account. A super-admin can still add anyone.
+	//
+	// The refusal is the same NotFound as an unknown user id, so an org-admin
+	// cannot use this to learn whether an account exists outside their domains.
+	if p.requireSuperAdmin(ctx, meta) != nil {
+		eligible, err := p.orgAdminMayEnrol(ctx, orgID, user)
+		if err != nil {
+			// Fail closed, with the same answer as an ineligible user.
+			log.Debug().Err(err).Msg("failed to check the org's verified domains")
+		}
+		if err != nil || !eligible {
+			log.Debug().Msg("org-admin may not enrol a user outside the org's verified domains")
+			p.logOrgMemberFailure(ctx, meta, orgID)
+			return nil, nil, NotFound("user not found")
+		}
 	}
 
 	membership, err := p.StorageProvider.AddOrgMembership(ctx, &schemas.OrgMembership{
@@ -297,7 +338,7 @@ func (p *provider) AddOrgMember(ctx context.Context, meta RequestMetadata, param
 	})
 	if err != nil {
 		log.Debug().Err(err).Msg("failed AddOrgMembership")
-		p.logOrgMemberFailure(meta, orgID)
+		p.logOrgMemberFailure(ctx, meta, orgID)
 		// Lost a race with a concurrent add (see conflict.go).
 		if existing, gerr := p.StorageProvider.GetOrgMembership(ctx, orgID, userID); gerr == nil && existing != nil {
 			return nil, nil, AlreadyExists("user is already a member of this organization")
@@ -305,13 +346,10 @@ func (p *provider) AddOrgMember(ctx context.Context, meta RequestMetadata, param
 		return nil, nil, err
 	}
 
-	p.AuditProvider.LogEvent(audit.Event{
-		Action:   constants.AuditOrgMemberAddedEvent,
-		Protocol: meta.Protocol, ActorType: constants.AuditActorTypeAdmin,
+	p.logAdminEvent(ctx, meta, audit.Event{
+		Action:       constants.AuditOrgMemberAddedEvent,
 		ResourceType: constants.AuditResourceTypeOrgMembership,
 		ResourceID:   membership.ID,
-		IPAddress:    meta.IPAddress,
-		UserAgent:    meta.UserAgent,
 	})
 
 	return membership.AsAPIOrgMember(), nil, nil
@@ -333,14 +371,14 @@ func (p *provider) RemoveOrgMember(ctx context.Context, meta RequestMetadata, pa
 	userID := strings.TrimSpace(params.UserID)
 	if orgID == "" || userID == "" {
 		log.Debug().Msg("org_id and user_id are required")
-		p.logOrgMemberRemoveFailure(meta, orgID)
+		p.logOrgMemberRemoveFailure(ctx, meta, orgID)
 		return nil, nil, InvalidArgument("org_id and user_id are required")
 	}
 
 	membership, err := p.StorageProvider.GetOrgMembership(ctx, orgID, userID)
 	if err != nil {
 		log.Debug().Err(err).Msg("membership not found")
-		p.logOrgMemberRemoveFailure(meta, orgID)
+		p.logOrgMemberRemoveFailure(ctx, meta, orgID)
 		return nil, nil, NotFound("membership not found")
 	}
 
@@ -350,29 +388,55 @@ func (p *provider) RemoveOrgMember(ctx context.Context, meta RequestMetadata, pa
 		if err != nil {
 			// Fail closed: if we cannot confirm another admin exists, keep this one.
 			log.Debug().Err(err).Msg("failed to verify remaining org admins")
-			p.logOrgMemberRemoveFailure(meta, orgID)
+			p.logOrgMemberRemoveFailure(ctx, meta, orgID)
 			return nil, nil, fmt.Errorf("could not verify remaining organization admins")
 		}
 		if !hasOther {
 			log.Debug().Msg("refusing to remove the last org admin")
-			p.logOrgMemberRemoveFailure(meta, orgID)
+			p.logOrgMemberRemoveFailure(ctx, meta, orgID)
 			return nil, nil, FailedPrecondition(fmt.Sprintf("cannot remove the last %s of the organization", constants.OrgRoleAdmin))
 		}
 	}
 
+	// Deprovision first, as SCIM does: an inactive membership carries no org
+	// authority (requireOrgAdmin, org SSO and SAML all check Active()) and
+	// admits no new SCIM group grant. So the member loses the org at once,
+	// even if revoking their FGA grants below fails.
+	if membership.Active() {
+		now := time.Now().Unix()
+		membership.DeprovisionedAt = &now
+		if _, err := p.StorageProvider.UpdateOrgMembership(ctx, membership); err != nil {
+			log.Debug().Err(err).Msg("failed to deprovision membership")
+			p.logOrgMemberRemoveFailure(ctx, meta, orgID)
+			return nil, nil, err
+		}
+	}
+
+	// Drop every FGA grant the org gave this user, exactly as SCIM deprovisioning
+	// does; otherwise the removed member keeps all of the org's permissions. A
+	// failure is a hard error, as in SCIM: the caller must not be told the member
+	// is gone while their grants survive. The membership row is kept, inactive,
+	// so retrying the removal finds it and finishes the job.
+	//
+	// One pass is enough: a SCIM group write racing this removal re-checks the
+	// membership after writing and undoes its grant once it sees the
+	// deprovisioning above (scim grantsLostDuringWrite).
+	if err := scim.PurgeOrgFgaTuplesForUser(ctx, p.AuthzEngine, p.Log, orgID, userID); err != nil {
+		log.Error().Err(err).Str("org_id", orgID).Str("user_id", userID).Msg("purging the member's org fga tuples failed; membership deprovisioned but kept for a retry")
+		p.logOrgMemberRemoveFailure(ctx, meta, orgID)
+		return nil, nil, fmt.Errorf("the member's organization access was suspended, but revoking their organization permissions failed; retry to finish removing them")
+	}
+
 	if err := p.StorageProvider.DeleteOrgMembership(ctx, membership); err != nil {
 		log.Debug().Err(err).Msg("failed DeleteOrgMembership")
-		p.logOrgMemberRemoveFailure(meta, orgID)
+		p.logOrgMemberRemoveFailure(ctx, meta, orgID)
 		return nil, nil, err
 	}
 
-	p.AuditProvider.LogEvent(audit.Event{
-		Action:   constants.AuditOrgMemberRemovedEvent,
-		Protocol: meta.Protocol, ActorType: constants.AuditActorTypeAdmin,
+	p.logAdminEvent(ctx, meta, audit.Event{
+		Action:       constants.AuditOrgMemberRemovedEvent,
 		ResourceType: constants.AuditResourceTypeOrgMembership,
 		ResourceID:   membership.ID,
-		IPAddress:    meta.IPAddress,
-		UserAgent:    meta.UserAgent,
 	})
 
 	return &model.Response{
@@ -463,6 +527,16 @@ func (p *provider) UserOrganizations(ctx context.Context, meta RequestMetadata, 
 	}, nil, nil
 }
 
+// orgAdminMayEnrol reports whether an org-admin of orgID may add the existing
+// account user to it: the account's email must be verified AND its domain must
+// be one of orgID's verified domains (exact match).
+func (p *provider) orgAdminMayEnrol(ctx context.Context, orgID string, user *schemas.User) (bool, error) {
+	if user.EmailVerifiedAt == nil || user.Email == nil {
+		return false, nil
+	}
+	return scim.EmailInVerifiedOrgDomain(ctx, p.StorageProvider, orgID, *user.Email)
+}
+
 // orgMembershipHasRole reports whether the membership carries role.
 func orgMembershipHasRole(m *schemas.OrgMembership, role string) bool {
 	for _, r := range m.ParsedRoles() {
@@ -516,37 +590,28 @@ func (p *provider) orgHasAdminOtherThan(ctx context.Context, orgID, excludeUserI
 }
 
 // logOrgFailure records a failed organization admin operation.
-func (p *provider) logOrgFailure(meta RequestMetadata, action, orgID string) {
-	p.AuditProvider.LogEvent(audit.Event{
-		Action:   action,
-		Protocol: meta.Protocol, ActorType: constants.AuditActorTypeAdmin,
+func (p *provider) logOrgFailure(ctx context.Context, meta RequestMetadata, action, orgID string) {
+	p.logAdminEvent(ctx, meta, audit.Event{
+		Action:       action,
 		ResourceType: constants.AuditResourceTypeOrganization,
 		ResourceID:   orgID,
-		IPAddress:    meta.IPAddress,
-		UserAgent:    meta.UserAgent,
 	})
 }
 
 // logOrgMemberFailure records a failed add-member operation.
-func (p *provider) logOrgMemberFailure(meta RequestMetadata, orgID string) {
-	p.AuditProvider.LogEvent(audit.Event{
-		Action:   constants.AuditOrgMemberAddFailedEvent,
-		Protocol: meta.Protocol, ActorType: constants.AuditActorTypeAdmin,
+func (p *provider) logOrgMemberFailure(ctx context.Context, meta RequestMetadata, orgID string) {
+	p.logAdminEvent(ctx, meta, audit.Event{
+		Action:       constants.AuditOrgMemberAddFailedEvent,
 		ResourceType: constants.AuditResourceTypeOrgMembership,
 		ResourceID:   orgID,
-		IPAddress:    meta.IPAddress,
-		UserAgent:    meta.UserAgent,
 	})
 }
 
 // logOrgMemberRemoveFailure records a failed remove-member operation.
-func (p *provider) logOrgMemberRemoveFailure(meta RequestMetadata, orgID string) {
-	p.AuditProvider.LogEvent(audit.Event{
-		Action:   constants.AuditOrgMemberRemoveFailedEvent,
-		Protocol: meta.Protocol, ActorType: constants.AuditActorTypeAdmin,
+func (p *provider) logOrgMemberRemoveFailure(ctx context.Context, meta RequestMetadata, orgID string) {
+	p.logAdminEvent(ctx, meta, audit.Event{
+		Action:       constants.AuditOrgMemberRemoveFailedEvent,
 		ResourceType: constants.AuditResourceTypeOrgMembership,
 		ResourceID:   orgID,
-		IPAddress:    meta.IPAddress,
-		UserAgent:    meta.UserAgent,
 	})
 }

@@ -163,7 +163,8 @@ func (p *provider) requireSuperAdmin(ctx context.Context, meta RequestMetadata) 
 // It FAILS CLOSED: any error resolving the caller or their membership, a missing
 // membership, or a membership lacking the reserved role all deny. The bare
 // "admin" role is NOT accepted (see constants.OrgRoleAdmin) — only the
-// namespaced role grants org-scoped admin rights.
+// namespaced role grants org-scoped admin rights. A disabled organization
+// grants its org-admins nothing.
 //
 // orgID is the tenant-isolation boundary and MUST be sourced correctly by the
 // caller (design H2): for create/list ops it is the org being written
@@ -183,7 +184,10 @@ func (p *provider) requireOrgAdmin(ctx context.Context, meta RequestMetadata, or
 	}
 
 	tokenData, err := p.callerTokenData(ctx, meta)
-	if err != nil || tokenData == nil || tokenData.UserID == "" {
+	if err != nil {
+		return callerError(err)
+	}
+	if tokenData == nil || tokenData.UserID == "" {
 		return Unauthenticated("unauthorized")
 	}
 
@@ -221,12 +225,17 @@ func (p *provider) requireOrgAdmin(ctx context.Context, meta RequestMetadata, or
 	if !membership.Active() {
 		return Unauthenticated("unauthorized")
 	}
-	for _, role := range membership.ParsedRoles() {
-		if role == constants.OrgRoleAdmin {
-			return nil
-		}
+	if !orgMembershipHasRole(membership, constants.OrgRoleAdmin) {
+		return Unauthenticated("unauthorized")
 	}
-	return Unauthenticated("unauthorized")
+	// A disabled organization is suspended: its org-admins lose their delegated
+	// authority along with its SSO and SCIM access. Only a super-admin (above)
+	// can still manage it, including re-enabling it. A failed lookup denies.
+	org, err := p.StorageProvider.GetOrganizationByID(ctx, orgID)
+	if err != nil || org == nil || !org.Enabled {
+		return Unauthenticated("unauthorized")
+	}
+	return nil
 }
 
 // rejectOrgIDMismatch is the confused-deputy guard for the id-or-org_id

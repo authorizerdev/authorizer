@@ -5,14 +5,17 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 
 	"github.com/authorizerdev/authorizer/internal/config"
@@ -165,7 +168,20 @@ func (p *provider) RegisterApprovalRequestedEvent(ctx context.Context, user *sch
 // type. Errors are logged and swallowed per-webhook — one bad endpoint never
 // aborts delivery to the others.
 func (p *provider) deliver(ctx context.Context, log *zerolog.Logger, webhook *schemas.Webhook, reqBody map[string]interface{}) {
-	requestBody, err := json.Marshal(reqBody)
+	deliveryID := uuid.NewString()
+	deliveryUnix := time.Now().Unix()
+	deliveryTimestamp := strconv.FormatInt(deliveryUnix, 10)
+	// The delivery id and timestamp also go in the body (a copy, so a map the
+	// caller shares between webhooks is never mutated). X-Authorizer-Signature
+	// covers the body alone; without them two deliveries of the same event
+	// were byte-identical and a captured one could be replayed indefinitely.
+	body := make(map[string]interface{}, len(reqBody)+2)
+	for k, v := range reqBody {
+		body[k] = v
+	}
+	body["delivery_id"] = deliveryID
+	body["timestamp"] = deliveryUnix
+	requestBody, err := json.Marshal(body)
 	if err != nil {
 		log.Debug().Err(err).Msg("error marshalling requestBody obj")
 		return
@@ -221,6 +237,8 @@ func (p *provider) deliver(ctx context.Context, log *zerolog.Logger, webhook *sc
 		// avoid panicking this bare goroutine (which would crash the process).
 		req.Header.Set(key, headerValueString(val))
 	}
+	// Set after the admin-configured headers so they cannot be overridden.
+	setTimestampedSignatureHeaders(req.Header, []byte(p.config.ClientSecret), deliveryID, deliveryTimestamp, requestBody)
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -280,4 +298,47 @@ func headerValueString(v interface{}) string {
 		return ""
 	}
 	return fmt.Sprint(v)
+}
+
+// Timestamped webhook signature headers, in the Standard Webhooks format
+// (https://www.standardwebhooks.com). They are sent alongside the legacy
+// X-Authorizer-Signature header, which is unchanged: a hex HMAC-SHA256 of the
+// body alone, so it cannot tell a resent delivery from a new one.
+//
+// To reject replays, a receiver verifies the new headers:
+//
+//  1. Read webhook-id, webhook-timestamp (Unix seconds) and webhook-signature.
+//  2. Reject the delivery if webhook-timestamp is too far from the receiver's
+//     clock (5 minutes is the usual tolerance).
+//  3. Compute HMAC-SHA256, keyed with the raw bytes of the Authorizer client
+//     secret (the same key as X-Authorizer-Signature), over
+//     "<webhook-id>.<webhook-timestamp>.<raw request body>"; base64-encode it
+//     (standard encoding, with padding) and compare it in constant time with
+//     each space-separated "v1,<signature>" entry of webhook-signature.
+//  4. Optionally remember webhook-id for the tolerance window and drop any
+//     delivery whose id was already seen.
+//
+// Note: Standard Webhooks libraries expect a "whsec_<base64>" secret; to use
+// one, pass "whsec_" + base64(client secret).
+const (
+	webhookIDHeader        = "webhook-id"
+	webhookTimestampHeader = "webhook-timestamp"
+	webhookSignatureHeader = "webhook-signature"
+)
+
+// timestampedWebhookSignature returns the Standard Webhooks "v1,<base64>"
+// signature of "id.timestamp.body" under key.
+func timestampedWebhookSignature(key []byte, id, timestamp string, body []byte) string {
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(id + "." + timestamp + "."))
+	mac.Write(body)
+	return "v1," + base64.StdEncoding.EncodeToString(mac.Sum(nil))
+}
+
+// setTimestampedSignatureHeaders sets the webhook-id, webhook-timestamp and
+// webhook-signature headers of one delivery.
+func setTimestampedSignatureHeaders(h http.Header, key []byte, id, timestamp string, body []byte) {
+	h.Set(webhookIDHeader, id)
+	h.Set(webhookTimestampHeader, timestamp)
+	h.Set(webhookSignatureHeader, timestampedWebhookSignature(key, id, timestamp, body))
 }

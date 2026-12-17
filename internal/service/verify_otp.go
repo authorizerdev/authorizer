@@ -98,6 +98,11 @@ func (p *provider) VerifyOTP(ctx context.Context, meta RequestMetadata, params *
 		user, err = p.StorageProvider.GetUserByEmail(ctx, refs.StringValue(params.Email))
 		if err != nil {
 			log.Debug().Err(err).Msg("Failed to get user by email")
+		} else if user != nil {
+			// The OTP is stored under the address the account stores, which
+			// may differ in letter case from the one typed (an account an
+			// older release stored in mixed case keeps that form).
+			email = strings.TrimSpace(refs.StringValue(user.Email))
 		}
 	} else {
 		user, err = p.StorageProvider.GetUserByPhoneNumber(ctx, refs.StringValue(params.PhoneNumber))
@@ -298,28 +303,51 @@ func (p *provider) VerifyOTP(ctx context.Context, meta RequestMetadata, params *
 		_ = p.MemoryStoreProvider.DeleteMfaSession(user.ID, mfaSession)
 		return nil, nil, err
 	}
+	// Server-granted roles (an org SSO login's org roles) are added on top.
+	roles, err = p.withMFAGrantedRoles(mfaSession, user, roles)
+	if err != nil {
+		log.Debug().Err(err).Msg("Failed to load granted mfa roles")
+		return nil, nil, err
+	}
+	loginMethod := constants.AuthRecipeMethodBasicAuth
+	if isMobileVerification {
+		loginMethod = constants.AuthRecipeMethodMobileOTP
+	}
+	// An org SSO login interrupted by the MFA gate completes as that SSO login.
+	loginMethod, ssoLogin, err := p.mfaCompletionMethod(mfaSession, loginMethod)
+	if err != nil {
+		log.Debug().Err(err).Msg("Failed to load carried sso login")
+		return nil, nil, err
+	}
 
-	isSignUp := false
-	if user.EmailVerifiedAt == nil && isEmailVerification {
-		isSignUp = true
-		now := time.Now().Unix()
-		user.EmailVerifiedAt = &now
+	// A code sent to the email/phone proves that address; a TOTP or recovery
+	// code proves nothing about it, so it never marks one verified (an SSO
+	// account provisioned with an unverified address stays unverified).
+	contactVerified := false
+	if !refs.BoolValue(params.IsTotp) {
+		if user.EmailVerifiedAt == nil && isEmailVerification {
+			contactVerified = true
+			now := time.Now().Unix()
+			user.EmailVerifiedAt = &now
+		}
+		if user.PhoneNumberVerifiedAt == nil && isMobileVerification {
+			contactVerified = true
+			now := time.Now().Unix()
+			user.PhoneNumberVerifiedAt = &now
+		}
 	}
-	if user.PhoneNumberVerifiedAt == nil && isMobileVerification {
-		isSignUp = true
-		now := time.Now().Unix()
-		user.PhoneNumberVerifiedAt = &now
-	}
-	if isSignUp {
+	if contactVerified {
 		user, err = p.StorageProvider.UpdateUser(ctx, user)
 		if err != nil {
 			log.Debug().Err(err).Msg("Failed to update user")
 			return nil, nil, err
 		}
 	}
-	loginMethod := constants.AuthRecipeMethodBasicAuth
-	if isMobileVerification {
-		loginMethod = constants.AuthRecipeMethodMobileOTP
+	// A first-time verification is the account's signup, except for an SSO
+	// login, whose signup is the JIT provisioning the gate interrupted.
+	isSignUp := contactVerified
+	if ssoLogin != nil {
+		isSignUp = ssoLogin.IsSignUp
 	}
 	if isEmailVerification {
 		// EventVerifyOTP was declared and asserted by a test, but never recorded
@@ -358,5 +386,6 @@ func (p *provider) VerifyOTP(ctx context.Context, meta RequestMetadata, params *
 	if err != nil {
 		return nil, nil, err
 	}
+	p.auditSSOCompletion(meta, user, ssoLogin)
 	return res, side, nil
 }

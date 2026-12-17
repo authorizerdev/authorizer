@@ -72,6 +72,11 @@ func (p *errorBoundary) ListUsers(ctx context.Context, pagination *model.Paginat
 	return r0, r1, wrapErr(err)
 }
 
+func (p *errorBoundary) ListUsersWithUnnormalizedEmail(ctx context.Context, cursor string, limit int) ([]*schemas.User, string, error) {
+	r0, r1, err := p.next.ListUsersWithUnnormalizedEmail(ctx, cursor, limit)
+	return r0, r1, wrapErr(err)
+}
+
 func (p *errorBoundary) GetUserByEmail(ctx context.Context, email string) (*schemas.User, error) {
 	r0, err := p.next.GetUserByEmail(ctx, email)
 	return r0, wrapErr(err)
@@ -565,6 +570,15 @@ func (p *errorBoundary) AddFederatedIdentity(ctx context.Context, identity *sche
 func (p *errorBoundary) GetFederatedIdentity(ctx context.Context, orgID string, issuer string, subject string) (*schemas.FederatedIdentity, error) {
 	r0, err := p.next.GetFederatedIdentity(ctx, orgID, issuer, subject)
 	return r0, wrapErr(err)
+}
+
+func (p *errorBoundary) ListFederatedIdentitiesByUserID(ctx context.Context, userID string) ([]*schemas.FederatedIdentity, error) {
+	r0, err := p.next.ListFederatedIdentitiesByUserID(ctx, userID)
+	return r0, wrapErr(err)
+}
+
+func (p *errorBoundary) DeleteFederatedIdentity(ctx context.Context, identity *schemas.FederatedIdentity) error {
+	return wrapErr(p.next.DeleteFederatedIdentity(ctx, identity))
 }
 
 func (p *errorBoundary) AddScimEndpoint(ctx context.Context, endpoint *schemas.ScimEndpoint) (*schemas.ScimEndpoint, error) {

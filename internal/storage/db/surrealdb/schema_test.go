@@ -1,6 +1,7 @@
 package surrealdb
 
 import (
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -26,7 +27,42 @@ type ddlIndex struct {
 var (
 	reDefineTable = regexp.MustCompile(`^DEFINE TABLE IF NOT EXISTS (\w+) SCHEMALESS$`)
 	reDefineIndex = regexp.MustCompile(`^DEFINE INDEX IF NOT EXISTS (\w+) ON (\w+) FIELDS ([\w, ]+?)( UNIQUE)?$`)
+	reRemoveTable = regexp.MustCompile(`^REMOVE TABLE IF EXISTS (\w+)$`)
+	reRemoveIndex = regexp.MustCompile(`^REMOVE INDEX IF EXISTS (\w+) ON (\w+)$`)
 )
+
+// surrealTableName is the table this provider actually reads and writes for a
+// SQL model's table. The provider addresses tables by schemas.Collections, and
+// for one model that name differs from GORM's: comparing the schema against
+// GORM's name alone is how a SurrealDB table the code never used — and a
+// missing one it did — passed this test.
+var surrealTableName = map[string]string{
+	"authorizer_saml_id_p_keys": "authorizer_saml_idp_keys",
+}
+
+// notAddressed are SQL tables no SurrealDB provider method reads or writes, so
+// there is no Collections name to compare against.
+var notAddressed = map[string]string{
+	"authorizer_envs": "Env is not part of storage.Provider",
+}
+
+func surrealTable(gormTable string) string {
+	if n, ok := surrealTableName[gormTable]; ok {
+		return n
+	}
+	return gormTable
+}
+
+// collectionNames is every table name the providers address via
+// schemas.Collections.
+func collectionNames() map[string]bool {
+	out := map[string]bool{}
+	v := reflect.ValueOf(schemas.Collections)
+	for i := 0; i < v.NumField(); i++ {
+		out[v.Field(i).String()] = true
+	}
+	return out
+}
 
 // parseSchema replays the migrations' DDL. It understands exactly the
 // statement shapes schema.go uses and fails on anything else, so a new shape
@@ -41,6 +77,19 @@ func parseSchema(t *testing.T, list []migration) (map[string]bool, map[string]dd
 			switch {
 			case reDefineTable.MatchString(stmt):
 				tables[reDefineTable.FindStringSubmatch(stmt)[1]] = true
+			case reRemoveTable.MatchString(stmt):
+				name := reRemoveTable.FindStringSubmatch(stmt)[1]
+				delete(tables, name)
+				for idx, d := range indexes {
+					if d.table == name {
+						delete(indexes, idx)
+					}
+				}
+			case reRemoveIndex.MatchString(stmt):
+				g := reRemoveIndex.FindStringSubmatch(stmt)
+				if d, ok := indexes[g[1]]; ok && d.table == g[2] {
+					delete(indexes, g[1])
+				}
 			case reDefineIndex.MatchString(stmt):
 				g := reDefineIndex.FindStringSubmatch(stmt)
 				require.NotContains(t, indexes, g[1], "index %s defined twice", g[1])
@@ -66,20 +115,26 @@ func TestSchemaMatchesSQLIndexes(t *testing.T) {
 
 	want := map[string]ddlIndex{}
 	wantTables := map[string]bool{}
+	collections := collectionNames()
 	for _, model := range sql.Models() {
 		s, err := schema.Parse(model, &sync.Map{}, schema.NamingStrategy{TablePrefix: schemas.Prefix})
 		require.NoError(t, err)
-		wantTables[s.Table] = true
+		table := surrealTable(s.Table)
+		_, skip := notAddressed[s.Table]
+		assert.True(t, skip || collections[table],
+			"SQL table %s maps to SurrealDB table %s, which is not a schemas.Collections name the provider uses; "+
+				"add the mapping to surrealTableName", s.Table, table)
+		wantTables[table] = true
 		for _, idx := range s.ParseIndexes() {
 			var cols []string
 			for _, f := range idx.Fields {
 				cols = append(cols, f.DBName)
 			}
-			want[idx.Name] = ddlIndex{table: s.Table, cols: cols, unique: idx.Class == "UNIQUE"}
+			want[idx.Name] = ddlIndex{table: table, cols: cols, unique: idx.Class == "UNIQUE"}
 		}
 		for _, f := range s.Fields {
 			if f.Unique && !f.PrimaryKey {
-				want[schema.NamingStrategy{}.UniqueName(s.Table, f.DBName)] = ddlIndex{table: s.Table, cols: []string{f.DBName}, unique: true}
+				want[schema.NamingStrategy{}.UniqueName(s.Table, f.DBName)] = ddlIndex{table: table, cols: []string{f.DBName}, unique: true}
 			}
 		}
 	}

@@ -3,6 +3,7 @@ package dynamodb
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 	"time"
 
@@ -50,7 +51,7 @@ func (p *provider) GetOrgDomainByDomain(ctx context.Context, domain string) (*sc
 		return nil, err
 	}
 	if d.ID == "" {
-		return nil, errors.New("no document found")
+		return nil, fmt.Errorf("no document found: %w", ErrNotFound)
 	}
 	return &d, nil
 }

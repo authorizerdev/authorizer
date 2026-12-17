@@ -14,6 +14,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -60,6 +61,11 @@ var (
 	// recovery identifiers, so one org's SCIM token must not rewrite them for an
 	// account another org relies on (GHSA-p7g3-2258-8wmp). Map to 400/mutability.
 	ErrSharedIdentifier = errors.New("scim: email and phone of a user shared with another organization cannot be changed")
+	// ErrUnmanagedIdentifier — a PATCH tried to change the email or phone of an
+	// account this organization does not manage: one it did not provision
+	// through SCIM and whose email is outside its verified domains. Wraps
+	// ErrSharedIdentifier so it maps to the same 400/mutability response.
+	ErrUnmanagedIdentifier = fmt.Errorf("scim: email and phone of a user not provisioned by this organization cannot be changed: %w", ErrSharedIdentifier)
 )
 
 // tokenCost is the bcrypt cost for SCIM bearer-token secrets. Matches the
@@ -264,6 +270,14 @@ func (p *provider) Authenticate(ctx context.Context, bearer string) (string, err
 		log.Debug().Str("org_id", endpoint.OrgID).Msg("scim endpoint disabled")
 		return "", ErrUnauthorized
 	}
+	// A disabled organization is suspended: its SCIM connection stops working
+	// along with its SSO, until a super-admin re-enables it. A failed lookup
+	// denies (fail closed).
+	org, err := p.StorageProvider.GetOrganizationByID(ctx, endpoint.OrgID)
+	if err != nil || org == nil || !org.Enabled {
+		log.Debug().Err(err).Str("org_id", endpoint.OrgID).Msg("scim endpoint's organization is disabled or unavailable")
+		return "", ErrUnauthorized
+	}
 	return endpoint.OrgID, nil
 }
 
@@ -299,6 +313,13 @@ func (p *provider) requireMember(ctx context.Context, orgID, userID string) (*sc
 }
 
 func (p *provider) CreateUser(ctx context.Context, orgID string, in User) (*schemas.User, bool, error) {
+	var a writeAudit
+	user, existed, err := p.createUser(ctx, orgID, in, &a)
+	p.recordUserWrite(ctx, orgID, "create", "", constants.AuditScimUserProvisionFailedEvent, &a, err)
+	return user, existed, err
+}
+
+func (p *provider) createUser(ctx context.Context, orgID string, in User, a *writeAudit) (*schemas.User, bool, error) {
 	log := p.Log.With().Str("func", "scim.CreateUser").Str("org_id", orgID).Logger()
 	userName := strings.TrimSpace(in.UserName)
 	if userName == "" {
@@ -345,7 +366,7 @@ func (p *provider) CreateUser(ctx context.Context, orgID string, in User) (*sche
 	newUser := &schemas.User{
 		ID:            uuid.New().String(),
 		Email:         &email,
-		SignupMethods: "scim",
+		SignupMethods: signupMethodSCIM,
 		IsActive:      in.Active,
 		CreatedAt:     now,
 		UpdatedAt:     now,
@@ -394,6 +415,7 @@ func (p *provider) CreateUser(ctx context.Context, orgID string, in User) (*sche
 		log.Debug().Err(err).Msg("failed to add org membership for scim user")
 		return nil, false, err
 	}
+	a.set(constants.AuditScimUserProvisionedEvent, created.ID)
 	p.fireUserEvent(ctx, constants.UserProvisionedWebhookEvent, created)
 	return created, false, nil
 }
@@ -427,6 +449,13 @@ func (p *provider) FindByUserName(ctx context.Context, orgID, userName string) (
 }
 
 func (p *provider) ReplaceUser(ctx context.Context, orgID, userID string, in User) (*schemas.User, error) {
+	var a writeAudit
+	user, err := p.replaceUser(ctx, orgID, userID, in, &a)
+	p.recordUserWrite(ctx, orgID, "replace", userID, constants.AuditScimUserUpdateFailedEvent, &a, err)
+	return user, err
+}
+
+func (p *provider) replaceUser(ctx context.Context, orgID, userID string, in User, a *writeAudit) (*schemas.User, error) {
 	user, err := p.requireMember(ctx, orgID, userID)
 	if err != nil {
 		return nil, err
@@ -463,6 +492,7 @@ func (p *provider) ReplaceUser(ctx context.Context, orgID, userID string, in Use
 		if err != nil {
 			return nil, err
 		}
+		a.set(constants.AuditScimUserDeprovisionedEvent, userID)
 		p.fireUserEvent(ctx, constants.UserDeprovisionedWebhookEvent, updated)
 		return p.orgViewOf(ctx, orgID, updated), nil
 	}
@@ -471,6 +501,7 @@ func (p *provider) ReplaceUser(ctx context.Context, orgID, userID string, in Use
 		if err != nil {
 			return nil, err
 		}
+		a.set(constants.AuditScimUserReprovisionedEvent, userID)
 		p.fireUserEvent(ctx, constants.UserScimUpdatedWebhookEvent, updated)
 		return p.orgViewOf(ctx, orgID, updated), nil
 	}
@@ -479,11 +510,19 @@ func (p *provider) ReplaceUser(ctx context.Context, orgID, userID string, in Use
 	if err != nil {
 		return nil, err
 	}
+	a.set(constants.AuditScimUserUpdatedEvent, userID)
 	p.fireUserEvent(ctx, constants.UserScimUpdatedWebhookEvent, updated)
 	return orgView(updated, membership), nil
 }
 
 func (p *provider) SetActive(ctx context.Context, orgID, userID string, active bool) (*schemas.User, error) {
+	var a writeAudit
+	user, err := p.setActive(ctx, orgID, userID, active, &a)
+	p.recordUserWrite(ctx, orgID, "set_active", userID, constants.AuditScimUserUpdateFailedEvent, &a, err)
+	return user, err
+}
+
+func (p *provider) setActive(ctx context.Context, orgID, userID string, active bool, a *writeAudit) (*schemas.User, error) {
 	user, err := p.requireMember(ctx, orgID, userID)
 	if err != nil {
 		return nil, err
@@ -508,6 +547,7 @@ func (p *provider) SetActive(ctx context.Context, orgID, userID string, active b
 		if err != nil {
 			return nil, err
 		}
+		a.set(constants.AuditScimUserDeprovisionedEvent, userID)
 		p.fireUserEvent(ctx, constants.UserDeprovisionedWebhookEvent, updated)
 		return p.orgViewOf(ctx, orgID, updated), nil
 	}
@@ -519,6 +559,7 @@ func (p *provider) SetActive(ctx context.Context, orgID, userID string, active b
 	if err != nil {
 		return nil, err
 	}
+	a.set(constants.AuditScimUserReprovisionedEvent, userID)
 	p.fireUserEvent(ctx, constants.UserScimUpdatedWebhookEvent, updated)
 	return p.orgViewOf(ctx, orgID, updated), nil
 }
@@ -667,6 +708,13 @@ func (p *provider) deprovisionInOrg(ctx context.Context, orgID string, user *sch
 	if !user.IsActive {
 		return user, nil
 	}
+	// Taking the global account down is reserved for an account this org
+	// manages. For any other account the org has just ended its own access
+	// (membership + grants above), which is all its SCIM token is entitled to.
+	if !p.orgManagesIdentity(ctx, orgID, user) {
+		log.Debug().Msg("membership deprovisioned; account not managed by this org, global account left active")
+		return user, nil
+	}
 	return p.deactivate(ctx, user)
 }
 
@@ -717,6 +765,13 @@ func (p *provider) reprovisionInOrg(ctx context.Context, orgID string, user *sch
 		p.Log.Debug().Str("func", "scim.reprovisionInOrg").Str("org_id", orgID).Str("user_id", user.ID).
 			Int("active_elsewhere", activeElsewhere).
 			Msg("membership reprovisioned, global revocation left in place")
+		return user, nil
+	}
+	// deprovisionInOrg never takes down an account this org does not manage, so
+	// such an account being down is not this org's to reverse either.
+	if !p.orgManagesIdentity(ctx, orgID, user) {
+		p.Log.Debug().Str("func", "scim.reprovisionInOrg").Str("org_id", orgID).Str("user_id", user.ID).
+			Msg("membership reprovisioned; account not managed by this org, global revocation left in place")
 		return user, nil
 	}
 	user.IsActive = true
@@ -881,9 +936,17 @@ func userAttrValue(orgID string, u *schemas.User, attr string) string {
 
 // PatchUser applies a parsed SCIM User PatchOp. Only non-nil fields are touched;
 // email/phone changes are uniqueness-checked (global uniqueness, mirroring
-// AddUser/GetUserByEmail); an active:true→false transition revokes sessions. It
+// AddUser/GetUserByEmail) and allowed only for an account this org manages (see
+// orgManagesIdentity); an active:true→false transition revokes sessions. It
 // returns the user unchanged with no event when the patch is a no-op.
 func (p *provider) PatchUser(ctx context.Context, orgID, userID string, patch UserPatch) (*schemas.User, error) {
+	var a writeAudit
+	user, err := p.patchUser(ctx, orgID, userID, patch, &a)
+	p.recordUserWrite(ctx, orgID, "patch", userID, constants.AuditScimUserUpdateFailedEvent, &a, err)
+	return user, err
+}
+
+func (p *provider) patchUser(ctx context.Context, orgID, userID string, patch UserPatch, a *writeAudit) (*schemas.User, error) {
 	user, err := p.requireMember(ctx, orgID, userID)
 	if err != nil {
 		return nil, err
@@ -894,12 +957,18 @@ func (p *provider) PatchUser(ctx context.Context, orgID, userID string, patch Us
 	}
 	// The org-effective state, not the global row — see SetActive.
 	wasActive := user.IsActive && membership.Active()
+	// Snapshot before any field is applied: whether this org manages the account
+	// is judged on the account as SCIM found it, never on a value this same
+	// patch is writing.
+	original := *user
 	changed := false
+	emailChanged := false
 	if patch.GivenName != nil {
 		gn := strings.TrimSpace(*patch.GivenName)
 		if gn != refs.StringValue(user.GivenName) {
 			user.GivenName = &gn
 			changed = true
+			a.changed = append(a.changed, "name.givenName")
 		}
 	}
 	if patch.FamilyName != nil {
@@ -907,6 +976,7 @@ func (p *provider) PatchUser(ctx context.Context, orgID, userID string, patch Us
 		if fn != refs.StringValue(user.FamilyName) {
 			user.FamilyName = &fn
 			changed = true
+			a.changed = append(a.changed, "name.familyName")
 		}
 	}
 	if patch.Email != nil {
@@ -923,12 +993,22 @@ func (p *provider) PatchUser(ctx context.Context, orgID, userID string, patch Us
 			// A case-only change is the same mailbox, so it stays allowed for
 			// shared users (an IdP normalising case must not start failing sync).
 			if !strings.EqualFold(email, refs.StringValue(user.Email)) {
-				if err := p.requireSoleMembership(ctx, orgID, userID); err != nil {
+				if err := p.requireIdentifierOwnership(ctx, orgID, &original); err != nil {
 					return nil, err
 				}
+				// An account the org created through SCIM keeps its verification
+				// state, as before. An account the org manages only because its
+				// address is in one of the org's verified domains loses that basis
+				// when moved outside them: the new address is an unproven IdP
+				// assertion, so it is no longer verified.
+				if !scimProvisioned(&original) && !p.inVerifiedOrgDomain(ctx, orgID, email) {
+					user.EmailVerifiedAt = nil
+				}
+				emailChanged = true
 			}
 			user.Email = &email
 			changed = true
+			a.changed = append(a.changed, "email")
 		}
 	}
 	if patch.PhoneNumber != nil {
@@ -940,11 +1020,12 @@ func (p *provider) PatchUser(ctx context.Context, orgID, userID string, patch Us
 			if existing, err := p.StorageProvider.GetUserByPhoneNumber(ctx, phone); err == nil && existing != nil && existing.ID != user.ID {
 				return nil, ErrConflict
 			}
-			if err := p.requireSoleMembership(ctx, orgID, userID); err != nil {
+			if err := p.requireIdentifierOwnership(ctx, orgID, &original); err != nil {
 				return nil, err
 			}
 			user.PhoneNumber = &phone
 			changed = true
+			a.changed = append(a.changed, "phoneNumber")
 		}
 	}
 	if patch.ExternalID != nil {
@@ -954,6 +1035,7 @@ func (p *provider) PatchUser(ctx context.Context, orgID, userID string, patch Us
 			if user.ExternalID == nil || *user.ExternalID != nsExt {
 				user.ExternalID = &nsExt
 				changed = true
+				a.changed = append(a.changed, "externalId")
 			}
 		}
 	}
@@ -987,6 +1069,9 @@ func (p *provider) PatchUser(ctx context.Context, orgID, userID string, patch Us
 		if _, err := p.StorageProvider.UpdateUser(ctx, user); err != nil {
 			return nil, err
 		}
+		if emailChanged {
+			p.revokeSessions(ctx, user.ID)
+		}
 		var updated *schemas.User
 		if deactivating {
 			updated, err = p.deprovisionInOrg(ctx, orgID, user)
@@ -997,8 +1082,10 @@ func (p *provider) PatchUser(ctx context.Context, orgID, userID string, patch Us
 			return nil, err
 		}
 		event := constants.UserScimUpdatedWebhookEvent
+		a.set(constants.AuditScimUserReprovisionedEvent, userID)
 		if deactivating {
 			event = constants.UserDeprovisionedWebhookEvent
+			a.set(constants.AuditScimUserDeprovisionedEvent, userID)
 		}
 		p.fireUserEvent(ctx, event, updated)
 		return p.orgViewOf(ctx, orgID, updated), nil
@@ -1009,8 +1096,40 @@ func (p *provider) PatchUser(ctx context.Context, orgID, userID string, patch Us
 	if err != nil {
 		return nil, err
 	}
+	if emailChanged {
+		p.revokeSessions(ctx, updated.ID)
+	}
+	a.set(constants.AuditScimUserUpdatedEvent, userID)
 	p.fireUserEvent(ctx, constants.UserScimUpdatedWebhookEvent, updated)
 	return orgView(updated, membership), nil
+}
+
+// requireIdentifierOwnership gates a change to a global login/recovery
+// identifier (email, phone): the user must belong to no other organization
+// (requireSoleMembership, GHSA-p7g3-2258-8wmp) AND be an account this org
+// manages (orgManagesIdentity). Sole membership alone is not ownership — a
+// membership can exist for an account the org has no claim to.
+func (p *provider) requireIdentifierOwnership(ctx context.Context, orgID string, user *schemas.User) error {
+	if err := p.requireSoleMembership(ctx, orgID, user.ID); err != nil {
+		return err
+	}
+	if !p.orgManagesIdentity(ctx, orgID, user) {
+		return ErrUnmanagedIdentifier
+	}
+	return nil
+}
+
+// revokeSessions drops every session and session token of the user, the same
+// way deactivate does. Used when SCIM moves the account to a new email address:
+// sessions established under the old address must not survive the change.
+func (p *provider) revokeSessions(ctx context.Context, userID string) {
+	log := p.Log.With().Str("func", "scim.revokeSessions").Str("user_id", userID).Logger()
+	if err := p.MemoryStoreProvider.DeleteAllUserSessions(userID); err != nil {
+		log.Debug().Err(err).Msg("failed to delete user sessions from memory store")
+	}
+	if err := p.StorageProvider.DeleteAllSessionTokensByUserID(ctx, userID); err != nil {
+		log.Debug().Err(err).Msg("failed to delete session tokens from storage")
+	}
 }
 
 // fireUserEvent dispatches a user provisioning-lifecycle webhook off the request

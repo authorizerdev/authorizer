@@ -163,7 +163,11 @@ func (p *provider) carriedMFARoles(mfaSession string, user *schemas.User) ([]str
 	if err != nil {
 		return nil, err
 	}
-	return p.resolveCarriedRoles(user, requested, carried)
+	roles, err := p.resolveCarriedRoles(user, requested, carried)
+	if err != nil {
+		return nil, err
+	}
+	return p.withMFAGrantedRoles(mfaSession, user, roles)
 }
 
 // dropMFARoles clears the roles carried with mfaSession so a captured cookie
@@ -215,9 +219,16 @@ func (p *provider) setMFASession(meta RequestMetadata, side *ResponseSideEffects
 // that was just sent, never by an endpoint that requires a verified first
 // factor (skip_mfa_setup, lock_mfa, *_mfa_setup, webauthn registration).
 func (p *provider) setMFASessionWithPurpose(meta RequestMetadata, side *ResponseSideEffects, userID, purpose string, expiresAt int64, roles []string, scope ...string) error {
+	_, err := p.armMFASession(meta, side, userID, purpose, expiresAt, roles, scope...)
+	return err
+}
+
+// armMFASession is setMFASessionWithPurpose returning the new session id, for
+// callers that carry more state keyed by it (see carryMFAGrantedRoles).
+func (p *provider) armMFASession(meta RequestMetadata, side *ResponseSideEffects, userID, purpose string, expiresAt int64, roles []string, scope ...string) (string, error) {
 	mfaSession := uuid.NewString()
 	if err := p.MemoryStoreProvider.SetMfaSession(userID, mfaSession, purpose, expiresAt); err != nil {
-		return err
+		return "", err
 	}
 	// Carry the caller's requested scope across the MFA interruption.
 	//
@@ -259,16 +270,16 @@ func (p *provider) setMFASessionWithPurpose(meta RequestMetadata, side *Response
 	if roles != nil && ttl > 0 {
 		blob, err := json.Marshal(roles)
 		if err != nil {
-			return err
+			return "", err
 		}
 		if err := p.MemoryStoreProvider.SetCache(mfaRolesKey(mfaSession), string(blob), ttl); err != nil {
-			return err
+			return "", err
 		}
 	}
 	for _, c := range cookie.BuildMfaSessionCookies(meta.HostURL, mfaSession, p.Config.AppCookieSecure, expiresAt) {
 		side.AddCookie(c)
 	}
-	return nil
+	return mfaSession, nil
 }
 
 // loginPerformDummyPasswordCheck runs a decoy bcrypt comparison whose result is
@@ -340,6 +351,10 @@ func (p *provider) Login(ctx context.Context, meta RequestMetadata, params *mode
 		user, err = p.StorageProvider.GetUserByEmail(ctx, email)
 		if err == nil {
 			log.Debug().Str("email", email).Msg("User found by email")
+			// Carry on with the address the account stores (an account an
+			// older release stored in mixed case keeps that form): pending
+			// verification requests and OTP emails use it.
+			email = refs.StringValue(user.Email)
 		}
 	} else {
 		user, err = p.StorageProvider.GetUserByPhoneNumber(ctx, phoneNumber)
@@ -537,8 +552,6 @@ func (p *provider) Login(ctx context.Context, meta RequestMetadata, params *mode
 
 	isMFAEnabled := p.Config.EnableMFA
 	isTOTPLoginEnabled := p.Config.EnableTOTPLogin
-	isMailOTPEnabled := p.Config.EnableEmailOTP
-	isSMSOTPEnabled := p.Config.EnableSMSOTP
 
 	// A single check protecting all three MFA branches below (email-OTP,
 	// SMS-OTP, TOTP/resolveMFAGate) — not one check per branch. Lockout is
@@ -555,8 +568,12 @@ func (p *provider) Login(ctx context.Context, meta RequestMetadata, params *mode
 	// gets challenged first — the same way it's already offered alongside
 	// TOTP. Ignore a list error the same way the TOTP/resolveMFAGate branch
 	// does: treat "couldn't check" as "found none" rather than failing login.
-	webauthnCreds, _ := p.StorageProvider.ListWebauthnCredentialsByUserID(ctx, user.ID)
-	hasWebauthnCredential := len(webauthnCreds) > 0
+	//
+	// Every factor decision below comes from usableMFAFactors, the same helper
+	// mfaSessionMayEnrollFactor uses, so "which factor does this login have to
+	// pass" and "may this MFA session enrol a new factor" cannot disagree.
+	factors := p.usableMFAFactors(ctx, user)
+	hasWebauthnCredential := factors.webauthn
 
 	// A verified Email-OTP second factor is challenged on enrollment alone,
 	// independent of which identifier (email or phone) the caller logged in
@@ -565,9 +582,7 @@ func (p *provider) Login(ctx context.Context, meta RequestMetadata, params *mode
 	// on an email+password login. The code is sent to the account's own stored
 	// contact (user.Email), not the login params, which may be empty for the
 	// non-matching identifier.
-	emailOTPAuthenticator, _ := p.StorageProvider.GetAuthenticatorDetailsByUserId(ctx, user.ID, constants.EnvKeyEmailOTPAuthenticator)
-	emailOTPEnrolled := emailOTPAuthenticator != nil && emailOTPAuthenticator.VerifiedAt != nil
-	if effectiveMFAEnabled(p.Config, user) && isMFAEnabled && isMailOTPEnabled && isEmailServiceEnabled && emailOTPEnrolled {
+	if factors.emailOTP {
 		expiresAt := time.Now().Add(1 * time.Minute).Unix()
 		otpData, err := p.generateAndStoreOTP(ctx, user, expiresAt)
 		if err != nil {
@@ -603,9 +618,7 @@ func (p *provider) Login(ctx context.Context, meta RequestMetadata, params *mode
 	// sent to user.PhoneNumber regardless of the login identifier. Email wins
 	// deterministically if a user somehow enrolled both (email branch returns
 	// first).
-	smsOTPAuthenticator, _ := p.StorageProvider.GetAuthenticatorDetailsByUserId(ctx, user.ID, constants.EnvKeySMSOTPAuthenticator)
-	smsOTPEnrolled := smsOTPAuthenticator != nil && smsOTPAuthenticator.VerifiedAt != nil
-	if effectiveMFAEnabled(p.Config, user) && isMFAEnabled && isSMSOTPEnabled && isSMSServiceEnabled && smsOTPEnrolled {
+	if factors.smsOTP {
 		expiresAt := time.Now().Add(1 * time.Minute).Unix()
 		otpData, err := p.generateAndStoreOTP(ctx, user, expiresAt)
 		if err != nil {
@@ -643,15 +656,13 @@ func (p *provider) Login(ctx context.Context, meta RequestMetadata, params *mode
 	// only conditions the TOTP-specific parts of the response on
 	// isTOTPLoginEnabled below.
 	if isMFAEnabled {
-		authenticator, authErr := p.StorageProvider.GetAuthenticatorDetailsByUserId(ctx, user.ID, constants.EnvKeyTOTPAuthenticator)
-		totpVerified := authErr == nil && authenticator != nil && authenticator.VerifiedAt != nil
-		// hasWebauthnCredential is computed once, up-front (see above) — reused
-		// here rather than re-queried.
-		authenticatorVerified := totpVerified || hasWebauthnCredential
+		totpVerified := factors.totp
+		// The email/SMS-OTP branches above already returned for a usable OTP
+		// factor, so any() here is exactly TOTP-or-passkey.
 		gate := resolveMFAGate(
 			effectiveMFAEnabled(p.Config, user),
 			p.Config.EnforceMFA,
-			authenticatorVerified,
+			factors.any(),
 			user.HasSkippedMFASetupAt != nil,
 		)
 		switch gate {
@@ -852,4 +863,58 @@ func (p *provider) Login(ctx context.Context, meta RequestMetadata, params *mode
 	})
 
 	return res, side, nil
+}
+
+// mfaFactorSet is the set of a user's verified second factors that a login
+// can actually challenge right now. See usableMFAFactors.
+type mfaFactorSet struct {
+	totp     bool
+	webauthn bool
+	emailOTP bool
+	smsOTP   bool
+}
+
+// any reports whether the user has at least one usable verified factor, which
+// makes the MFA gate a verification (mfaGateBlockVerify), never an enrolment.
+func (f mfaFactorSet) any() bool {
+	return f.totp || f.webauthn || f.emailOTP || f.smsOTP
+}
+
+// usableMFAFactors is the single definition of "usable verified second factor"
+// shared by Login's gate, the SSO/social-login gate, SkipMFASetup and
+// mfaSessionMayEnrollFactor:
+//
+//   - a verified TOTP authenticator, or a registered passkey;
+//   - a verified email-OTP factor only while MFA applies to the user (or is
+//     enforced) and email OTP is enabled with a working email service;
+//   - a verified SMS-OTP factor only while MFA applies to the user (or is
+//     enforced) and SMS OTP is enabled with a working SMS service.
+//
+// An OTP factor whose channel has since been switched off cannot be
+// challenged, so Login treats the user as having no factor and offers setup;
+// the setup endpoints must then agree, or the user is stuck. Lookup errors
+// count as "no factor", as they always have on the login path.
+func (p *provider) usableMFAFactors(ctx context.Context, user *schemas.User) mfaFactorSet {
+	var f mfaFactorSet
+	if a, err := p.StorageProvider.GetAuthenticatorDetailsByUserId(ctx, user.ID, constants.EnvKeyTOTPAuthenticator); err == nil && a != nil && a.VerifiedAt != nil {
+		f.totp = true
+	}
+	if creds, _ := p.StorageProvider.ListWebauthnCredentialsByUserID(ctx, user.ID); len(creds) > 0 {
+		f.webauthn = true
+	}
+	// --enforce-mfa overrides the user's own opt-out (resolveMFAGate), so an
+	// enforced login must still challenge the OTP factor they already have:
+	// treating it as absent would offer enrolment of a new factor instead.
+	otpApplies := (effectiveMFAEnabled(p.Config, user) || p.Config.EnforceMFA) && p.Config.EnableMFA
+	if otpApplies && p.Config.EnableEmailOTP && p.Config.IsEmailServiceEnabled {
+		if a, _ := p.StorageProvider.GetAuthenticatorDetailsByUserId(ctx, user.ID, constants.EnvKeyEmailOTPAuthenticator); a != nil && a.VerifiedAt != nil {
+			f.emailOTP = true
+		}
+	}
+	if otpApplies && p.Config.EnableSMSOTP && p.Config.IsSMSServiceEnabled {
+		if a, _ := p.StorageProvider.GetAuthenticatorDetailsByUserId(ctx, user.ID, constants.EnvKeySMSOTPAuthenticator); a != nil && a.VerifiedAt != nil {
+			f.smsOTP = true
+		}
+	}
+	return f
 }

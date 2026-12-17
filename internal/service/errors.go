@@ -62,6 +62,10 @@ const (
 	// (e.g. an organization/email/issuer that is already registered).
 	// Maps to gRPC AlreadyExists / HTTP 409.
 	KindAlreadyExists
+	// KindUnavailable is a request that could not be decided because a
+	// dependency is temporarily unreachable; the caller should retry. Maps to
+	// gRPC Unavailable / HTTP 503.
+	KindUnavailable
 )
 
 // Error is a typed service error carrying a transport-neutral Kind alongside a
@@ -122,6 +126,12 @@ func TooManyRequests(msg string) error {
 // AlreadyExists reports a request that violates a uniqueness constraint.
 func AlreadyExists(msg string) error {
 	return &Error{Kind: KindAlreadyExists, msg: msg}
+}
+
+// Unavailable reports a request that could not be decided because a
+// dependency is temporarily unreachable.
+func Unavailable(msg string) error {
+	return &Error{Kind: KindUnavailable, msg: msg}
 }
 
 // MaskInternalError decides whether err must be hidden from API clients. It

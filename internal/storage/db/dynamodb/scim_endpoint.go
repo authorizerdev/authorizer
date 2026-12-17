@@ -2,7 +2,6 @@ package dynamodb
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
@@ -62,7 +61,7 @@ func (p *provider) GetScimEndpointByID(ctx context.Context, id string) (*schemas
 		return nil, err
 	}
 	if endpoint.ID == "" {
-		return nil, errors.New("no document found")
+		return nil, fmt.Errorf("no document found: %w", ErrNotFound)
 	}
 	return &endpoint, nil
 }
@@ -74,7 +73,7 @@ func (p *provider) GetScimEndpointByOrgID(ctx context.Context, orgID string) (*s
 		return nil, err
 	}
 	if len(items) == 0 {
-		return nil, errors.New("no document found")
+		return nil, fmt.Errorf("no document found: %w", ErrNotFound)
 	}
 	var endpoint schemas.ScimEndpoint
 	if err := unmarshalItem(items[0], &endpoint); err != nil {

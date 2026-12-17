@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 
@@ -36,6 +37,9 @@ func (p *provider) UpdateProfile(ctx context.Context, meta RequestMetadata, para
 	tokenData, err := p.callerTokenData(ctx, meta)
 	if err != nil {
 		log.Debug().Err(err).Msg("Failed GetUserIDFromSessionOrAccessToken")
+		if errors.Is(err, token.ErrTemporarilyUnavailable) {
+			return nil, nil, callerError(err)
+		}
 		return nil, nil, Unauthenticated(err.Error())
 	}
 	if tokenData == nil || tokenData.UserID == "" {
@@ -214,13 +218,15 @@ func (p *provider) UpdateProfile(ctx context.Context, meta RequestMetadata, para
 
 	hasEmailChanged := false
 
-	if params.Email != nil && refs.StringValue(user.Email) != refs.StringValue(params.Email) {
+	// Compared normalised: resubmitting one's own address in another letter
+	// case is not a change, and must not be refused as "already exists".
+	if params.Email != nil && schemas.NormalizeEmail(refs.StringValue(user.Email)) != schemas.NormalizeEmail(*params.Email) {
 		// check if valid email
 		if !validators.IsValidEmail(*params.Email) {
 			log.Debug().Str("email", refs.StringValue(params.Email)).Msg("Failed to validate email")
 			return nil, nil, InvalidArgument("invalid email address")
 		}
-		newEmail := strings.ToLower(*params.Email)
+		newEmail := schemas.NormalizeEmail(*params.Email)
 
 		// check if valid email
 		if !validators.IsValidEmail(newEmail) {
@@ -313,6 +319,13 @@ func (p *provider) UpdateProfile(ctx context.Context, meta RequestMetadata, para
 	_, err = p.StorageProvider.UpdateUser(ctx, user)
 	if err != nil {
 		log.Debug().Err(err).Msg("Failed to update user")
+		// The pre-checks above race with concurrent writers and do not see
+		// an address held only in another letter case; storage refuses both.
+		if emailTaken, phoneTaken := identifierConflict(err); emailTaken {
+			return nil, nil, InvalidArgument("user with this email address already exists")
+		} else if phoneTaken {
+			return nil, nil, InvalidArgument("user with given phone number already exists")
+		}
 		return nil, nil, err
 	}
 	p.AuditProvider.LogEvent(applyDelegationActor(tokenData.ActorID, audit.Event{

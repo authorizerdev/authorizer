@@ -94,6 +94,16 @@ type Provider interface {
 	// user (SQL: gorm.ErrMissingWhereClause; all other backends:
 	// schemas.ErrUpdateUsersEmptyIDs).
 	UpdateUsers(ctx context.Context, data map[string]interface{}, ids []string) error
+	// ListUsersWithUnnormalizedEmail reads one page of the users table — at
+	// most limit rows, in a stable backend order, starting after cursor ("" for
+	// the first page) — and returns, with only ID and Email set, the users in
+	// that page whose stored email is not in schemas.NormalizeEmail form (rows
+	// written before emails were normalised), plus the cursor of the next page.
+	// next is "" once the table is exhausted; a page may hold no such user while
+	// next is not "". The cursor is opaque and only valid for this backend. It
+	// exists for the background email normalisation started by New; never call
+	// it on a request path. An empty page is (nil, next, nil).
+	ListUsersWithUnnormalizedEmail(ctx context.Context, cursor string, limit int) (users []*schemas.User, next string, err error)
 
 	// AddVerificationRequest to save verification request in database. It is an
 	// upsert on (email, identifier) on every backend: a pending request for the
@@ -480,6 +490,12 @@ type Provider interface {
 	// GetFederatedIdentity fetches the identity for a (orgID, issuer, subject)
 	// triple. Returns an error when no matching row exists.
 	GetFederatedIdentity(ctx context.Context, orgID, issuer, subject string) (*schemas.FederatedIdentity, error)
+	// ListFederatedIdentitiesByUserID returns every federated identity mapped
+	// to userID, in no particular order. Empty is (nil, nil).
+	ListFederatedIdentitiesByUserID(ctx context.Context, userID string) ([]*schemas.FederatedIdentity, error)
+	// DeleteFederatedIdentity removes one federated identity, unlinking that
+	// upstream principal from the user.
+	DeleteFederatedIdentity(ctx context.Context, identity *schemas.FederatedIdentity) error
 
 	// ScimEndpoint methods (per-org inbound SCIM 2.0 connection credential).
 
@@ -599,7 +615,16 @@ func New(config *config.Config, deps *Dependencies) (Provider, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Put the identity guard (email normalisation, atomic email/phone
+	// uniqueness) in front of the backend, and claim, in the background, the
+	// mixed-case emails stored by releases that did not normalise them, so they
+	// resolve in any letter case (rows are never rewritten); Close stops it.
+	// See user_identity.go and email_normalization.go.
+	guard := newIdentityGuard(provider, deps.Log)
+	if autoMigrateUserIdentifiers {
+		guard.stopMigration, guard.migrationFirstPass = startUserIdentifierMigration(provider, deps.Log)
+	}
 	// Mark every error the backend returns as a storage error so transports
 	// can keep raw driver text away from clients (see error_boundary.go).
-	return &errorBoundary{next: provider}, nil
+	return &errorBoundary{next: guard}, nil
 }

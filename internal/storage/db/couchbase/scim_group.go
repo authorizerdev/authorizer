@@ -154,7 +154,7 @@ func (p *provider) GetScimGroupByOrgAndDisplayName(ctx context.Context, orgID, d
 		p.dependencies.Log.Warn().Str("org_id", orgID).Int("examined", examined).
 			Msg("GetScimGroupByOrgAndDisplayName: hit the scan safety cap without a match")
 	}
-	return nil, fmt.Errorf("scim group not found")
+	return nil, fmt.Errorf("scim group not found: %w", gocb.ErrNoResult)
 }
 
 // GetScimGroupByOrgAndExternalID resolves the single group with the given

@@ -2,7 +2,6 @@ package dynamodb
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -242,7 +241,7 @@ func (p *provider) GetUserByEmail(ctx context.Context, email string) (*schemas.U
 		return nil, err
 	}
 	if len(items) == 0 {
-		return nil, errors.New("no record found")
+		return nil, fmt.Errorf("no record found: %w", ErrNotFound)
 	}
 	var u schemas.User
 	if err := unmarshalItem(items[0], &u); err != nil {
@@ -262,7 +261,7 @@ func (p *provider) GetUserByExternalID(ctx context.Context, orgID, externalID st
 		return nil, err
 	}
 	if len(items) == 0 {
-		return nil, errors.New("no record found")
+		return nil, fmt.Errorf("no record found: %w", ErrNotFound)
 	}
 	var u schemas.User
 	if err := unmarshalItem(items[0], &u); err != nil {
@@ -312,7 +311,7 @@ func (p *provider) GetUserByPhoneNumber(ctx context.Context, phoneNumber string)
 		return nil, err
 	}
 	if len(items) == 0 {
-		return nil, errors.New("no record found")
+		return nil, fmt.Errorf("no record found: %w", ErrNotFound)
 	}
 	var u schemas.User
 	if err := unmarshalItem(items[0], &u); err != nil {
@@ -320,4 +319,29 @@ func (p *provider) GetUserByPhoneNumber(ctx context.Context, phoneNumber string)
 	}
 	normalizeUserOptionalPtrs(&u)
 	return &u, nil
+}
+
+// ListUsersWithUnnormalizedEmail reads one page of at most limit users after
+// cursor ("" for the first page) and returns the id and email of each user in
+// it whose stored email is not in schemas.NormalizeEmail form (rows written
+// before emails were normalised), plus the cursor of the next page ("" once
+// the table is exhausted). Only those two fields are read, and the rule is
+// applied in Go so every backend — and every SQL collation — agrees on it.
+// Background migration only, never a request path.
+func (p *provider) ListUsersWithUnnormalizedEmail(ctx context.Context, cursor string, limit int) ([]*schemas.User, string, error) {
+	items, next, err := p.scanProjectedPage(ctx, schemas.Collections.User, []string{"id", "email"}, "id", cursor, limit)
+	if err != nil {
+		return nil, "", err
+	}
+	var out []*schemas.User
+	for _, it := range items {
+		var u schemas.User
+		if err := unmarshalItem(it, &u); err != nil {
+			return nil, "", err
+		}
+		if schemas.EmailNeedsNormalization(u.Email) {
+			out = append(out, &schemas.User{ID: u.ID, Email: u.Email})
+		}
+	}
+	return out, next, nil
 }

@@ -2,7 +2,6 @@ package dynamodb
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
@@ -41,7 +40,7 @@ func (p *provider) GetEnv(ctx context.Context) (*schemas.Env, error) {
 		return nil, err
 	}
 	if len(items) == 0 {
-		return nil, errors.New("no documets found")
+		return nil, fmt.Errorf("no document found: %w", ErrNotFound)
 	}
 	var env schemas.Env
 	if err := unmarshalItem(items[0], &env); err != nil {

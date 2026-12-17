@@ -2,6 +2,7 @@ package mongodb
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -83,6 +84,17 @@ func NewProvider(config *config.Config, deps *Dependencies) (*provider, error) {
 		// created before this fix). Warn clearly instead of crash-looping.
 		if deps != nil && deps.Log != nil {
 			deps.Log.Warn().Err(err).Msg("failed to create unique index on authorizer_users(email) - duplicate email values likely exist; email uniqueness is enforced at the application layer only until you dedupe and restart")
+		}
+	}
+	// The index above compares emails byte-for-byte. This one makes them
+	// unique case-insensitively (collation strength 2), so the database itself
+	// refuses a second account for one address in another case — including
+	// one written by an instance still on an older release during a rolling
+	// upgrade, which bypasses the storage layer's identity guard. Same partial
+	// filter: absent and empty emails stay unconstrained.
+	if _, err := userCollection.Indexes().CreateOne(ctx, emailCIIndexModel()); err != nil {
+		if deps != nil && deps.Log != nil {
+			deps.Log.Warn().Err(err).Msg("failed to create case-insensitive unique index on authorizer_users(email) - two accounts likely store one address in different letter case; uniqueness is enforced at the application layer only until you resolve them and restart")
 		}
 	}
 	if _, err := userCollection.Indexes().CreateMany(ctx, []mongo.IndexModel{
@@ -177,18 +189,15 @@ func NewProvider(config *config.Config, deps *Dependencies) (*provider, error) {
 
 	_ = mongodb.CreateCollection(ctx, schemas.Collections.OTP, options.CreateCollection())
 	otpCollection := mongodb.Collection(schemas.Collections.OTP, options.Collection())
-	_, _ = otpCollection.Indexes().CreateMany(ctx, []mongo.IndexModel{
-		{
-			Keys:    bson.M{"email": 1},
-			Options: options.Index().SetUnique(true).SetSparse(true),
-		},
-	}, options.CreateIndexes())
-	_, _ = otpCollection.Indexes().CreateMany(ctx, []mongo.IndexModel{
-		{
-			Keys:    bson.M{"phone_number": 1},
-			Options: options.Index().SetUnique(true).SetSparse(true),
-		},
-	}, options.CreateIndexes())
+	// An email OTP stores phone_number "" and an SMS OTP stores email "", so
+	// uniqueness must ignore empty values. Earlier releases used sparse
+	// indexes, which skip only MISSING fields: every email OTP collided on
+	// phone_number "", so one user's pending OTP blocked every other user's.
+	for _, field := range []string{"email", "phone_number"} {
+		if err := ensureNonEmptyUniqueIndex(ctx, otpCollection, field); err != nil {
+			deps.Log.Warn().Err(err).Str("field", field).Msg("failed to ensure unique index on authorizer_otps; uniqueness is enforced at the application layer only")
+		}
+	}
 
 	_ = mongodb.CreateCollection(ctx, schemas.Collections.Authenticators, options.CreateCollection())
 	authenticatorsCollection := mongodb.Collection(schemas.Collections.Authenticators, options.Collection())
@@ -406,4 +415,73 @@ func (p *provider) Close() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	return p.db.Client().Disconnect(ctx)
+}
+
+// ensureNonEmptyUniqueIndex makes field unique across the documents where it
+// is a non-empty string, under the index name "<field>_1". A same-named index
+// without that partial filter (the sparse index of earlier releases) is
+// dropped and replaced: creating an index whose name exists with different
+// options fails. The filter is "$gt: """ alone: comparison operators match
+// only the operand's own BSON type, so it admits exactly non-empty strings,
+// and an equality lookup on a non-empty value can still use the index.
+func ensureNonEmptyUniqueIndex(ctx context.Context, coll *mongo.Collection, field string) error {
+	name := field + "_1"
+	filter := bson.M{field: bson.M{"$gt": ""}}
+	cursor, err := coll.Indexes().List(ctx)
+	if err != nil {
+		return err
+	}
+	var specs []bson.M
+	if err := cursor.All(ctx, &specs); err != nil {
+		return err
+	}
+	for _, spec := range specs {
+		if spec["name"] != name {
+			continue
+		}
+		if _, ok := spec["partialFilterExpression"]; ok {
+			return nil
+		}
+		// Another instance starting at the same time may already have dropped
+		// it; the create below settles the end state either way.
+		_, _ = coll.Indexes().DropOne(ctx, name)
+		break
+	}
+	_, err = coll.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys:    bson.D{{Key: field, Value: 1}},
+		Options: options.Index().SetName(name).SetUnique(true).SetPartialFilterExpression(filter),
+	})
+	return err
+}
+
+// emailCIIndexName names the case-insensitive unique index on
+// authorizer_users.email.
+const emailCIIndexName = "email_ci_unique"
+
+func emailCIIndexModel() mongo.IndexModel {
+	return mongo.IndexModel{
+		Keys: bson.D{{Key: "email", Value: 1}},
+		Options: options.Index().SetName(emailCIIndexName).SetUnique(true).
+			SetCollation(&options.Collation{Locale: "en", Strength: 2}).
+			SetPartialFilterExpression(bson.M{"email": bson.M{"$type": "string", "$gt": ""}}),
+	}
+}
+
+// EnsureIdentifierIndexes creates the case-insensitive unique email index if
+// it does not exist (NewProvider already tries at startup).
+func (p *provider) EnsureIdentifierIndexes(ctx context.Context) error {
+	_, err := p.db.Collection(schemas.Collections.User).Indexes().CreateOne(ctx, emailCIIndexModel())
+	return err
+}
+
+// DropIdentifierIndexes removes the case-insensitive unique email index. Tests
+// use it to recreate a database written by an older release, which never had
+// it.
+func (p *provider) DropIdentifierIndexes(ctx context.Context) error {
+	_, err := p.db.Collection(schemas.Collections.User).Indexes().DropOne(ctx, emailCIIndexName)
+	var cmdErr mongo.CommandError
+	if errors.As(err, &cmdErr) && cmdErr.Name == "IndexNotFound" {
+		return nil
+	}
+	return err
 }

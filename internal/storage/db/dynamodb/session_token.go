@@ -32,7 +32,11 @@ func (p *provider) AddSessionToken(ctx context.Context, token *schemas.SessionTo
 // GetSessionTokenByUserIDAndKey retrieves a session token by user ID and key
 func (p *provider) GetSessionTokenByUserIDAndKey(ctx context.Context, userId, key string) (*schemas.SessionToken, error) {
 	f := expression.Name("key_name").Equal(expression.Value(key))
-	items, err := p.queryEqLimit(ctx, schemas.Collections.SessionToken, "user_id", "user_id", userId, &f, 1)
+	// Not queryEqLimit(..., 1): DynamoDB applies Limit BEFORE the filter, so
+	// a limit of 1 examines only the partition's first item and reports
+	// "not found" whenever that item has another key_name — every lookup
+	// but one under a user_id shared by several rows.
+	items, err := p.queryEq(ctx, schemas.Collections.SessionToken, "user_id", "user_id", userId, &f)
 	if err != nil {
 		return nil, err
 	}
@@ -185,7 +189,9 @@ func (p *provider) AddMFASession(ctx context.Context, session *schemas.MFASessio
 // GetMFASessionByUserIDAndKey retrieves an MFA session by user ID and key
 func (p *provider) GetMFASessionByUserIDAndKey(ctx context.Context, userId, key string) (*schemas.MFASession, error) {
 	f := expression.Name("key_name").Equal(expression.Value(key))
-	items, err := p.queryEqLimit(ctx, schemas.Collections.MFASession, "user_id", "user_id", userId, &f, 1)
+	// Not queryEqLimit(..., 1): Limit is applied before the filter, so it
+	// would miss every session of a user but the partition's first.
+	items, err := p.queryEq(ctx, schemas.Collections.MFASession, "user_id", "user_id", userId, &f)
 	if err != nil {
 		return nil, err
 	}

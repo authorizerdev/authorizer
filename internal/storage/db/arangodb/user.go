@@ -20,6 +20,13 @@ func (p *provider) AddUser(ctx context.Context, user *schemas.User) (*schemas.Us
 		user.ID = uuid.New().String()
 		user.Key = user.ID
 	}
+	if user.Key == "" {
+		// A caller-supplied id becomes the document key, as a generated one
+		// does, instead of being replaced by a random key. The storage layer
+		// claims the user's email and phone under this id before the insert
+		// (see storage/user_identity.go), so the stored id must match it.
+		user.Key = user.ID[strings.LastIndex(user.ID, "/")+1:]
+	}
 
 	if user.Roles == "" {
 		user.Roles = strings.Join(p.config.DefaultRoles, ",")
@@ -286,4 +293,37 @@ func (p *provider) GetUserByPhoneNumber(ctx context.Context, phoneNumber string)
 		user = u
 	}
 	return user, nil
+}
+
+// ListUsersWithUnnormalizedEmail reads one page of at most limit users after
+// cursor ("" for the first page) and returns the id and email of each user in
+// it whose stored email is not in schemas.NormalizeEmail form (rows written
+// before emails were normalised), plus the cursor of the next page ("" once
+// the table is exhausted). Only those two fields are read, and the rule is
+// applied in Go so every backend — and every SQL collation — agrees on it.
+// Background migration only, never a request path.
+func (p *provider) ListUsersWithUnnormalizedEmail(ctx context.Context, cursor string, limit int) ([]*schemas.User, string, error) {
+	// The primary index serves the _key range and order.
+	query := fmt.Sprintf("FOR d IN %s FILTER d._key > @after SORT d._key LIMIT @limit RETURN {_id: d._id, _key: d._key, email: d.email}", schemas.Collections.User)
+	cur, err := p.db.Query(ctx, query, map[string]interface{}{"after": cursor, "limit": limit})
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { _ = cur.Close() }()
+	var out []*schemas.User
+	last, n := "", 0
+	for cur.HasMore() {
+		u := &schemas.User{}
+		if _, err := readDocument(ctx, cur, u); err != nil {
+			return nil, "", err
+		}
+		last, n = u.Key, n+1
+		if schemas.EmailNeedsNormalization(u.Email) {
+			out = append(out, &schemas.User{ID: u.ID, Email: u.Email})
+		}
+	}
+	if n < limit {
+		last = ""
+	}
+	return out, last, nil
 }

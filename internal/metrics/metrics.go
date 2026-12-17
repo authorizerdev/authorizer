@@ -3,12 +3,11 @@
 package metrics
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"strings"
 	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/vektah/gqlparser/v2/ast"
 )
 
 var initOnce sync.Once
@@ -115,7 +114,7 @@ var (
 	GraphQLErrorsTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "authorizer_graphql_errors_total",
-			Help: "Total number of GraphQL responses containing errors (operation label is bounded: anonymous or op_<hash>)",
+			Help: "Total number of GraphQL responses containing errors. operation is the single root field selected (bounded by the schema), or introspection|multiple|other",
 		},
 		[]string{"operation"},
 	)
@@ -137,7 +136,7 @@ var (
 	GraphQLRequestDuration = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Name:    "authorizer_graphql_request_duration_seconds",
-			Help:    "GraphQL operation duration in seconds (operation label is bounded: anonymous or op_<hash>)",
+			Help:    "GraphQL operation duration in seconds. operation is the single root field selected (bounded by the schema), or introspection|multiple|other",
 			Buckets: prometheus.DefBuckets,
 		},
 		[]string{"operation"},
@@ -374,14 +373,94 @@ func Init() {
 	})
 }
 
-// GraphQLOperationPrometheusLabel maps an operation name to a bounded-cardinality value
-// suitable for Prometheus labels (never use raw client-supplied names as labels).
-func GraphQLOperationPrometheusLabel(operationName string) string {
-	if strings.TrimSpace(operationName) == "" {
-		return "anonymous"
+// Fixed values of the GraphQL `operation` label besides schema root-field names.
+const (
+	// GraphQLOperationIntrospection labels operations that select only
+	// introspection fields (__schema, __type, __typename).
+	GraphQLOperationIntrospection = "introspection"
+	// GraphQLOperationMultiple labels operations that select more than one
+	// distinct root field. Combinations are not enumerated: they are
+	// client-chosen and their number grows exponentially with the schema.
+	GraphQLOperationMultiple = "multiple"
+	// GraphQLOperationOther labels anything that cannot be attributed to a
+	// schema root field.
+	GraphQLOperationOther = "other"
+)
+
+// maxFragmentDepth bounds the walk through root-level fragments. The validator
+// already rejects fragment cycles; this is only a backstop.
+const maxFragmentDepth = 16
+
+// GraphQLOperationLabel maps a parsed, validated GraphQL operation to the
+// value of the `operation` label on the GraphQL metrics.
+//
+// The label is the name of the single root field the operation selects (e.g.
+// "login", "meta"), GraphQLOperationIntrospection, GraphQLOperationMultiple or
+// GraphQLOperationOther. Every value is therefore a schema root field or one of
+// three constants, so the label set is bounded by the schema no matter what a
+// client sends. The client-chosen operationName is deliberately ignored: any
+// function of it (even a hash) mints one series per distinct name.
+//
+// A root field is only used once the validator has resolved it against the
+// schema (ast.Field.Definition set); anything else is GraphQLOperationOther.
+// Aliases are ignored (Field.Name, not Field.Alias), as are @skip/@include.
+func GraphQLOperationLabel(op *ast.OperationDefinition) string {
+	if op == nil {
+		return GraphQLOperationOther
 	}
-	sum := sha256.Sum256([]byte(operationName))
-	return "op_" + hex.EncodeToString(sum[:8])
+	names := map[string]struct{}{}
+	if !collectRootFieldNames(op.SelectionSet, 0, names) || len(names) == 0 {
+		return GraphQLOperationOther
+	}
+	if len(names) > 1 {
+		allIntrospection := true
+		for n := range names {
+			if !strings.HasPrefix(n, "__") {
+				allIntrospection = false
+				break
+			}
+		}
+		if allIntrospection {
+			return GraphQLOperationIntrospection
+		}
+		return GraphQLOperationMultiple
+	}
+	for n := range names {
+		if strings.HasPrefix(n, "__") {
+			return GraphQLOperationIntrospection
+		}
+		return n
+	}
+	return GraphQLOperationOther
+}
+
+// collectRootFieldNames adds the names of the schema fields selected at the
+// root of set (following fragments) to out. It reports false when a field was
+// not resolved against the schema or the fragment nesting is implausibly deep.
+func collectRootFieldNames(set ast.SelectionSet, depth int, out map[string]struct{}) bool {
+	if depth > maxFragmentDepth {
+		return false
+	}
+	for _, sel := range set {
+		switch s := sel.(type) {
+		case *ast.Field:
+			if s.Definition == nil {
+				return false
+			}
+			out[s.Name] = struct{}{}
+		case *ast.InlineFragment:
+			if !collectRootFieldNames(s.SelectionSet, depth+1, out) {
+				return false
+			}
+		case *ast.FragmentSpread:
+			if s.Definition == nil || !collectRootFieldNames(s.Definition.SelectionSet, depth+1, out) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // RecordAuthEvent records an authentication event with given status.
@@ -418,9 +497,10 @@ func RecordWeakSignatureVerification(surface, alg string) {
 	WeakSignatureVerificationsTotal.WithLabelValues(surface, alg).Inc()
 }
 
-// RecordGraphQLError records a GraphQL error for the given operation name.
-func RecordGraphQLError(operation string) {
-	GraphQLErrorsTotal.WithLabelValues(GraphQLOperationPrometheusLabel(operation)).Inc()
+// RecordGraphQLError records a GraphQL response containing errors. label must
+// come from GraphQLOperationLabel; never pass a client-supplied operation name.
+func RecordGraphQLError(label string) {
+	GraphQLErrorsTotal.WithLabelValues(label).Inc()
 }
 
 // GraphQL query-limit kind labels (low-cardinality, package-internal).

@@ -2,12 +2,13 @@ package scim
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"strings"
 	"time"
 
 	"github.com/authorizerdev/authorizer/internal/authorization/engine"
 	"github.com/authorizerdev/authorizer/internal/constants"
+	"github.com/authorizerdev/authorizer/internal/storage"
 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
 )
 
@@ -92,6 +93,13 @@ func (p *provider) ensureDisplayNameFree(ctx context.Context, orgID, displayName
 // that instead clashes on displayName with no matching externalId is a
 // uniqueness conflict (ErrGroupConflict → 409), never a silent 200.
 func (p *provider) CreateGroup(ctx context.Context, orgID string, in Group) (*schemas.ScimGroup, bool, error) {
+	var a writeAudit
+	group, existed, err := p.createGroup(ctx, orgID, in, &a)
+	p.recordGroupWrite(ctx, orgID, "create", "", constants.AuditScimGroupCreateFailedEvent, &a, err)
+	return group, existed, err
+}
+
+func (p *provider) createGroup(ctx context.Context, orgID string, in Group, a *writeAudit) (*schemas.ScimGroup, bool, error) {
 	log := p.Log.With().Str("func", "scim.CreateGroup").Str("org_id", orgID).Logger()
 	if p.AuthzEngine == nil {
 		return nil, false, ErrGroupsUnavailable
@@ -122,6 +130,9 @@ func (p *provider) CreateGroup(ctx context.Context, orgID string, in Group) (*sc
 			if err := p.syncMembers(ctx, orgID, existing.ID, in.Members, nil); err != nil {
 				return nil, false, err
 			}
+			// An idempotent re-create may still have renamed the group or synced
+			// its members, so it is recorded as an update.
+			a.set(constants.AuditScimGroupUpdatedEvent, existing.ID)
 			return existing, true, nil
 		}
 	}
@@ -152,8 +163,10 @@ func (p *provider) CreateGroup(ctx context.Context, orgID string, in Group) (*sc
 		return nil, false, err
 	}
 	if err := p.syncMembers(ctx, orgID, created.ID, in.Members, nil); err != nil {
+		a.resourceID = created.ID
 		return nil, false, err
 	}
+	a.set(constants.AuditScimGroupCreatedEvent, created.ID)
 	p.fireGroupEvent(ctx, constants.GroupCreatedWebhookEvent, created)
 	return created, false, nil
 }
@@ -175,6 +188,13 @@ func (p *provider) FindGroupByDisplayName(ctx context.Context, orgID, displayNam
 }
 
 func (p *provider) ReplaceGroup(ctx context.Context, orgID, groupID string, in Group) (*schemas.ScimGroup, error) {
+	var a writeAudit
+	group, err := p.replaceGroup(ctx, orgID, groupID, in, &a)
+	p.recordGroupWrite(ctx, orgID, "replace", groupID, constants.AuditScimGroupUpdateFailedEvent, &a, err)
+	return group, err
+}
+
+func (p *provider) replaceGroup(ctx context.Context, orgID, groupID string, in Group, a *writeAudit) (*schemas.ScimGroup, error) {
 	if p.AuthzEngine == nil {
 		return nil, ErrGroupsUnavailable
 	}
@@ -210,11 +230,19 @@ func (p *provider) ReplaceGroup(ctx context.Context, orgID, groupID string, in G
 	if err := p.replaceMembers(ctx, orgID, groupID, in.Members); err != nil {
 		return nil, err
 	}
+	a.set(constants.AuditScimGroupUpdatedEvent, groupID)
 	p.fireGroupEvent(ctx, constants.GroupUpdatedWebhookEvent, group)
 	return group, nil
 }
 
 func (p *provider) PatchGroup(ctx context.Context, orgID, groupID string, displayName, externalID *string, ops []MemberOp) (*schemas.ScimGroup, error) {
+	var a writeAudit
+	group, err := p.patchGroup(ctx, orgID, groupID, displayName, externalID, ops, &a)
+	p.recordGroupWrite(ctx, orgID, "patch", groupID, constants.AuditScimGroupUpdateFailedEvent, &a, err)
+	return group, err
+}
+
+func (p *provider) patchGroup(ctx context.Context, orgID, groupID string, displayName, externalID *string, ops []MemberOp, a *writeAudit) (*schemas.ScimGroup, error) {
 	if p.AuthzEngine == nil {
 		return nil, ErrGroupsUnavailable
 	}
@@ -271,46 +299,68 @@ func (p *provider) PatchGroup(ctx context.Context, orgID, groupID string, displa
 			}
 		}
 	}
+	a.set(constants.AuditScimGroupUpdatedEvent, groupID)
 	p.fireGroupEvent(ctx, constants.GroupUpdatedWebhookEvent, group)
 	return group, nil
 }
 
 func (p *provider) DeleteGroup(ctx context.Context, orgID, groupID string) error {
+	var a writeAudit
+	err := p.deleteGroup(ctx, orgID, groupID, &a)
+	p.recordGroupWrite(ctx, orgID, "delete", groupID, constants.AuditScimGroupDeleteFailedEvent, &a, err)
+	return err
+}
+
+func (p *provider) deleteGroup(ctx context.Context, orgID, groupID string, a *writeAudit) error {
 	log := p.Log.With().Str("func", "scim.DeleteGroup").Str("org_id", orgID).Str("group_id", groupID).Logger()
 	group, err := p.requireGroup(ctx, orgID, groupID)
 	if err != nil {
 		return err
 	}
-	if p.AuthzEngine != nil {
-		// Drop every membership tuple (subjects → group) so no member resolves
-		// through the deleted group.
-		//
-		// ponytail: we do NOT hunt down role→group binding tuples
-		// (role:org/r#assignee@group:org/g#member) here — OpenFGA Read needs an
-		// object filter, so a by-subject sweep isn't a clean call. It is safe to
-		// leave them: group ids are UUIDs and never reused, so once the member
-		// tuples above are gone the dangling binding resolves to nobody. An admin
-		// removes the binding via _fga_delete_tuples if desired.
-		if members, err := p.readMemberSubjects(ctx, orgID, groupID); err == nil && len(members) > 0 {
-			tuples := make([]engine.TupleKey, 0, len(members))
-			for _, subj := range members {
-				tuples = append(tuples, engine.TupleKey{User: subj, Relation: groupMemberRelation, Object: groupObject(orgID, groupID)})
-			}
-			// Not fatal to the delete (the group row is still removed below — a
-			// stuck tuple write here does not block deprovisioning), but MUST be
-			// logged: a failure leaves membership tuples pointing at a
-			// soon-to-be-gone group, which is exactly the kind of authorization
-			// drift that needs an operator's attention rather than silent loss.
-			if err := p.AuthzEngine.DeleteTuples(ctx, tuples); err != nil {
-				log.Warn().Err(err).Int("member_count", len(tuples)).Msg("failed to delete group membership tuples on group delete — tuples may be orphaned")
-			}
-		}
+	// Drop every membership tuple (subjects → group) so no member resolves
+	// through the deleted group: before deleting the row, failing the delete
+	// if that fails, so the IdP's retry still finds the group and finishes the
+	// job (deleting first left the members holding the group's grants, and the
+	// retry got 404). And again after deleting it, for a sync that added a
+	// member in between (see grantsLostDuringWrite); that pass is logged only.
+	//
+	// ponytail: we do NOT hunt down role→group binding tuples
+	// (role:org/r#assignee@group:org/g#member) here — OpenFGA Read needs an
+	// object filter, so a by-subject sweep isn't a clean call. It is safe to
+	// leave them: group ids are UUIDs and never reused, so once the member
+	// tuples are gone the dangling binding resolves to nobody. An admin removes
+	// the binding via _fga_delete_tuples if desired.
+	if err := p.revokeGroupMembers(ctx, orgID, groupID); err != nil {
+		log.Error().Err(err).Msg("failed to revoke the group's membership tuples; group not deleted")
+		return err
 	}
 	if err := p.StorageProvider.DeleteScimGroup(ctx, group); err != nil {
 		return err
 	}
+	if err := p.revokeGroupMembers(ctx, orgID, groupID); err != nil {
+		log.Warn().Err(err).Msg("second revocation of the deleted group's membership tuples failed; a member added during the delete may remain")
+	}
+	a.set(constants.AuditScimGroupDeletedEvent, groupID)
 	p.fireGroupEvent(ctx, constants.GroupDeletedWebhookEvent, group)
 	return nil
+}
+
+// revokeGroupMembers deletes every membership tuple of a group. A nil engine
+// is a no-op.
+func (p *provider) revokeGroupMembers(ctx context.Context, orgID, groupID string) error {
+	if p.AuthzEngine == nil {
+		return nil
+	}
+	members, err := p.readMemberSubjects(ctx, orgID, groupID)
+	if err != nil {
+		return err
+	}
+	tuples := make([]engine.TupleKey, 0, len(members))
+	for _, subj := range members {
+		tuples = append(tuples, engine.TupleKey{User: subj, Relation: groupMemberRelation, Object: groupObject(orgID, groupID)})
+	}
+	// In batches: a group can have more members than one OpenFGA write accepts.
+	return engine.DeleteTuplesInBatches(ctx, p.AuthzEngine, tuples)
 }
 
 // GroupMembers returns the direct member user ids of an org's group.
@@ -383,19 +433,80 @@ func (p *provider) syncMembers(ctx context.Context, orgID, groupID string, add, 
 		deletes = append(deletes, engine.TupleKey{User: subj, Relation: groupMemberRelation, Object: obj})
 		present[subj] = false
 	}
+	// In batches: one sync can add or remove more members than one OpenFGA
+	// write accepts. Not atomic, which is safe here: the IdP retries a failed
+	// sync, and each sync recomputes the difference from the stored tuples.
+	var recheckErr error
 	if len(writes) > 0 {
-		if err := p.AuthzEngine.WriteTuples(ctx, writes); err != nil {
-			log.Warn().Err(err).Str("group_id", groupID).Int("count", len(writes)).Msg("failed to write group membership tuples")
-			return err
+		writeErr := engine.WriteTuplesInBatches(ctx, p.AuthzEngine, writes)
+		// Re-check even when the write failed: the batches before the failing
+		// one landed. Undoing a grant that never landed is a no-op.
+		var undo []engine.TupleKey
+		undo, recheckErr = p.grantsLostDuringWrite(ctx, orgID, groupID, writes)
+		if writeErr != nil {
+			log.Warn().Err(writeErr).Str("group_id", groupID).Int("count", len(writes)).Msg("failed to write group membership tuples")
+			if err := engine.DeleteTuplesInBatches(ctx, p.AuthzEngine, undo); err != nil {
+				log.Error().Err(err).Str("group_id", groupID).Int("count", len(undo)).Msg("failed to undo group grants of members removed during the sync; they may remain")
+				return errors.Join(writeErr, err)
+			}
+			return writeErr
 		}
+		deletes = append(deletes, undo...)
 	}
 	if len(deletes) > 0 {
-		if err := p.AuthzEngine.DeleteTuples(ctx, deletes); err != nil {
+		if err := engine.DeleteTuplesInBatches(ctx, p.AuthzEngine, deletes); err != nil {
 			log.Warn().Err(err).Str("group_id", groupID).Int("count", len(deletes)).Msg("failed to delete group membership tuples")
-			return err
+			return errors.Join(err, recheckErr)
 		}
 	}
-	return nil
+	return recheckErr
+}
+
+// grantsLostDuringWrite re-checks, after the write, what the sync checked
+// before it: that the group still exists in the org, the organization is
+// enabled, and each new member's membership active. It returns the written
+// grants whose holder no longer passes, for the caller to delete.
+//
+// Removals suspend first and revoke grants second (RemoveOrgMember and SCIM
+// deprovisioning deprovision the membership, DeleteOrganization disables the
+// org), or revoke both before and after deleting (DeleteUser, deleteGroup).
+// So a grant written concurrently with a removal is caught by one side:
+// either this re-check runs after the suspension or delete and sees it, or it
+// ran before, so the write preceded it and the removal's revocation after it
+// finds the grant. Checking only before the write left a grant written just
+// after the revocation in place.
+//
+// A lookup that fails cannot confirm the holder, so the grant is undone too
+// (fail closed) and the error returned, so the IdP retries the sync.
+func (p *provider) grantsLostDuringWrite(ctx context.Context, orgID, groupID string, writes []engine.TupleKey) ([]engine.TupleKey, error) {
+	group, err := p.StorageProvider.GetScimGroupByID(ctx, groupID)
+	if err != nil || group == nil || group.OrgID != orgID {
+		if err != nil && !storage.IsNotFound(err) {
+			return writes, err
+		}
+		return writes, nil
+	}
+	org, err := p.StorageProvider.GetOrganizationByID(ctx, orgID)
+	if err != nil || !org.Enabled {
+		if err != nil && !storage.IsNotFound(err) {
+			return writes, err
+		}
+		return writes, nil
+	}
+	var undo []engine.TupleKey
+	var firstErr error
+	for _, w := range writes {
+		uid := strings.TrimPrefix(w.User, "user:")
+		m, err := p.StorageProvider.GetOrgMembership(ctx, orgID, uid)
+		if err == nil && m.Active() {
+			continue
+		}
+		if err != nil && !storage.IsNotFound(err) && firstErr == nil {
+			firstErr = err
+		}
+		undo = append(undo, w)
+	}
+	return undo, firstErr
 }
 
 // replaceMembers sets a group's membership to exactly `desired` (the PUT / SCIM
@@ -458,79 +569,6 @@ func dedupTrim(ids []string) []string {
 		out = append(out, id)
 	}
 	return out
-}
-
-// orgFgaPurgePageSize is the ReadTuples page size for purgeOrgFgaTuplesForUser.
-const orgFgaPurgePageSize = 100
-
-// purgeOrgFgaTuplesForUser deletes every FGA tuple that names this user inside
-// this ONE organization, and nothing outside it.
-//
-// This is what actually ends a SCIM-deprovisioned user's access to the org.
-// Deprovisioning used to work by stamping the global user.RevokedTimestamp, and
-// that single flag is what check_permissions, list_permissions and
-// required_relations were relying on. Now that the marker is deliberately
-// withheld for a user who is still active in another organization, the grants
-// themselves have to go, or the deprovision is cosmetic: the membership row says
-// inactive while the tuples keep answering "allowed".
-//
-// Tenant scoping is by the object's org prefix, the same boundary groupObject
-// builds: an org-scoped object id is always "<type>:<orgID>/<rest>", so
-// requiring that prefix cannot reach another org's objects. A tuple whose object
-// carries no org prefix is global and is left alone — it was not this org's
-// grant to give and is not this org's to take.
-func (p *provider) purgeOrgFgaTuplesForUser(ctx context.Context, orgID, userID string) error {
-	if p.AuthzEngine == nil {
-		return nil
-	}
-	orgID = strings.TrimSpace(orgID)
-	userID = strings.TrimSpace(userID)
-	if orgID == "" || userID == "" {
-		return nil
-	}
-	subject := userSubject(userID)
-	// "group:<org>/", "role:<org>/", … — match on the part after the type.
-	orgScope := orgID + "/"
-
-	var stale []engine.TupleKey
-	token := ""
-	for {
-		page, err := p.AuthzEngine.ReadTuples(ctx, engine.ReadTuplesFilter{
-			PageSize:          orgFgaPurgePageSize,
-			ContinuationToken: token,
-		})
-		if err != nil {
-			return fmt.Errorf("read tuples: %w", err)
-		}
-		for _, t := range page.Tuples {
-			// The user may appear on either side: as the subject of a grant, or
-			// as the object of one pointing at the account. Leaving either behind
-			// is a live grant to a dead membership.
-			if t.User != subject && t.Object != subject {
-				continue
-			}
-			other := t.Object
-			if t.Object == subject {
-				other = t.User
-			}
-			if objectOrgScope(other) == orgScope {
-				stale = append(stale, t)
-			}
-		}
-		if page.ContinuationToken == "" {
-			break
-		}
-		token = page.ContinuationToken
-	}
-	if len(stale) == 0 {
-		return nil
-	}
-	if err := p.AuthzEngine.DeleteTuples(ctx, stale); err != nil {
-		return fmt.Errorf("delete %d tuples: %w", len(stale), err)
-	}
-	p.Log.Debug().Str("func", "scim.purgeOrgFgaTuplesForUser").Str("org_id", orgID).
-		Str("user_id", userID).Int("deleted", len(stale)).Msg("purged org fga tuples")
-	return nil
 }
 
 // objectOrgScope returns the "<orgID>/" prefix of an FGA object id, or "" when

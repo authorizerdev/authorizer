@@ -2,7 +2,6 @@ package dynamodb
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -86,7 +85,7 @@ func (p *provider) GetWebhookByID(ctx context.Context, webhookID string) (*schem
 		return nil, err
 	}
 	if webhook.ID == "" {
-		return nil, errors.New("no document found")
+		return nil, fmt.Errorf("no document found: %w", ErrNotFound)
 	}
 	return &webhook, nil
 }

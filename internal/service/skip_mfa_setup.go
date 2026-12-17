@@ -82,7 +82,9 @@ func (p *provider) SkipMFASetup(ctx context.Context, meta RequestMetadata, param
 	gate := resolveMFAGate(
 		effectiveMFAEnabled(p.Config, user),
 		p.Config.EnforceMFA,
-		p.authenticatorVerified(ctx, user.ID),
+		// The factors the login gate counted (usableMFAFactors): counting one
+		// whose channel is off would refuse to skip the very offer that gate made.
+		p.usableMFAFactors(ctx, user).any(),
 		user.HasSkippedMFASetupAt != nil,
 	)
 	if gate != mfaGateOfferAll {

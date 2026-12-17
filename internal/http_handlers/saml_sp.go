@@ -26,6 +26,11 @@ package http_handlers
 //   - InResponseTo: SP-initiated flows persist the AuthnRequest ID keyed by an
 //     opaque RelayState; the ACS binds the response to that pending request.
 //     IdP-initiated flow is disabled unless the connection opts in.
+//   - Browser binding (login CSRF): SP-initiated login sets the SSO state cookie
+//     to the RelayState and the ACS requires it back before consuming the
+//     pending request. An IdP-initiated response (connection opt-in) has no
+//     login start in this browser and so cannot be bound — enabling it accepts
+//     that the IdP alone decides which browser receives a session.
 //   - RelayState is an opaque, single-use handle into the shared store — never a
 //     raw redirect target. The final app redirect is validated against
 //     AllowedOrigins (mirror oauth_sso.go).
@@ -38,6 +43,7 @@ package http_handlers
 
 import (
 	"context"
+	"crypto/subtle"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -63,6 +69,7 @@ import (
 	"github.com/authorizerdev/authorizer/internal/metrics"
 	"github.com/authorizerdev/authorizer/internal/parsers"
 	"github.com/authorizerdev/authorizer/internal/refs"
+	"github.com/authorizerdev/authorizer/internal/service"
 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
 	"github.com/authorizerdev/authorizer/internal/token"
 	"github.com/authorizerdev/authorizer/internal/utils"
@@ -187,6 +194,10 @@ func (h *httpProvider) SAMLLoginHandler() gin.HandlerFunc {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "internal server error"})
 			return
 		}
+		// Bind the flow to this browser; the ACS requires it back. The ACS is a
+		// cross-site POST, which is why this cookie is SameSite=None when Secure
+		// (see cookie.BuildSSOStateCookie).
+		cookie.SetSSOState(c, relayState, h.Config.AppCookieSecure)
 
 		redirectURL, err := authnReq.Redirect(relayState, sp)
 		if err != nil {
@@ -297,6 +308,19 @@ func (h *httpProvider) SAMLACSHandler() gin.HandlerFunc {
 		// entity id is stored in conn.IssuerURL.
 		user, isSignUp, err := h.jitProvisionFederatedUser(ctx, conn.OrgID, conn.IssuerURL, subject, profile)
 		if err != nil {
+			var collision *ssoEmailCollisionError
+			if errors.As(err, &collision) && h.offerSSOLink(c, collision.existing, profile.Email, ssoPendingLink{
+				Protocol:    ssoLinkProtocolSAML,
+				ConnID:      conn.ID,
+				OrgID:       conn.OrgID,
+				OrgSlug:     slug,
+				Issuer:      conn.IssuerURL,
+				Subject:     subject,
+				AppRedirect: appRedirect,
+				AppState:    appState,
+			}) {
+				return
+			}
 			log.Debug().Err(err).Msg("saml JIT provisioning rejected")
 			// Do not echo the internal reason (e.g. "account with this email
 			// already exists") — an IdP-colluding actor could enumerate accounts.
@@ -304,7 +328,23 @@ func (h *httpProvider) SAMLACSHandler() gin.HandlerFunc {
 			return
 		}
 
-		if err := h.issueSAMLSession(c, slug, conn.OrgID, appRedirect, appState, user, isSignUp); err != nil {
+		roles := h.ssoSessionRoles(ctx, conn.OrgID, user)
+		withheld, err := h.applySSOMFAGate(c, appRedirect, appState, user, service.SSOMFALogin{
+			Roles:       roles,
+			IsSignUp:    isSignUp,
+			AuditAction: constants.AuditSAMLACSSuccessEvent,
+			OrgSlug:     slug,
+		})
+		if err != nil {
+			log.Debug().Err(err).Msg("MFA gate rejected saml login")
+			h.samlFail(c, &log, slug, "saml_mfa_failed", publicErrorMessage(&log, err))
+			return
+		}
+		if withheld {
+			return
+		}
+
+		if err := h.issueSAMLSession(c, slug, appRedirect, appState, user, roles, isSignUp); err != nil {
 			log.Debug().Err(err).Msg("failed to issue session")
 			h.samlFail(c, &log, slug, "saml_session_failed", "could not establish session")
 			return
@@ -318,11 +358,28 @@ func (h *httpProvider) SAMLACSHandler() gin.HandlerFunc {
 // final redirect is always a server-side value validated against AllowedOrigins.
 func (h *httpProvider) resolveSAMLResponseContext(c *gin.Context, sp *saml.ServiceProvider, slug string, log *zerolog.Logger) ([]string, string, string, bool) {
 	relayState := strings.TrimSpace(c.Request.PostForm.Get("RelayState"))
-	if relayState != "" {
+	if relayState != "" && subtle.ConstantTimeCompare([]byte(cookie.GetSSOState(c, relayState)), []byte(relayState)) != 1 {
+		// Not bound to this browser. If it names a pending SP-initiated request,
+		// another browser started it: refuse (login CSRF) WITHOUT consuming it,
+		// so a forged POST cannot burn the legitimate login. Otherwise it is not
+		// one of ours (an IdP may send its own RelayState on an unsolicited
+		// response) and falls through to the IdP-initiated rules below, which
+		// never accept a response solicited by a request of ours.
+		pending, err := h.MemoryStoreProvider.GetState(samlFlowPrefix + relayState)
+		if err != nil && !errors.Is(err, goredis.Nil) {
+			log.Debug().Err(err).Msg("failed to read saml flow state")
+		}
+		if strings.TrimSpace(pending) != "" {
+			metrics.RecordSecurityEvent("saml_relay_state_not_bound", slug)
+			h.samlFail(c, log, slug, "invalid_state", "login was not started in this browser")
+			return nil, "", "", false
+		}
+	} else if relayState != "" {
 		raw, err := h.MemoryStoreProvider.GetAndRemoveState(samlFlowPrefix + relayState)
 		if err != nil && !errors.Is(err, goredis.Nil) {
 			log.Debug().Err(err).Msg("failed to read saml flow state")
 		}
+		cookie.DeleteSSOState(c, relayState, h.Config.AppCookieSecure)
 		if strings.TrimSpace(raw) != "" {
 			var flow samlFlowState
 			if err := json.Unmarshal([]byte(raw), &flow); err != nil {
@@ -497,8 +554,12 @@ func extractSAMLProfile(assertion *saml.Assertion, mappingJSON *string) federate
 		}
 	}
 	return federatedProfile{
-		Email:         samlAttr(assertion, mapping["email"]),
-		EmailVerified: true, // an assertion from a trusted corporate IdP asserts the identity
+		Email: samlAttr(assertion, mapping["email"]),
+		// SAML has no email_verified attribute: a validly signed assertion is
+		// the IdP's attestation. It is NOT enough to mark the account verified
+		// — jitProvisionFederatedUser additionally requires the address to be
+		// in one of this org's verified domains.
+		EmailVerified: true,
 		GivenName:     samlAttr(assertion, mapping["given_name"]),
 		FamilyName:    samlAttr(assertion, mapping["family_name"]),
 		Nickname:      samlAttr(assertion, mapping["nickname"]),
@@ -529,13 +590,10 @@ func samlAttr(assertion *saml.Assertion, name string) string {
 
 // issueSAMLSession mints the Authorizer session/tokens, sets the session cookie,
 // records the session, and redirects to the app's redirect_uri. Mirrors
-// issueSSOSession but with SAML audit semantics and no upstream nonce.
-func (h *httpProvider) issueSAMLSession(c *gin.Context, slug, orgID, appRedirect, appState string, user *schemas.User, isSignUp bool) error {
+// issueSSOSession but with SAML audit semantics and no upstream nonce. roles
+// come from ssoSessionRoles.
+func (h *httpProvider) issueSAMLSession(c *gin.Context, slug, appRedirect, appState string, user *schemas.User, roles []string, isSignUp bool) error {
 	hostname := parsers.GetHost(c)
-	// Org-scoped mint point: augment the user's roles with any role granted in
-	// THIS org through SCIM group membership (issue #692). Additive and
-	// org-namespaced — see orgGroupDerivedRoles.
-	roles := unionRoles(splitRoles(user.Roles), h.orgGroupDerivedRoles(c.Request.Context(), orgID, user, h.Log))
 	authToken, err := h.TokenProvider.CreateAuthToken(c, &token.AuthTokenConfig{
 		User:        user,
 		Roles:       roles,

@@ -12,6 +12,11 @@ import {
 	createRandomString,
 	isAuthorizeContextParams,
 } from './utils/common';
+import {
+	currentRedirectContext,
+	mfaReturnURL,
+	resolveRedirectURL,
+} from './utils/redirect';
 
 const ResetPassword = lazy(() => import('./pages/rest-password'));
 const Login = lazy(() => import('./pages/login'));
@@ -135,6 +140,24 @@ export default function Root({
 		? parseMfaRedirectParams(window.location.href)
 		: null;
 
+	// Where to go once that MFA step completes, when the server sent an app's
+	// redirect_uri and state along (an org SSO login held for MFA): back to the
+	// app, as the uninterrupted login would have. null keeps today's handling.
+	const mfaReturn = hasWindow() ? mfaReturnURL(currentRedirectContext()) : null;
+	const finishMfa = (data: any) => {
+		if (mfaReturn) {
+			window.location.replace(mfaReturn);
+			return;
+		}
+		clearMfaRedirectParams();
+		setAuthData({
+			user: data?.user || null,
+			token: data,
+			config,
+			loading: false,
+		});
+	};
+
 	const combinedParams = getCombinedParams();
 	const getParam = (key: string): string => combinedParams.get(key) || '';
 
@@ -151,9 +174,14 @@ export default function Root({
 		scope,
 	};
 
+	// rawRedirectURL is only compared against the exact same-origin shapes in
+	// isSamlIdpContinueURL / isCibaApproveURL. What reaches the SDK is the
+	// validated value: an http(s) URL the server accepted or on this origin,
+	// else the default /app (see utils/redirect.ts).
 	const rawRedirectURL = getParam('redirect_uri') || getParam('redirectURL');
-	urlProps.redirectURL =
-		rawRedirectURL || (hasWindow() ? `${window.location.origin}/app` : '/app');
+	urlProps.redirectURL = hasWindow()
+		? resolveRedirectURL(currentRedirectContext())
+		: '/app';
 
 	urlProps.redirect_uri = urlProps.redirectURL;
 
@@ -242,15 +270,7 @@ export default function Root({
 					mfaRedirect.mfaMethods.includes('sms_otp')
 				}
 				onBack={backToLogin}
-				onLogin={(data: any) => {
-					clearMfaRedirectParams();
-					setAuthData({
-						user: data?.user || null,
-						token: data,
-						config,
-						loading: false,
-					});
-				}}
+				onLogin={finishMfa}
 			/>
 		);
 	}
@@ -266,15 +286,7 @@ export default function Root({
 				heading="Set up multi-factor authentication"
 				onBack={backToLogin}
 				loginContext={{
-					onComplete: (data: any) => {
-						clearMfaRedirectParams();
-						setAuthData({
-							user: data?.user || null,
-							token: data,
-							config,
-							loading: false,
-						});
-					},
+					onComplete: finishMfa,
 				}}
 			/>
 		);

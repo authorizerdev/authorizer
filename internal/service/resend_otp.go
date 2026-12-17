@@ -24,7 +24,9 @@ import (
 //
 // Permissions: none.
 func (p *provider) ResendOTP(ctx context.Context, meta RequestMetadata, params *model.ResendOTPRequest) (*model.Response, *ResponseSideEffects, error) {
-	email := strings.ToLower(strings.Trim(refs.StringValue(params.Email), " "))
+	// Trimmed, not lower-cased: storage resolves the address case-insensitively,
+	// and an older account stored in mixed case is only found by its exact form.
+	email := strings.TrimSpace(refs.StringValue(params.Email))
 	phoneNumber := strings.Trim(refs.StringValue(params.PhoneNumber), " ")
 	log := p.Log.With().Str("func", "ResendOTP").Str("email", email).Str("phone_number", phoneNumber).Logger()
 	side := &ResponseSideEffects{}
@@ -33,6 +35,10 @@ func (p *provider) ResendOTP(ctx context.Context, meta RequestMetadata, params *
 	// The identifier-supplied path mints a Challenge session (the C1-fix
 	// behavior); the session-only fallback below upgrades this to Verified.
 	mfaSessionPurpose := constants.MFASessionPurposeChallenge
+	// previousSession is the Verified session the session-only fallback
+	// continues; what the server carried with it (an org SSO login's roles and
+	// login) moves to the re-armed session.
+	previousSession := ""
 	if email == "" && phoneNumber == "" {
 		// Session-only fallback: an OAuth-return caller has a Verified MFA
 		// session cookie but no identifier (email/phone never travels in the
@@ -59,12 +65,13 @@ func (p *provider) ResendOTP(ctx context.Context, meta RequestMetadata, params *
 			return nil, nil, InvalidArgument("email or phone number is required")
 		}
 		// Drive the rest of the flow off the resolved account, preferring email.
-		email = strings.ToLower(strings.Trim(refs.StringValue(user.Email), " "))
+		email = strings.TrimSpace(refs.StringValue(user.Email))
 		phoneNumber = strings.Trim(refs.StringValue(user.PhoneNumber), " ")
 		if email != "" {
 			phoneNumber = ""
 		}
 		mfaSessionPurpose = constants.MFASessionPurposeVerified
+		previousSession = mfaSession
 	}
 	var isEmailServiceEnabled, isSMSServiceEnabled bool
 	if email != "" {
@@ -80,6 +87,8 @@ func (p *provider) ResendOTP(ctx context.Context, meta RequestMetadata, params *
 				Message: "If an account exists, an OTP has been sent",
 			}, nil, nil
 		}
+		// Look up the OTP and send to the account's stored address.
+		email = refs.StringValue(user.Email)
 	} else {
 		isSMSServiceEnabled = p.Config.IsSMSServiceEnabled
 		if !isSMSServiceEnabled {
@@ -149,6 +158,11 @@ func (p *provider) ResendOTP(ctx context.Context, meta RequestMetadata, params *
 		if err != nil {
 			log.Debug().Msg("Failed to set mfa session")
 			return err
+		}
+		if previousSession != "" {
+			if err = p.copyMFAGrantedRoles(previousSession, mfaSession, expiresAt); err != nil {
+				return err
+			}
 		}
 		for _, c := range cookie.BuildMfaSessionCookies(meta.HostURL, mfaSession, p.Config.AppCookieSecure, expiresAt) {
 			side.AddCookie(c)

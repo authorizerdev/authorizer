@@ -9,13 +9,13 @@
 		<link rel="icon" type="image/png" sizes="32x32" href="/dashboard/favicon_io/favicon-32x32.png">
 		<link rel="icon" type="image/png" sizes="16x16" href="/dashboard/favicon_io/favicon-16x16.png">
     <link rel="stylesheet" href="/dashboard/build/main.css">
-    <script>
+    <script nonce="{{.csp_nonce}}">
      window.__authorizer__ = {{.data | json}};
     </script>
   </head>
   <body>
     <div id="root"></div>
     <script type="module" src="/dashboard/build/index.js"></script>
-    <script>var global = global || window;</script>
+    <script nonce="{{.csp_nonce}}">var global = global || window;</script>
   </body>
 </html>

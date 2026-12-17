@@ -368,3 +368,40 @@ func (p *provider) GetUserByExternalID(ctx context.Context, orgID, externalID st
 	}
 	return &user, nil
 }
+
+// ListUsersWithUnnormalizedEmail reads one page of at most limit users after
+// cursor ("" for the first page) and returns the id and email of each user in
+// it whose stored email is not in schemas.NormalizeEmail form (rows written
+// before emails were normalised), plus the cursor of the next page ("" once
+// the table is exhausted). Only those two fields are read, and the rule is
+// applied in Go so every backend — and every SQL collation — agrees on it.
+// Background migration only, never a request path.
+func (p *provider) ListUsersWithUnnormalizedEmail(ctx context.Context, cursor string, limit int) ([]*schemas.User, string, error) {
+	// Pages follow the partition token order of the primary key.
+	table := KeySpace + "." + schemas.Collections.User
+	q := p.db.Query(fmt.Sprintf("SELECT id, email FROM %s LIMIT ?", table), limit)
+	if cursor != "" {
+		q = p.db.Query(fmt.Sprintf("SELECT id, email FROM %s WHERE token(id) > token(?) LIMIT ?", table), cursor, limit)
+	}
+	scanner := q.WithContext(ctx).Iter().Scanner()
+	var out []*schemas.User
+	last, n := "", 0
+	for scanner.Next() {
+		var id string
+		var email *string
+		if err := scanner.Scan(&id, &email); err != nil {
+			return nil, "", err
+		}
+		last, n = id, n+1
+		if schemas.EmailNeedsNormalization(email) {
+			out = append(out, &schemas.User{ID: id, Email: email})
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, "", err
+	}
+	if n < limit {
+		last = ""
+	}
+	return out, last, nil
+}

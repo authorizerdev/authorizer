@@ -261,3 +261,6 @@ func (f *fakeMemoryStore) DeleteCacheByPrefix(prefix string) error { return nil 
 func (f *fakeMemoryStore) IncrementCache(key string, ttlSeconds int64) (int64, error) {
 	return 1, nil
 }
+func (f *fakeMemoryStore) IncrementCacheBy(key string, delta int64, ttlSeconds int64) (int64, error) {
+	return delta, nil
+}

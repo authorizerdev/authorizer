@@ -1,6 +1,9 @@
 package http_handlers
 
 import (
+	"crypto/rand"
+	"encoding/base64"
+
 	"github.com/gin-gonic/gin"
 )
 
@@ -49,6 +52,47 @@ const samlIDPSSOCSP = "default-src 'self'; " +
 	"connect-src 'self'; " +
 	"frame-ancestors 'none'; " +
 	"base-uri 'self'"
+
+// spaShellCSP is the policy for the /app and /dashboard HTML shells. It is
+// defaultCSP with 'unsafe-inline' removed from script-src: the shells' only
+// inline scripts (the server-injected window.__authorizer__ config) carry a
+// per-response nonce instead. Without 'unsafe-inline' the browser also refuses
+// javascript: navigations from these pages, so a crafted redirect URL handed
+// to a client-side navigation cannot run script on this origin.
+// extraScriptSrc adds hosts the shell loads scripts from (the dashboard's
+// Unlayer email editor).
+func spaShellCSP(nonce, extraScriptSrc string) string {
+	scriptSrc := "'self' 'nonce-" + nonce + "'"
+	if extraScriptSrc != "" {
+		scriptSrc += " " + extraScriptSrc
+	}
+	return "default-src 'self'; " +
+		"script-src " + scriptSrc + "; " +
+		"style-src 'self' 'unsafe-inline' https://editor.unlayer.com; " +
+		"img-src 'self' data: https:; " +
+		"font-src 'self' data: https://editor.unlayer.com; " +
+		"connect-src 'self' https://api.unlayer.com; " +
+		"frame-src https://editor.unlayer.com; " +
+		"frame-ancestors 'none'; " +
+		"base-uri 'self'; " +
+		"form-action 'self'"
+}
+
+// setSPAShellCSP replaces the Content-Security-Policy set by
+// SecurityHeadersMiddleware with spaShellCSP and returns the nonce the
+// template must put on its inline scripts. With --disable-csp no header is
+// set, as for every other response.
+func (h *httpProvider) setSPAShellCSP(c *gin.Context, extraScriptSrc string) (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	nonce := base64.RawURLEncoding.EncodeToString(b)
+	if !h.Config.DisableCSP {
+		c.Writer.Header().Set("Content-Security-Policy", spaShellCSP(nonce, extraScriptSrc))
+	}
+	return nonce, nil
+}
 
 // SecurityHeadersMiddleware sets standard security headers on every response.
 func (h *httpProvider) SecurityHeadersMiddleware() gin.HandlerFunc {

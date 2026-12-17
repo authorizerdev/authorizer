@@ -27,7 +27,9 @@ import (
 //     Any email/phone_number param is ignored; the token already identifies
 //     the user.
 //  2. MFA session cookie — a caller in the token-withheld first-time-offer
-//     state (mfaGateOfferAll) has no bearer token yet. Falls back to the
+//     state (mfaGateOfferAll, or mfaGateBlockEnroll under --enforce-mfa) has
+//     no bearer token yet. Refused in any other gate state, notably
+//     mfaGateBlockVerify (see mfaSessionMayEnrollFactor). Falls back to the
 //     same cookie + email/phone_number identity-resolution pattern already
 //     used by SkipMFASetup/LockMFA: resolve the user by the given
 //     email/phone_number, then validate the MFA session cookie is actually
@@ -69,7 +71,11 @@ func (p *provider) resolveOTPSetupCaller(ctx context.Context, meta RequestMetada
 		carriedScope = p.loadMFAScope(oldSession)
 	}
 	expiresAt := time.Now().Add(3 * time.Minute).Unix()
-	if err := p.setMFASession(meta, side, user.ID, expiresAt, carriedRoles, carriedScope...); err != nil {
+	newSession, err := p.armMFASession(meta, side, user.ID, constants.MFASessionPurposeVerified, expiresAt, carriedRoles, carriedScope...)
+	if err != nil {
+		return nil, err
+	}
+	if err := p.copyMFAGrantedRoles(oldSession, newSession, expiresAt); err != nil {
 		return nil, err
 	}
 	return user, nil
@@ -123,6 +129,9 @@ func (p *provider) resolveOTPSetupCallerIdentity(ctx context.Context, meta Reque
 		if user == nil || uErr != nil {
 			return nil, "", Unauthenticated(`unauthorized`)
 		}
+		if !p.mfaSessionMayEnrollFactor(ctx, user) {
+			return nil, "", FailedPrecondition("cannot set up a second factor in the current state")
+		}
 		return user, mfaSession, nil
 	}
 
@@ -140,8 +149,40 @@ func (p *provider) resolveOTPSetupCallerIdentity(ctx context.Context, meta Reque
 	if purpose, err := p.MemoryStoreProvider.GetMfaSession(user.ID, mfaSession); err != nil || purpose != constants.MFASessionPurposeVerified {
 		return nil, "", Unauthenticated(`unauthorized`)
 	}
+	if !p.mfaSessionMayEnrollFactor(ctx, user) {
+		return nil, "", FailedPrecondition("cannot set up a second factor in the current state")
+	}
 
 	return user, mfaSession, nil
+}
+
+// mfaSessionMayEnrollFactor reports whether a caller authenticated only by an
+// MFA session cookie (no bearer token) may enroll a NEW second factor for
+// user. A Verified MFA session proves just the first factor, so enrollment is
+// allowed only while the recomputed gate is a genuine enrollment offer
+// (mfaGateOfferAll) or an enforced enrollment (mfaGateBlockEnroll).
+//
+// Every other state is refused — above all mfaGateBlockVerify: that user
+// already has a verified factor, and letting a password-only caller stage a
+// fresh one (TOTP secret, OTP authenticator, passkey) would let them complete
+// the login with it instead of the factor they were challenged for.
+//
+// "Verified factor" means exactly what Login's gate means by it
+// (usableMFAFactors): an email/SMS-OTP factor whose channel is switched off is
+// not one, so a user Login sent to setup because of it may enrol here.
+//
+// Shared by resolveOTPSetupCallerIdentity (TOTP / email-OTP / SMS-OTP) and
+// resolveWebauthnSetupCaller (passkeys) so the two cannot drift. The
+// bearer-token (settings page) path never reaches it: a fully signed-in user
+// may add or re-enroll a factor.
+func (p *provider) mfaSessionMayEnrollFactor(ctx context.Context, user *schemas.User) bool {
+	gate := resolveMFAGate(
+		effectiveMFAEnabled(p.Config, user),
+		p.Config.EnforceMFA,
+		p.usableMFAFactors(ctx, user).any(),
+		user.HasSkippedMFASetupAt != nil,
+	)
+	return gate == mfaGateOfferAll || gate == mfaGateBlockEnroll
 }
 
 // EmailOTPMFASetup sends a one-time code to the caller's own email and

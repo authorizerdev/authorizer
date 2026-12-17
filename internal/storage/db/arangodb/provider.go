@@ -483,6 +483,9 @@ func NewProvider(cfg *config.Config, deps *Dependencies) (*provider, error) {
 	_, _, _ = federatedIdentityCollection.EnsureHashIndex(ctx, []string{"org_id", "issuer", "subject"}, &arangoDriver.EnsureHashIndexOptions{
 		Unique: true,
 	})
+	_, _, _ = federatedIdentityCollection.EnsureHashIndex(ctx, []string{"user_id"}, &arangoDriver.EnsureHashIndexOptions{
+		Sparse: true,
+	})
 
 	// ScimEndpoint collection and indexes
 	scimEndpointCollectionExists, err := arangodb.CollectionExists(ctx, schemas.Collections.ScimEndpoint)

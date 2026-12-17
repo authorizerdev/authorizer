@@ -2,6 +2,11 @@ import { BrowserRouter } from 'react-router-dom';
 import { AuthorizerProvider } from '@authorizerdev/authorizer-react';
 import Root from './Root';
 import { createRandomString } from './utils/common';
+import {
+	currentRedirectContext,
+	resolveRedirectURL,
+	serverValidationURL,
+} from './utils/redirect';
 
 declare global {
 	interface Window {
@@ -27,12 +32,18 @@ export default function App() {
 		scope,
 	};
 
-	const redirectURL = getParam('redirect_uri') || getParam('redirectURL');
-	if (redirectURL) {
-		urlProps.redirectURL = redirectURL;
-	} else {
-		urlProps.redirectURL = `${window.location.origin}/app`;
+	// Never hand the SDK a redirect URL the server has not validated (see
+	// utils/redirect.ts). A safe one it has not seen yet is sent to it first.
+	const redirectContext = currentRedirectContext();
+	const validationURL = serverValidationURL(
+		redirectContext,
+		window.location.pathname,
+	);
+	if (validationURL) {
+		window.location.replace(validationURL);
+		return null;
 	}
+	urlProps.redirectURL = resolveRedirectURL(redirectContext);
 	const globalState: Record<string, string> = {
 		...window['__authorizer__'],
 		...urlProps,

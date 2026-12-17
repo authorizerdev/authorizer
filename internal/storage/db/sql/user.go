@@ -161,6 +161,19 @@ func (p *provider) GetUserByEmail(ctx context.Context, email string) (*schemas.U
 	return user, nil
 }
 
+// ListUsersByEmail returns up to 100 users whose email compares equal to email
+// under the column's collation: every letter-case variant on MySQL, MariaDB
+// and SQL Server (case-insensitive by default), the exact address elsewhere.
+// It uses the email index, unlike ListUsers' substring search. The user
+// identifier migration uses it to find case variants on those databases.
+func (p *provider) ListUsersByEmail(ctx context.Context, email string) ([]*schemas.User, error) {
+	var users []*schemas.User
+	if err := p.db.WithContext(ctx).Where("email = ?", email).Limit(100).Find(&users).Error; err != nil {
+		return nil, err
+	}
+	return users, nil
+}
+
 // GetUserByID to get user information from database using user ID
 func (p *provider) GetUserByID(ctx context.Context, id string) (*schemas.User, error) {
 	var user *schemas.User
@@ -209,4 +222,43 @@ func (p *provider) GetUserByPhoneNumber(ctx context.Context, phoneNumber string)
 		return nil, result.Error
 	}
 	return user, nil
+}
+
+// ListUsersWithUnnormalizedEmail reads one page of at most limit users after
+// cursor ("" for the first page) and returns the id and email of each user in
+// it whose stored email is not in schemas.NormalizeEmail form (rows written
+// before emails were normalised), plus the cursor of the next page ("" once
+// the table is exhausted). Only those two fields are read, and the rule is
+// applied in Go so every backend — and every SQL collation — agrees on it.
+// Background migration only, never a request path.
+func (p *provider) ListUsersWithUnnormalizedEmail(ctx context.Context, cursor string, limit int) ([]*schemas.User, string, error) {
+	q := p.db.WithContext(ctx).Model(&schemas.User{}).Select("id", "email").Where("email IS NOT NULL")
+	if cursor != "" {
+		q = q.Where("id > ?", cursor)
+	}
+	rows, err := q.Order("id").Limit(limit).Rows()
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []*schemas.User
+	last, n := "", 0
+	for rows.Next() {
+		var id string
+		var email *string
+		if err := rows.Scan(&id, &email); err != nil {
+			return nil, "", err
+		}
+		last, n = id, n+1
+		if schemas.EmailNeedsNormalization(email) {
+			out = append(out, &schemas.User{ID: id, Email: email})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, "", err
+	}
+	if n < limit {
+		last = ""
+	}
+	return out, last, nil
 }

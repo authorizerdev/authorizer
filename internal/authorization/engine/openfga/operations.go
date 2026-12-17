@@ -288,6 +288,17 @@ func (e *engineImpl) WriteTuples(ctx context.Context, tuples []engine.TupleKey) 
 
 // DeleteTuples removes the given relationship tuples.
 func (e *engineImpl) DeleteTuples(ctx context.Context, tuples []engine.TupleKey) error {
+	return e.deleteTuples(ctx, tuples, "")
+}
+
+// DeleteTuplesIfPresent deletes tuples, treating an absent one as deleted.
+func (e *engineImpl) DeleteTuplesIfPresent(ctx context.Context, tuples []engine.TupleKey) error {
+	return e.deleteTuples(ctx, tuples, "ignore")
+}
+
+// deleteTuples deletes tuples with the given on_missing behaviour ("" is
+// OpenFGA's default: a missing tuple fails the whole request).
+func (e *engineImpl) deleteTuples(ctx context.Context, tuples []engine.TupleKey, onMissing string) error {
 	if len(tuples) == 0 {
 		return nil
 	}
@@ -303,7 +314,7 @@ func (e *engineImpl) DeleteTuples(ctx context.Context, tuples []engine.TupleKey)
 	_, err := e.srv.Write(ctx, &openfgav1.WriteRequest{
 		StoreId:              storeID,
 		AuthorizationModelId: modelID,
-		Deletes:              &openfgav1.WriteRequestDeletes{TupleKeys: keys},
+		Deletes:              &openfgav1.WriteRequestDeletes{TupleKeys: keys, OnMissing: onMissing},
 	})
 	if err != nil {
 		metrics.RecordFgaOperation(metrics.FgaOpDeleteTuples, metrics.FgaResultError)
@@ -492,6 +503,47 @@ func (e *engineImpl) TypeNames(ctx context.Context) ([]string, error) {
 		if n := td.GetType(); n != "" {
 			out = append(out, n)
 		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// storedModelsPageSize is the ReadAuthorizationModels page size of
+// StoredObjectTypes: OpenFGA's maximum.
+const storedModelsPageSize = 50
+
+// StoredObjectTypes returns every type that any model version in the store
+// declares with at least one relation. It reads the datastore on each call,
+// not the cached active model, so a model another replica wrote within the
+// last modelRefreshInterval, and a type a later model dropped, are covered.
+func (e *engineImpl) StoredObjectTypes(ctx context.Context) ([]string, error) {
+	storeID, _ := e.ids()
+	seen := make(map[string]bool)
+	token := ""
+	for {
+		res, err := e.srv.ReadAuthorizationModels(ctx, &openfgav1.ReadAuthorizationModelsRequest{
+			StoreId:           storeID,
+			PageSize:          wrapperspb.Int32(storedModelsPageSize),
+			ContinuationToken: token,
+		})
+		if err != nil {
+			return nil, opErr("openfga.StoredObjectTypes", err)
+		}
+		for _, m := range res.GetAuthorizationModels() {
+			for _, td := range m.GetTypeDefinitions() {
+				if len(td.GetRelations()) > 0 && td.GetType() != "" {
+					seen[td.GetType()] = true
+				}
+			}
+		}
+		token = res.GetContinuationToken()
+		if token == "" {
+			break
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for t := range seen {
+		out = append(out, t)
 	}
 	sort.Strings(out)
 	return out, nil

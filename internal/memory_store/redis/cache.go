@@ -53,11 +53,21 @@ func (p *provider) GetCache(key string) (string, error) {
 // concurrent callers can never observe the same pre-increment value the way a
 // GET+SET pair would.
 func (p *provider) IncrementCache(key string, ttlSeconds int64) (int64, error) {
+	return p.IncrementCacheBy(key, 1, ttlSeconds)
+}
+
+// IncrementCacheBy is IncrementCache adding delta (INCRBY); see
+// memory_store.Provider for the zero-delta contract.
+func (p *provider) IncrementCacheBy(key string, delta int64, ttlSeconds int64) (int64, error) {
 	fullKey := cachePrefix + key
-	script := `local v = redis.call('INCR', KEYS[1])
+	script := `local d = tonumber(ARGV[2])
+if d == 0 and (tonumber(redis.call('GET', KEYS[1]) or '0') or 0) == 0 then
+  return 0
+end
+local v = redis.call('INCRBY', KEYS[1], d)
 redis.call('EXPIRE', KEYS[1], ARGV[1])
 return v`
-	result, err := p.store.Eval(p.ctx, script, []string{fullKey}, ttlSeconds).Result()
+	result, err := p.store.Eval(p.ctx, script, []string{fullKey}, ttlSeconds, delta).Result()
 	if err != nil {
 		p.dependencies.Log.Debug().Err(err).Msg("Error incrementing cache in redis")
 		return 0, err

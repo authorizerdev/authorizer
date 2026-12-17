@@ -37,12 +37,27 @@ func (p *provider) MagicLinkLogin(ctx context.Context, meta RequestMetadata, par
 		return nil, nil, FailedPrecondition(`magic link login is disabled for this instance`)
 	}
 
-	params.Email = strings.ToLower(params.Email)
+	// Trimmed, not lower-cased: storage resolves the address case-insensitively,
+	// and an older account stored in mixed case is only found by its exact form.
+	params.Email = strings.TrimSpace(params.Email)
 	log = log.With().Str("email", params.Email).Logger()
 
 	if !validators.IsValidEmail(params.Email) {
 		log.Debug().Msg("Invalid email address")
 		return nil, nil, InvalidArgument(`invalid email address`)
+	}
+
+	// Validate redirect_uri on every request, not only when it is stored for
+	// the emailed link: clients navigate to it once this call succeeds. An
+	// empty value means "not supplied", as before. Checked before any user is
+	// created or updated. The server's own origin is always accepted (the "*"
+	// rule: http(s) on this host only): the hosted login UI sends its own /app
+	// URL here, and an allow-list written for CORS often omits the server.
+	if redirectURI := refs.StringValue(params.RedirectURI); redirectURI != "" &&
+		!validators.IsValidRedirectURI(redirectURI, p.Config.AllowedOrigins, meta.HostURL) &&
+		!validators.IsValidRedirectURI(redirectURI, []string{"*"}, meta.HostURL) {
+		log.Debug().Msg("Invalid redirect URI")
+		return nil, nil, InvalidArgument("invalid redirect URI")
 	}
 
 	inputRoles := []string{}
@@ -86,14 +101,33 @@ func (p *provider) MagicLinkLogin(ctx context.Context, meta RequestMetadata, par
 			inputRoles = p.Config.DefaultRoles
 		}
 
+		params.Email = schemas.NormalizeEmail(params.Email)
+		user.Email = refs.NewStringRef(params.Email)
 		user.Roles = strings.Join(inputRoles, ",")
-		user, _ = p.StorageProvider.AddUser(ctx, user)
+		created, err := p.StorageProvider.AddUser(ctx, user)
+		if err != nil {
+			// The address is already held: another request created it
+			// concurrently, or older accounts store case variants of it. That
+			// request (or the account's own address) gets the link; answer as
+			// for any address, without announcing an account this call did not
+			// create. See conflict.go.
+			if emailTaken, _ := identifierConflict(err); emailTaken || p.userIdentifierTaken(ctx, params.Email, "") {
+				log.Debug().Msg("address already held; no magic link issued by this request")
+				return &model.Response{Message: genericMagicLinkMessage}, nil, nil
+			}
+			log.Debug().Err(err).Msg("Failed to add user")
+			return nil, nil, err
+		}
+		user = created
 		asyncutil.Go(p.Log, func() {
 			ctx := context.WithoutCancel(ctx)
 			_ = p.EventsProvider.RegisterEvent(ctx, constants.UserCreatedWebhookEvent, constants.AuthRecipeMethodMagicLinkLogin, user)
 		})
 	} else {
 		user = existingUser
+		// Address the link, its request row and its token to the account's
+		// stored address, whatever case the caller typed.
+		params.Email = refs.StringValue(existingUser.Email)
 		// There multiple scenarios with roles here in magic link login
 		// 1. user has access to protected roles + roles and trying to login
 		// 2. user has not signed up for one of the available role but trying to signup.
@@ -187,7 +221,10 @@ func (p *provider) MagicLinkLogin(ctx context.Context, meta RequestMetadata, par
 		redirectURL := hostname + "/app"
 		if params.RedirectURI != nil {
 			redirectURL = *params.RedirectURI
-			if !validators.IsValidRedirectURI(redirectURL, p.Config.AllowedOrigins, hostname) {
+			// Same rule as the early check above: the allow-list, or this
+			// server's own origin (the hosted login page's default target).
+			if !validators.IsValidRedirectURI(redirectURL, p.Config.AllowedOrigins, hostname) &&
+				!validators.IsValidRedirectURI(redirectURL, []string{"*"}, hostname) {
 				log.Debug().Msg("Invalid redirect URI")
 				return nil, nil, InvalidArgument("invalid redirect URI")
 			}

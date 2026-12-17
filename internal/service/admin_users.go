@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 
@@ -232,13 +233,15 @@ func (p *provider) UpdateUser(ctx context.Context, meta RequestMetadata, params 
 		}
 	}
 
-	if params.Email != nil && refs.StringValue(user.Email) != refs.StringValue(params.Email) {
+	// Compared normalised: resubmitting a user's own address in another letter
+	// case is not a change, and must not be refused as "already exists".
+	if params.Email != nil && schemas.NormalizeEmail(refs.StringValue(user.Email)) != schemas.NormalizeEmail(*params.Email) {
 		// check if valid email
 		if !validators.IsValidEmail(*params.Email) {
 			log.Debug().Str("email", *params.Email).Msg("Invalid email address")
 			return nil, nil, InvalidArgument("invalid email address")
 		}
-		newEmail := strings.ToLower(*params.Email)
+		newEmail := schemas.NormalizeEmail(*params.Email)
 		// check if user with new email exists
 		_, err = p.StorageProvider.GetUserByEmail(ctx, newEmail)
 		// err = nil means user exists
@@ -365,6 +368,13 @@ func (p *provider) UpdateUser(ctx context.Context, meta RequestMetadata, params 
 	user, err = p.StorageProvider.UpdateUser(ctx, user)
 	if err != nil {
 		log.Debug().Err(err).Msg("failed UpdateUser")
+		// The pre-checks above race with concurrent writers and do not see
+		// an address held only in another letter case; storage refuses both.
+		if emailTaken, phoneTaken := identifierConflict(err); emailTaken {
+			return nil, nil, AlreadyExists("user with this email address already exists")
+		} else if phoneTaken {
+			return nil, nil, AlreadyExists("user with this phone number already exists")
+		}
 		return nil, nil, err
 	}
 	p.AuditProvider.LogEvent(audit.Event{
@@ -406,19 +416,31 @@ func (p *provider) DeleteUser(ctx context.Context, meta RequestMetadata, params 
 		return nil, nil, err
 	}
 
+	// FGA tuples live outside StorageProvider, so the storage cascade cannot
+	// reach them. Revoke them BEFORE deleting the account, and fail the delete
+	// if that fails: the account then still exists, so retrying the delete
+	// finishes the job. It may already have lost some or all of its grants
+	// (the revocation runs in batches, and the storage delete below can fail
+	// after it), which is what the admin asked for. Deleting first made a
+	// failed revocation permanent, since a retry found no user, and the
+	// grants outlived it.
+	if err := p.purgeFgaTuplesForUser(ctx, user.ID); err != nil {
+		log.Error().Err(err).Msg("failed to revoke the user's FGA grants; user not deleted")
+		return nil, nil, fmt.Errorf("revoking the user's permissions failed, so the user was not deleted; retry")
+	}
+
 	err = p.StorageProvider.DeleteUser(ctx, user)
 	if err != nil {
 		log.Debug().Err(err).Msg("Failed to delete user")
 		return nil, nil, err
 	}
 
-	// FGA tuples live outside StorageProvider, so the storage cascade cannot
-	// reach them. Purge synchronously (this is security cleanup, and callers
-	// must not observe a deleted user still holding grants) but best-effort: a
-	// tuple-store failure is logged, not returned — the user row is already gone
-	// and failing here would report a delete that did happen as failed.
+	// Again, after the delete. A SCIM group write that passed its membership
+	// checks before the delete removed the user's memberships can land between
+	// the revocation above and the delete; this pass removes it. The account is
+	// gone and its grants already revoked once, so a failure is logged.
 	if err := p.purgeFgaTuplesForUser(ctx, user.ID); err != nil {
-		log.Warn().Err(err).Str("user_id", user.ID).Msg("Failed to purge FGA tuples for deleted user; grants may be orphaned")
+		log.Warn().Err(err).Msg("second revocation of the deleted user's FGA grants failed; a grant written during the delete may remain")
 	}
 
 	res := &model.Response{

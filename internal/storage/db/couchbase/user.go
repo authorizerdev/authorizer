@@ -302,3 +302,45 @@ func (p *provider) GetUserByPhoneNumber(ctx context.Context, phoneNumber string)
 	}
 	return user, nil
 }
+
+// ListUsersWithUnnormalizedEmail reads one page of at most limit users after
+// cursor ("" for the first page) and returns the id and email of each user in
+// it whose stored email is not in schemas.NormalizeEmail form (rows written
+// before emails were normalised), plus the cursor of the next page ("" once
+// the table is exhausted). Only those two fields are read, and the rule is
+// applied in Go so every backend — and every SQL collation — agrees on it.
+// Background migration only, never a request path.
+func (p *provider) ListUsersWithUnnormalizedEmail(ctx context.Context, cursor string, limit int) ([]*schemas.User, string, error) {
+	query := fmt.Sprintf("SELECT _id, email FROM %s.%s WHERE _id > $1 ORDER BY _id LIMIT $2", p.scopeName, schemas.Collections.User)
+	queryResult, err := p.db.Query(query, &gocb.QueryOptions{
+		ScanConsistency:      gocb.QueryScanConsistencyRequestPlus,
+		PositionalParameters: []interface{}{cursor, limit},
+		Context:              ctx,
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	var out []*schemas.User
+	last, n := "", 0
+	for queryResult.Next() {
+		var raw json.RawMessage
+		if err := queryResult.Row(&raw); err != nil {
+			return nil, "", err
+		}
+		u := &schemas.User{}
+		if err := decodeDocument(raw, u); err != nil {
+			return nil, "", err
+		}
+		last, n = u.ID, n+1
+		if schemas.EmailNeedsNormalization(u.Email) {
+			out = append(out, &schemas.User{ID: u.ID, Email: u.Email})
+		}
+	}
+	if err := queryResult.Err(); err != nil {
+		return nil, "", err
+	}
+	if n < limit {
+		last = ""
+	}
+	return out, last, nil
+}

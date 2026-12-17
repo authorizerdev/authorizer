@@ -254,7 +254,7 @@ func (p *provider) InviteMembers(ctx context.Context, meta RequestMetadata, para
 			// exactly as the pre-check above skips emails that already exist,
 			// rather than failing the request after earlier invitees were
 			// already created and emailed. See conflict.go.
-			if p.userIdentifierTaken(ctx, email, "") {
+			if emailTaken, _ := identifierConflict(err); emailTaken || p.userIdentifierTaken(ctx, email, "") {
 				log.Debug().Msg("user with this email was created concurrently; skipping invite")
 				continue
 			}

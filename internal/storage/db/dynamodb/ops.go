@@ -463,6 +463,39 @@ func (p *provider) scanProjectedAll(ctx context.Context, table string, attrs []s
 	return out, nil
 }
 
+// scanProjectedPage reads one Scan page of at most limit items of table,
+// projected to attrs, starting after the item whose string hash key hashKey is
+// cursor ("" for the first page). It returns the items and the hash key of the
+// last item evaluated, "" when the table is exhausted.
+func (p *provider) scanProjectedPage(ctx context.Context, table string, attrs []string, hashKey, cursor string, limit int) ([]map[string]types.AttributeValue, string, error) {
+	names := make([]expression.NameBuilder, 0, len(attrs))
+	for _, a := range attrs {
+		names = append(names, expression.Name(a))
+	}
+	built, err := expression.NewBuilder().WithProjection(expression.NamesList(names[0], names[1:]...)).Build()
+	if err != nil {
+		return nil, "", err
+	}
+	in := &dynamodb.ScanInput{
+		TableName:                aws.String(table),
+		Limit:                    aws.Int32(int32(limit)),
+		ProjectionExpression:     built.Projection(),
+		ExpressionAttributeNames: built.Names(),
+	}
+	if cursor != "" {
+		in.ExclusiveStartKey = map[string]types.AttributeValue{hashKey: &types.AttributeValueMemberS{Value: cursor}}
+	}
+	res, err := p.client.Scan(ctx, in)
+	if err != nil {
+		return nil, "", err
+	}
+	next := ""
+	if k, ok := res.LastEvaluatedKey[hashKey].(*types.AttributeValueMemberS); ok {
+		next = k.Value
+	}
+	return res.Items, next, nil
+}
+
 // batchGetByHash fetches the items whose hashKey is in values with
 // BatchGetItem (chunks of 100, retrying UnprocessedKeys). The result is keyed
 // by hash value; missing items are simply absent.

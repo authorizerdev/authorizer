@@ -1,6 +1,7 @@
 package token
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/sha3"
 	"crypto/sha512"
@@ -35,6 +36,14 @@ import (
 // that revocation. A malformed / foreign / wrong-type token yields a plain
 // unauthorized (no side effect) — only a genuine reuse trips this.
 var ErrRefreshTokenReuse = errors.New("refresh token reuse detected")
+
+// ErrTemporarilyUnavailable reports that a token could not be validated
+// because a dependency (the client registry) could not be reached — not that
+// the token is invalid. Transports must answer it as "unavailable, retry"
+// (HTTP 503 / gRPC UNAVAILABLE), never as unauthenticated: SDKs treat a 401
+// as a logged-out session, so a database blip would otherwise sign out every
+// user of the affected client. It is never treated as acceptance either.
+var ErrTemporarilyUnavailable = errors.New("temporarily unavailable")
 
 // reservedClaims are security-critical JWT claims that custom scripts must not override.
 var reservedClaims = map[string]bool{
@@ -529,11 +538,95 @@ func (p *provider) GetAccessToken(gc *gin.Context) (string, error) {
 
 // Function to validate access token for authorizer apis (profile, update_profile)
 func (p *provider) ValidateAccessToken(gc *gin.Context, accessToken string) (map[string]interface{}, error) {
-	return p.validateStatefulAccessToken(gc, accessToken, p.firstPartyAudienceOK)
+	return p.validateStatefulAccessToken(gc, accessToken, func(aud string) error {
+		return p.firstPartyAudienceOK(gc, aud)
+	})
 }
 
-// firstPartyAudienceOK is the audience rule for Authorizer's OWN protected
-// resources (/userinfo, GraphQL, gRPC, REST).
+// ValidateUserInfoAccessToken validates an access token presented at the OIDC
+// /userinfo endpoint. It is ValidateAccessToken with a wider audience rule:
+// /userinfo is the one first-party endpoint every OIDC client — including one
+// that registered itself (RFC 7591) — is entitled to call with the token it
+// was issued (OIDC Core §5.3), so a client-bound audience is accepted whichever
+// client it names. What the endpoint returns is filtered by the token's own
+// scopes. Resource-bound (RFC 8707) audiences are still refused here, exactly
+// as at every other first-party endpoint.
+func (p *provider) ValidateUserInfoAccessToken(gc *gin.Context, accessToken string) (map[string]interface{}, error) {
+	return p.validateStatefulAccessToken(gc, accessToken, p.clientBoundAudienceOK)
+}
+
+// firstPartyAudienceOK is the audience rule for Authorizer's OWN account APIs
+// (GraphQL, gRPC, REST): profile, update_profile, sessions, MFA and the rest.
+//
+// A token is accepted when its audience is the deployment's own client_id or a
+// client an operator created (interactive or service_account). A token issued
+// to a SELF-REGISTERED client (RFC 7591 dynamic registration) is refused, as is
+// one whose client cannot be confirmed to exist.
+//
+// Why: such a client vouched for itself, and the user consented only to the
+// scopes it asked for — typically just "openid". Accepting its token here gave
+// it the full power of the user's own session, including changing the
+// account's email, i.e. a self-registered app could take over any account
+// that signed in to it. Third-party apps reach the user's identity through
+// /userinfo (ValidateUserInfoAccessToken), which is scope-filtered.
+//
+// Fails CLOSED when the client no longer exists. Every
+// opaque audience other than the deployment's client_id was minted for a row
+// in the client registry (clientauth resolves the requesting client there; the
+// only non-registry fallback is the deployment's own client_id, handled above,
+// and CIMD clients carry a URL audience, refused below), so an absent row means
+// the client was deleted, and an audience that cannot be checked must not be
+// granted first-party authority. Tokens issued to the deployment's own client —
+// every login through the hosted UI or GraphQL — never reach the lookup, and
+// neither do client_credentials tokens, whose audience is also that client_id.
+//
+// A lookup that FAILS (storage error) is not an answer: the token is refused
+// with ErrTemporarilyUnavailable, which transports map to 503 / UNAVAILABLE,
+// rather than with an auth error that would log the user out.
+//
+// Lookups are cached per audience for clientKindCacheTTL (see that constant for
+// what may go stale), so a client's tokens cost one registry read per instance
+// per TTL rather than one per request.
+func (p *provider) firstPartyAudienceOK(gc *gin.Context, aud string) error {
+	if err := p.clientBoundAudienceOK(aud); err != nil {
+		return err
+	}
+	if aud == p.config.ClientID {
+		return nil
+	}
+	if p.dependencies.StorageProvider == nil {
+		return fmt.Errorf(`unauthorized: token audience cannot be verified`)
+	}
+	entry, cached := p.clientKinds.get(aud)
+	if !cached {
+		var ctx context.Context = gc
+		if gc == nil {
+			ctx = context.Background()
+		}
+		client, err := p.dependencies.StorageProvider.GetClientByClientID(ctx, aud)
+		if err != nil {
+			p.dependencies.Log.Warn().Err(err).Str("aud", aud).Msg("access token refused for now: could not look up the token's client")
+			return fmt.Errorf("token audience cannot be verified: %w", ErrTemporarilyUnavailable)
+		}
+		// GetClientByClientID reports an absent row as (nil, nil); see AGENTS.md.
+		if client != nil {
+			entry = clientKindEntry{exists: true, kind: client.Kind}
+		}
+		p.clientKinds.put(aud, entry.exists, entry.kind)
+	}
+	if !entry.exists {
+		p.dependencies.Log.Debug().Str("aud", aud).Msg("access token rejected: token's client no longer exists")
+		return fmt.Errorf(`unauthorized: token audience is not a known client`)
+	}
+	if constants.IsSelfRegistered(entry.kind) {
+		p.dependencies.Log.Debug().Str("aud", aud).Msg("access token rejected: issued to a self-registered client, not valid at first-party APIs")
+		return fmt.Errorf(`unauthorized: token audience is a third-party client`)
+	}
+	return nil
+}
+
+// clientBoundAudienceOK rejects resource-bound audiences: the rule shared by
+// /userinfo and (as its first step) firstPartyAudienceOK.
 //
 // RFC 8707 audience restriction. A token minted with a resource indicator
 // carries that resource (an absolute URI, e.g. "https://mcp.example.com") as
@@ -552,7 +645,7 @@ func (p *provider) ValidateAccessToken(gc *gin.Context, accessToken string) (map
 // The MCP surface is the deliberate counterpart: it accepts EXACTLY the
 // resource-bound audience this rule rejects, and nothing else. See
 // ValidateMCPAccessToken.
-func (p *provider) firstPartyAudienceOK(aud string) error {
+func (p *provider) clientBoundAudienceOK(aud string) error {
 	if aud != "" && aud != p.config.ClientID {
 		if u, err := url.Parse(aud); err == nil && u.IsAbs() {
 			p.dependencies.Log.Debug().Str("aud", aud).Msg("access token rejected: resource-bound audience not valid at authorizer's own endpoints")
@@ -974,6 +1067,11 @@ func (p *provider) GetUserIDFromSessionOrAccessToken(gc *gin.Context) (*SessionO
 	}
 	// If not session, then validate the access token
 	claims, err := p.ValidateAccessToken(gc, token)
+	if errors.Is(err, ErrTemporarilyUnavailable) {
+		// Not a verdict on the token: surfaced as-is so the transport answers
+		// 503 / UNAVAILABLE instead of logging the caller out.
+		return nil, err
+	}
 	if err != nil {
 		// An RFC 8693 delegated token is stateless and therefore always fails
 		// the stateful check above (no nonce, no session entry). Fall back to
@@ -983,9 +1081,9 @@ func (p *provider) GetUserIDFromSessionOrAccessToken(gc *gin.Context) (*SessionO
 		// Ordered as a fallback, not a branch: a first-party token is validated
 		// exactly as before and never touches the weaker path.
 		//
-		// Scoped deliberately to THIS function. The other caller of
-		// ValidateAccessToken is the OIDC /userinfo handler, which is left
-		// untouched so its behaviour stays spec-conformant.
+		// Scoped deliberately to THIS function. The OIDC /userinfo handler
+		// uses ValidateUserInfoAccessToken and does not take this fallback,
+		// so its behaviour stays spec-conformant.
 		delegatedClaims, dErr := p.ValidateDelegatedAccessToken(gc, token)
 		if dErr != nil {
 			p.dependencies.Log.Debug().Err(err).Msg("Failed to validate access token")

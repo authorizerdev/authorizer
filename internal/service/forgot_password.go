@@ -77,6 +77,13 @@ func (p *provider) ForgotPassword(ctx context.Context, meta RequestMetadata, par
 		log.Debug().Err(err).Msg("Failed to generate nonce")
 		return nil, nil, err
 	}
+	if isEmailLogin {
+		// Carry on with the address the account stores, not the letter case
+		// typed: the reset token's subject is the stored address, and the
+		// verification request must match it byte-for-byte. (An account an
+		// older release stored in mixed case keeps that form.)
+		email = refs.StringValue(user.Email)
+	}
 	if user.RevokedTimestamp != nil {
 		log.Debug().Str("reason", "account_revoked").Msg("forgot password silently dropped")
 		metrics.RecordAuthEvent(metrics.EventForgotPwd, metrics.StatusFailure)

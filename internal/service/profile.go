@@ -16,7 +16,7 @@ func (p *provider) Profile(ctx context.Context, meta RequestMetadata) (*model.Us
 	tokenData, err := p.callerTokenData(ctx, meta)
 	if err != nil {
 		log.Debug().Err(err).Msg("Failed to get user id from session or access token")
-		return nil, nil, Unauthenticated("unauthorized")
+		return nil, nil, callerError(err)
 	}
 	if tokenData == nil || tokenData.UserID == "" {
 		return nil, nil, Unauthenticated("unauthorized")

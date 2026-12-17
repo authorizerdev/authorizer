@@ -2,7 +2,6 @@ package dynamodb
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sort"
 	"time"
@@ -62,7 +61,7 @@ func (p *provider) GetTrustedIssuerByID(ctx context.Context, id string) (*schema
 		return nil, err
 	}
 	if issuer.ID == "" {
-		return nil, errors.New("no document found")
+		return nil, fmt.Errorf("no document found: %w", ErrNotFound)
 	}
 	return &issuer, nil
 }
@@ -75,7 +74,7 @@ func (p *provider) GetTrustedIssuerByIssuerURL(ctx context.Context, issuerURL st
 		return nil, err
 	}
 	if len(items) == 0 {
-		return nil, errors.New("no document found")
+		return nil, fmt.Errorf("no document found: %w", ErrNotFound)
 	}
 	var issuer schemas.TrustedIssuer
 	if err := unmarshalItem(items[0], &issuer); err != nil {
@@ -95,7 +94,7 @@ func (p *provider) GetTrustedIssuerByOrgIDAndKind(ctx context.Context, orgID, ki
 		return nil, err
 	}
 	if len(items) == 0 {
-		return nil, errors.New("no document found")
+		return nil, fmt.Errorf("no document found: %w", ErrNotFound)
 	}
 	var issuer schemas.TrustedIssuer
 	if err := unmarshalItem(items[0], &issuer); err != nil {

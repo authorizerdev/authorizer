@@ -150,3 +150,39 @@ func (p *provider) UpdateUsers(ctx context.Context, data map[string]interface{},
 func (p *provider) GetUserByPhoneNumber(ctx context.Context, phoneNumber string) (*schemas.User, error) {
 	return getWhere[schemas.User](ctx, p, schemas.Collections.User, "phone_number = $v", "user", map[string]any{"v": phoneNumber})
 }
+
+// ListUsersWithUnnormalizedEmail reads one page of at most limit users after
+// cursor ("" for the first page) and returns the id and email of each user in
+// it whose stored email is not in schemas.NormalizeEmail form (rows written
+// before emails were normalised), plus the cursor of the next page ("" once
+// the table is exhausted). Only those two fields are read, and the rule is
+// applied in Go so every backend — and every SQL collation — agrees on it.
+// Background migration only, never a request path.
+func (p *provider) ListUsersWithUnnormalizedEmail(ctx context.Context, cursor string, limit int) ([]*schemas.User, string, error) {
+	type row struct {
+		ID    string  `json:"_id"`
+		Email *string `json:"email"`
+	}
+	vars := map[string]any{"tb": schemas.Collections.User, "lim": limit}
+	q := "SELECT id, record::id(id) AS _id, email FROM type::table($tb) ORDER BY id LIMIT $lim;"
+	if cursor != "" {
+		vars["cur"] = cursor
+		q = "SELECT id, record::id(id) AS _id, email FROM type::table($tb) WHERE id > type::record($tb, $cur) ORDER BY id LIMIT $lim;"
+	}
+	rows, err := queryAll[row](ctx, p, q, vars)
+	if err != nil {
+		return nil, "", err
+	}
+	var out []*schemas.User
+	last := ""
+	for _, r := range rows {
+		last = r.ID
+		if schemas.EmailNeedsNormalization(r.Email) {
+			out = append(out, &schemas.User{ID: r.ID, Email: r.Email})
+		}
+	}
+	if len(rows) < limit {
+		last = ""
+	}
+	return out, last, nil
+}

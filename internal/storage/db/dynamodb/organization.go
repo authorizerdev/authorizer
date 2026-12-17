@@ -2,7 +2,6 @@ package dynamodb
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sort"
 	"time"
@@ -85,7 +84,7 @@ func (p *provider) GetOrganizationByID(ctx context.Context, id string) (*schemas
 		return nil, err
 	}
 	if org.ID == "" {
-		return nil, errors.New("no document found")
+		return nil, fmt.Errorf("no document found: %w", ErrNotFound)
 	}
 	return &org, nil
 }
@@ -97,7 +96,7 @@ func (p *provider) GetOrganizationByName(ctx context.Context, name string) (*sch
 		return nil, err
 	}
 	if len(items) == 0 {
-		return nil, errors.New("no document found")
+		return nil, fmt.Errorf("no document found: %w", ErrNotFound)
 	}
 	var org schemas.Organization
 	if err := unmarshalItem(items[0], &org); err != nil {

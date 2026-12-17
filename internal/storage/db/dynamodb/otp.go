@@ -3,6 +3,7 @@ package dynamodb
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/expression"
@@ -63,7 +64,7 @@ func (p *provider) GetOTPByEmail(ctx context.Context, emailAddress string) (*sch
 		return nil, err
 	}
 	if len(items) == 0 {
-		return nil, errors.New("no docuemnt found")
+		return nil, fmt.Errorf("no document found: %w", ErrNotFound)
 	}
 	var otp schemas.OTP
 	if err := unmarshalItem(items[0], &otp); err != nil {
@@ -80,7 +81,7 @@ func (p *provider) GetOTPByPhoneNumber(ctx context.Context, phoneNumber string) 
 		return nil, err
 	}
 	if len(items) == 0 {
-		return nil, errors.New("no docuemnt found")
+		return nil, fmt.Errorf("no document found: %w", ErrNotFound)
 	}
 	var otp schemas.OTP
 	if err := unmarshalItem(items[0], &otp); err != nil {

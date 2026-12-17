@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width,initial-scale=1" />
+		<meta name="referrer" content="same-origin" />
+		<title>{{if .notice}}{{.title}}{{else}}Link your account to {{.org_name}} single sign-on?{{end}} · {{.organization_name}}</title>
+		{{template "au_styles" .}}
+	</head>
+	<body>
+		<div class="app-shell">
+			{{template "au_brand" .}}
+
+			<main class="container">
+				{{if .notice}}
+				<h2 class="au-page-title">{{.title}}</h2>
+				<p class="au-center au-muted au-lead">{{.message}}</p>
+				{{else}}
+				<h2 class="au-page-title">Link your account {{.email}} to {{.org_name}} single sign-on?</h2>
+				<p class="au-center au-muted au-lead">
+					Your account already exists. If you link it, signing in with
+					<strong>{{.org_name}}</strong> single sign-on will sign you in to
+					<strong>{{.email}}</strong>, and {{.org_name}} will be able to
+					sign you in to this account from now on.
+				</p>
+				<p class="au-center au-muted">
+					Only continue if you started signing in with {{.org_name}} yourself
+					just now. If you did not, choose Cancel: nothing will be changed.
+				</p>
+				<form method="POST" action="{{.action}}" class="actions">
+					<input type="hidden" name="form_token" value="{{.form_token}}" />
+					<button class="btn btn-primary" type="submit" name="decision" value="confirm">Link account</button>
+					<button class="btn btn-secondary" type="submit" name="decision" value="cancel">Cancel</button>
+				</form>
+				{{end}}
+			</main>
+		</div>
+	</body>
+</html>

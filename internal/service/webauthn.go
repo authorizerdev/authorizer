@@ -70,13 +70,7 @@ func (p *provider) resolveWebauthnSetupCaller(ctx context.Context, meta RequestM
 		}
 	}
 
-	gate := resolveMFAGate(
-		effectiveMFAEnabled(p.Config, user),
-		p.Config.EnforceMFA,
-		p.authenticatorVerified(ctx, user.ID),
-		user.HasSkippedMFASetupAt != nil,
-	)
-	if gate != mfaGateOfferAll && gate != mfaGateBlockEnroll {
+	if !p.mfaSessionMayEnrollFactor(ctx, user) {
 		return nil, false, FailedPrecondition("cannot set up a passkey in the current state")
 	}
 	return user, true, nil
@@ -145,20 +139,29 @@ func (p *provider) WebauthnRegistrationVerify(ctx context.Context, meta RequestM
 	// Resolve the carried scope and roles BEFORE dropping the session —
 	// consumeMFAScope/consumeMFARoles are keyed by the same session id.
 	var carriedScope, carriedRoles []string
+	loginMethod := constants.AuthRecipeMethodWebauthn
+	var ssoLogin *mfaSSOLogin
 	if mfaSession, sErr := cookie.GetMfaSession(gc); sErr == nil {
 		carriedRoles, err = p.carriedMFARoles(mfaSession, user)
 		if err != nil {
 			log.Debug().Err(err).Msg("Failed to resolve carried mfa roles")
 			return nil, nil, err
 		}
+		loginMethod, ssoLogin, err = p.mfaCompletionMethod(mfaSession, loginMethod)
+		if err != nil {
+			log.Debug().Err(err).Msg("Failed to load carried sso login")
+			return nil, nil, err
+		}
 		carriedScope = p.consumeMFAScope(mfaSession)
 		p.dropMFARoles(mfaSession)
 		_ = p.MemoryStoreProvider.DeleteMfaSession(user.ID, mfaSession)
 	}
-	res, err := p.issueAuthResponse(ctx, meta, side, user, constants.AuthRecipeMethodWebauthn, "Passkey registered and MFA setup complete.", params.State, false, carriedScope, carriedRoles)
+	isSignUp := ssoLogin != nil && ssoLogin.IsSignUp
+	res, err := p.issueAuthResponse(ctx, meta, side, user, loginMethod, "Passkey registered and MFA setup complete.", params.State, isSignUp, carriedScope, carriedRoles)
 	if err != nil {
 		return nil, nil, err
 	}
+	p.auditSSOCompletion(meta, user, ssoLogin)
 	return res, side, nil
 }
 
@@ -279,11 +282,20 @@ func (p *provider) WebauthnLoginVerify(ctx context.Context, meta RequestMetadata
 	// belonging to another account, is ignored and the passkey login proceeds
 	// with the defaults. The session is spent either way it is redeemed here.
 	var carriedScope, carriedRoles []string
+	loginMethod := constants.AuthRecipeMethodWebauthn
+	var ssoLogin *mfaSSOLogin
 	if mfaSession, sErr := cookie.GetMfaSession(&gin.Context{Request: meta.Request}); sErr == nil {
 		if purpose, gErr := p.MemoryStoreProvider.GetMfaSession(user.ID, mfaSession); gErr == nil && purpose == constants.MFASessionPurposeVerified {
 			carriedRoles, err = p.carriedMFARoles(mfaSession, user)
 			if err != nil {
 				log.Debug().Err(err).Msg("Failed to resolve carried mfa roles")
+				return nil, nil, err
+			}
+			// A passkey completing an org SSO login's MFA step completes that
+			// SSO login.
+			loginMethod, ssoLogin, err = p.mfaCompletionMethod(mfaSession, loginMethod)
+			if err != nil {
+				log.Debug().Err(err).Msg("Failed to load carried sso login")
 				return nil, nil, err
 			}
 			carriedScope = p.consumeMFAScope(mfaSession)
@@ -292,10 +304,12 @@ func (p *provider) WebauthnLoginVerify(ctx context.Context, meta RequestMetadata
 		}
 	}
 
-	res, err := p.issueAuthResponse(ctx, meta, side, user, constants.AuthRecipeMethodWebauthn, "Logged in successfully with passkey.", params.State, false, carriedScope, carriedRoles)
+	isSignUp := ssoLogin != nil && ssoLogin.IsSignUp
+	res, err := p.issueAuthResponse(ctx, meta, side, user, loginMethod, "Logged in successfully with passkey.", params.State, isSignUp, carriedScope, carriedRoles)
 	if err != nil {
 		return nil, nil, err
 	}
+	p.auditSSOCompletion(meta, user, ssoLogin)
 	return res, side, nil
 }
 
@@ -305,8 +319,11 @@ func (p *provider) WebauthnLoginVerify(ctx context.Context, meta RequestMetadata
 func (p *provider) WebauthnCredentials(ctx context.Context, meta RequestMetadata) ([]*model.WebauthnCredentialInfo, error) {
 	log := p.Log.With().Str("func", "WebauthnCredentials").Logger()
 	tokenData, err := p.callerTokenData(ctx, meta)
-	if err != nil || tokenData == nil || tokenData.UserID == "" {
+	if err != nil {
 		log.Debug().Err(err).Msg("Failed to resolve caller")
+		return nil, callerError(err)
+	}
+	if tokenData == nil || tokenData.UserID == "" {
 		return nil, Unauthenticated("unauthorized")
 	}
 	creds, err := p.StorageProvider.ListWebauthnCredentialsByUserID(ctx, tokenData.UserID)
@@ -331,8 +348,11 @@ func (p *provider) WebauthnCredentials(ctx context.Context, meta RequestMetadata
 func (p *provider) WebauthnDeleteCredential(ctx context.Context, meta RequestMetadata, id string) (*model.Response, error) {
 	log := p.Log.With().Str("func", "WebauthnDeleteCredential").Logger()
 	tokenData, err := p.callerTokenData(ctx, meta)
-	if err != nil || tokenData == nil || tokenData.UserID == "" {
+	if err != nil {
 		log.Debug().Err(err).Msg("Failed to resolve caller")
+		return nil, callerError(err)
+	}
+	if tokenData == nil || tokenData.UserID == "" {
 		return nil, Unauthenticated("unauthorized")
 	}
 	cred, err := p.StorageProvider.GetWebauthnCredentialByID(ctx, id)

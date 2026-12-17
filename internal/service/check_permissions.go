@@ -60,6 +60,10 @@ func (p *provider) CheckPermissions(ctx context.Context, meta RequestMetadata, p
 			}
 		}
 	}
+	if err := p.checkContextualTupleScope(ctx, meta, subject, params.Checks); err != nil {
+		log.Debug().Err(err).Msg("Rejected contextual tuples")
+		return nil, nil, err
+	}
 	// For an ordinary caller this is exactly [subject] and everything below is
 	// unchanged. For an RFC 8693 delegated token it is
 	// [agent:<client_id>, user:<sub>], and EVERY subject must be allowed —
@@ -158,6 +162,39 @@ func (p *provider) CheckPermissions(ctx context.Context, meta RequestMetadata, p
 		})
 	}
 	return out, nil, nil
+}
+
+// checkContextualTupleScope limits which contextual tuples a caller may send.
+//
+// Contextual tuples are evaluated together with the stored tuples, so a tuple
+// that links the caller to some other object turns allowed/denied into a probe
+// of stored relationships: asserting "I am a member of team:x" and checking a
+// document reveals whether team:x is granted that document. Reading the
+// relationship graph is super-admin only (_fga_read_tuples, _fga_expand), so a
+// caller that is not a super-admin may only send tuples whose user is its own
+// subject and whose object is the object being checked. Such a tuple only adds
+// the caller to a relation of that object, which reveals nothing beyond what
+// checking the caller's own relations on it already shows. A super-admin is
+// unrestricted. Delegated tokens are refused earlier and never reach this.
+func (p *provider) checkContextualTupleScope(ctx context.Context, meta RequestMetadata, subject string, checks []*model.PermissionCheckInput) error {
+	for _, c := range checks {
+		if c == nil {
+			continue
+		}
+		for _, t := range c.ContextualTuples {
+			if t == nil || (t.User == subject && t.Object == c.Object) {
+				// nil entries are rejected by toContextualTuples.
+				continue
+			}
+			// Same positive path as checkRequestContext; never derived from
+			// client input. Checked once: any out-of-scope tuple decides it.
+			if p.requireSuperAdmin(ctx, meta) == nil {
+				return nil
+			}
+			return PermissionDenied("contextual tuples must name the caller as user and the checked object as object")
+		}
+	}
+	return nil
 }
 
 // maxCheckContextParams caps the request-time condition parameters on one

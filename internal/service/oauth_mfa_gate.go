@@ -22,50 +22,96 @@ import (
 // (something you have — the provider's own session) and does not itself
 // satisfy an MFA requirement. Unlike login.go, OAuth has no
 // isEmailLogin/isMobileLogin concept to short-circuit into an inline
-// "send the OTP now" branch, so a verified Email/SMS-OTP authenticator is
-// folded directly into authenticatorVerified here — same enrollment check
-// (GetAuthenticatorDetailsByUserId + VerifiedAt) login.go already uses to
-// decide whether to take its own email/SMS branches. The frontend resolves
+// "send the OTP now" branch, so a verified Email/SMS-OTP authenticator counts
+// as the user's factor here, judged by usableMFAFactors exactly as login.go's
+// gate judges it. The frontend resolves
 // a mfaGateBlockVerify+email_otp/sms_otp hint via ResendOTP, which sends
 // the code and sets the MFA session cookie for the verify step.
 func (p *provider) EvaluateMFAGateForOAuth(ctx context.Context, meta RequestMetadata, side *ResponseSideEffects, user *schemas.User) (bool, string, error) {
+	return p.evaluateExternalLoginMFAGate(ctx, meta, side, user, externalLoginMFAGateOptions{})
+}
+
+// EvaluateMFAGateForSSO is EvaluateMFAGateForOAuth for an org SSO login (OIDC
+// or SAML). It enforces only the MFA a user is REQUIRED to pass: their own
+// verified factor, --enforce-mfa enrolment and an MFA lock. The skippable
+// first-time enrolment offer is not shown, so a user with nothing required
+// signs straight in, as org SSO always has.
+//
+// login.Roles are the server-derived roles the direct SSO session would carry
+// (the user's roles plus this org's SCIM-group roles). They, and the rest of
+// login, ride the MFA session so the token minted once MFA completes carries
+// the same roles and is recorded as the same SSO login (see SSOMFALogin).
+func (p *provider) EvaluateMFAGateForSSO(ctx context.Context, meta RequestMetadata, side *ResponseSideEffects, user *schemas.User, login SSOMFALogin) (bool, string, error) {
+	return p.evaluateExternalLoginMFAGate(ctx, meta, side, user, externalLoginMFAGateOptions{
+		requiredOnly: true,
+		grantedRoles: login.Roles,
+		ssoLogin: &mfaSSOLogin{
+			IsSignUp:    login.IsSignUp,
+			AuditAction: login.AuditAction,
+			OrgSlug:     login.OrgSlug,
+		},
+	})
+}
+
+// externalLoginMFAGateOptions varies evaluateExternalLoginMFAGate per caller.
+// The zero value is the social-login / email-link behaviour.
+type externalLoginMFAGateOptions struct {
+	// requiredOnly lets the skippable first-time offer (mfaGateOfferAll)
+	// through without withholding the session.
+	requiredOnly bool
+	// grantedRoles are carried with the MFA session and added to the token
+	// issued when it completes. See carryMFAGrantedRoles.
+	grantedRoles []string
+	// ssoLogin, when set, is carried with the MFA session so the completion
+	// endpoint records the login as this org SSO login. See carryMFASSOLogin.
+	ssoLogin *mfaSSOLogin
+}
+
+func (p *provider) evaluateExternalLoginMFAGate(ctx context.Context, meta RequestMetadata, side *ResponseSideEffects, user *schemas.User, opts externalLoginMFAGateOptions) (bool, string, error) {
 	if user.MFALockedAt != nil {
 		return false, "", FailedPrecondition("your account's multi-factor authentication is locked; contact your administrator to regain access")
 	}
 
-	webauthnCreds, _ := p.StorageProvider.ListWebauthnCredentialsByUserID(ctx, user.ID)
-	totpAuthenticator, _ := p.StorageProvider.GetAuthenticatorDetailsByUserId(ctx, user.ID, constants.EnvKeyTOTPAuthenticator)
-	totpVerified := totpAuthenticator != nil && totpAuthenticator.VerifiedAt != nil
-	emailOTPAuthenticator, _ := p.StorageProvider.GetAuthenticatorDetailsByUserId(ctx, user.ID, constants.EnvKeyEmailOTPAuthenticator)
-	emailOTPVerified := emailOTPAuthenticator != nil && emailOTPAuthenticator.VerifiedAt != nil
-	smsOTPAuthenticator, _ := p.StorageProvider.GetAuthenticatorDetailsByUserId(ctx, user.ID, constants.EnvKeySMSOTPAuthenticator)
-	smsOTPVerified := smsOTPAuthenticator != nil && smsOTPAuthenticator.VerifiedAt != nil
-	authenticatorVerified := totpVerified || len(webauthnCreds) > 0 || emailOTPVerified || smsOTPVerified
+	// The factors password login challenges (usableMFAFactors): an email or SMS
+	// factor counts only while its channel can deliver a code. Counting one
+	// whose channel is off would hold the login for a code that never arrives.
+	factors := p.usableMFAFactors(ctx, user)
 
-	gate := resolveMFAGate(effectiveMFAEnabled(p.Config, user), p.Config.EnforceMFA, authenticatorVerified, user.HasSkippedMFASetupAt != nil)
+	gate := resolveMFAGate(effectiveMFAEnabled(p.Config, user), p.Config.EnforceMFA, factors.any(), user.HasSkippedMFASetupAt != nil)
 	switch gate {
 	case mfaGateNone, mfaGateSkippedSetup:
 		return false, "", nil
+	case mfaGateOfferAll:
+		if opts.requiredOnly {
+			return false, "", nil
+		}
 	}
 
 	expiresAt := time.Now().Add(3 * time.Minute).Unix()
-	if err := p.setMFASession(meta, side, user.ID, expiresAt, nil); err != nil {
+	mfaSession, err := p.armMFASession(meta, side, user.ID, constants.MFASessionPurposeVerified, expiresAt, nil)
+	if err != nil {
+		return false, "", err
+	}
+	if err := p.carryMFAGrantedRoles(mfaSession, opts.grantedRoles, expiresAt); err != nil {
+		return false, "", err
+	}
+	if err := p.carryMFASSOLogin(mfaSession, opts.ssoLogin, expiresAt); err != nil {
 		return false, "", err
 	}
 
 	methods := []string{}
 	switch gate {
 	case mfaGateBlockVerify:
-		if totpVerified {
+		if factors.totp {
 			methods = append(methods, constants.EnvKeyTOTPAuthenticator)
 		}
-		if len(webauthnCreds) > 0 {
+		if factors.webauthn {
 			methods = append(methods, constants.AuthRecipeMethodWebauthn)
 		}
-		if emailOTPVerified {
+		if factors.emailOTP {
 			methods = append(methods, constants.EnvKeyEmailOTPAuthenticator)
 		}
-		if smsOTPVerified {
+		if factors.smsOTP {
 			methods = append(methods, constants.EnvKeySMSOTPAuthenticator)
 		}
 	case mfaGateBlockEnroll, mfaGateOfferAll:

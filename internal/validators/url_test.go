@@ -47,7 +47,9 @@ func TestIsValidOrigin(t *testing.T) {
 		allowed := []string{"https://example.com"}
 		assert.True(t, IsValidOrigin("https://example.com", allowed))
 		assert.True(t, IsValidOrigin("https://example.com/callback", allowed))
-		assert.True(t, IsValidOrigin("http://example.com", allowed))
+		// The entry names https, so the cleartext origin on the same host is a
+		// different origin and must not pass (see TestSchemeBearingEntryAdmitsOnlyItsScheme).
+		assert.False(t, IsValidOrigin("http://example.com", allowed))
 		assert.False(t, IsValidOrigin("https://evil.com", allowed))
 		assert.False(t, IsValidOrigin("https://sub.example.com", allowed))
 	})
