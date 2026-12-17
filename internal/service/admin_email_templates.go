@@ -46,6 +46,10 @@ func (p *provider) AddEmailTemplate(ctx context.Context, meta RequestMetadata, p
 		design = refs.StringValue(params.Design)
 	}
 
+	if p.emailTemplateEventTaken(ctx, params.EventName, "") {
+		return nil, nil, errEmailTemplateEventTaken(params.EventName)
+	}
+
 	emailTemplate, err := p.StorageProvider.AddEmailTemplate(ctx, &schemas.EmailTemplate{
 		EventName: params.EventName,
 		Template:  params.Template,
@@ -54,6 +58,11 @@ func (p *provider) AddEmailTemplate(ctx context.Context, meta RequestMetadata, p
 	})
 	if err != nil {
 		log.Debug().Err(err).Msg("Failed to add email template in db")
+		// Lost a race with a concurrent create: report the conflict, not the
+		// backend's masked unique-constraint error.
+		if p.emailTemplateEventTaken(ctx, params.EventName, "") {
+			return nil, nil, errEmailTemplateEventTaken(params.EventName)
+		}
 		return nil, nil, err
 	}
 
@@ -104,6 +113,9 @@ func (p *provider) UpdateEmailTemplate(ctx context.Context, meta RequestMetadata
 			log.Debug().Str("event_name", refs.StringValue(params.EventName)).Msg("invalid event name")
 			return nil, nil, InvalidArgument(fmt.Sprintf("invalid event name %s", refs.StringValue(params.EventName)))
 		}
+		if p.emailTemplateEventTaken(ctx, refs.StringValue(params.EventName), emailTemplate.ID) {
+			return nil, nil, errEmailTemplateEventTaken(refs.StringValue(params.EventName))
+		}
 		emailTemplateDetails.EventName = refs.StringValue(params.EventName)
 	}
 
@@ -133,6 +145,10 @@ func (p *provider) UpdateEmailTemplate(ctx context.Context, meta RequestMetadata
 
 	if _, err := p.StorageProvider.UpdateEmailTemplate(ctx, emailTemplateDetails); err != nil {
 		log.Debug().Err(err).Msg("failed UpdateEmailTemplate")
+		if emailTemplateDetails.EventName != emailTemplate.EventName &&
+			p.emailTemplateEventTaken(ctx, emailTemplateDetails.EventName, emailTemplate.ID) {
+			return nil, nil, errEmailTemplateEventTaken(emailTemplateDetails.EventName)
+		}
 		return nil, nil, err
 	}
 
@@ -217,4 +233,18 @@ func (p *provider) EmailTemplates(ctx context.Context, meta RequestMetadata, par
 		Pagination:     pagination,
 		EmailTemplates: resItems,
 	}, nil, nil
+}
+
+// emailTemplateEventTaken reports whether a template other than excludeID
+// already exists for eventName. Each event has at most one template; SQL
+// backends enforce that with a unique index, which otherwise surfaced to the
+// admin as a masked "internal server error". A failed lookup counts as not
+// taken, so an outage is never reported as a conflict.
+func (p *provider) emailTemplateEventTaken(ctx context.Context, eventName, excludeID string) bool {
+	existing, err := p.StorageProvider.GetEmailTemplateByEventName(ctx, eventName)
+	return err == nil && existing != nil && existing.ID != excludeID
+}
+
+func errEmailTemplateEventTaken(eventName string) error {
+	return AlreadyExists(fmt.Sprintf("an email template for the %s event already exists; edit that one instead", eventName))
 }
