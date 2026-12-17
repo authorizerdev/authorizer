@@ -497,6 +497,47 @@ func (e *engineImpl) TypeNames(ctx context.Context) ([]string, error) {
 	return out, nil
 }
 
+// storedModelsPageSize is the ReadAuthorizationModels page size of
+// StoredObjectTypes: OpenFGA's maximum.
+const storedModelsPageSize = 50
+
+// StoredObjectTypes returns every type that any model version in the store
+// declares with at least one relation. It reads the datastore on each call,
+// not the cached active model, so a model another replica wrote within the
+// last modelRefreshInterval, and a type a later model dropped, are covered.
+func (e *engineImpl) StoredObjectTypes(ctx context.Context) ([]string, error) {
+	storeID, _ := e.ids()
+	seen := make(map[string]bool)
+	token := ""
+	for {
+		res, err := e.srv.ReadAuthorizationModels(ctx, &openfgav1.ReadAuthorizationModelsRequest{
+			StoreId:           storeID,
+			PageSize:          wrapperspb.Int32(storedModelsPageSize),
+			ContinuationToken: token,
+		})
+		if err != nil {
+			return nil, opErr("openfga.StoredObjectTypes", err)
+		}
+		for _, m := range res.GetAuthorizationModels() {
+			for _, td := range m.GetTypeDefinitions() {
+				if len(td.GetRelations()) > 0 && td.GetType() != "" {
+					seen[td.GetType()] = true
+				}
+			}
+		}
+		token = res.GetContinuationToken()
+		if token == "" {
+			break
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for t := range seen {
+		out = append(out, t)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
 // ConditionParams returns each condition declared in the active model with its
 // sorted parameter names.
 func (e *engineImpl) ConditionParams(ctx context.Context) (map[string][]string, error) {

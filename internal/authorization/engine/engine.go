@@ -16,6 +16,8 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 )
 
 // ErrNoModel is returned (wrapped) by ReadModel when no authorization model has
@@ -201,6 +203,13 @@ type AuthorizationEngine interface {
 	// sorted. Unlike TypeRelations it INCLUDES types with no relations, which
 	// is required to detect a subject-only type such as `agent`.
 	TypeNames(ctx context.Context) ([]string, error)
+	// StoredObjectTypes returns every type that ANY authorization model in the
+	// store declares with at least one relation, sorted, read fresh from the
+	// datastore rather than from this replica's cached model. Every stored
+	// tuple's object is of one of these types (OpenFGA validates each write
+	// against a model), including tuples written under an older model or one
+	// another replica wrote moments ago. Empty when no model has been written.
+	StoredObjectTypes(ctx context.Context) ([]string, error)
 
 	// ConditionParams returns, for every condition declared in the active
 	// model, its parameter names (condition name -> sorted parameter names).
@@ -232,6 +241,61 @@ func DeleteTuplesInBatches(ctx context.Context, eng AuthorizationEngine, tuples 
 // callers whose retry recomputes what is still missing.
 func WriteTuplesInBatches(ctx context.Context, eng AuthorizationEngine, tuples []TupleKey) error {
 	return inBatches(tuples, func(batch []TupleKey) error { return eng.WriteTuples(ctx, batch) })
+}
+
+// userTuplesPageSize is the ReadTuples page size of UserTuples: OpenFGA's
+// maximum.
+const userTuplesPageSize = 100
+
+// UserTuples returns every stored tuple that names subject (e.g. "user:<id>")
+// as its user or as its object.
+//
+// OpenFGA's Read accepts a user filter only together with an object type, so
+// this reads (subject, "<type>:") once per type of StoredObjectTypes, plus the
+// subject's own object once when its type takes relations: indexed lookups of
+// this subject's tuples, not a scan of the whole store. With no model written
+// there are no types and no reads.
+func UserTuples(ctx context.Context, eng AuthorizationEngine, subject string) ([]TupleKey, error) {
+	types, err := eng.StoredObjectTypes(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("read object types: %w", err)
+	}
+	seen := make(map[[3]string]bool)
+	var out []TupleKey
+	collect := func(filter ReadTuplesFilter) error {
+		filter.PageSize = userTuplesPageSize
+		for {
+			page, err := eng.ReadTuples(ctx, filter)
+			if err != nil {
+				return fmt.Errorf("read tuples: %w", err)
+			}
+			for _, t := range page.Tuples {
+				// The subject's own object can also be its user (a tuple
+				// relating the account to itself): report it once.
+				k := [3]string{t.User, t.Relation, t.Object}
+				if !seen[k] {
+					seen[k] = true
+					out = append(out, t)
+				}
+			}
+			if page.ContinuationToken == "" {
+				return nil
+			}
+			filter.ContinuationToken = page.ContinuationToken
+		}
+	}
+	subjectType, _, _ := strings.Cut(subject, ":")
+	for _, typ := range types {
+		if err := collect(ReadTuplesFilter{User: subject, Object: typ + ":"}); err != nil {
+			return nil, err
+		}
+		if typ == subjectType {
+			if err := collect(ReadTuplesFilter{Object: subject}); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return out, nil
 }
 
 func inBatches(tuples []TupleKey, apply func([]TupleKey) error) error {

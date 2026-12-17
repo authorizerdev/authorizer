@@ -17,10 +17,19 @@ import (
 )
 
 // flakyDeleteEngine fails the next failDeletes DeleteTuples calls, as an FGA
-// datastore does during a brief outage.
+// datastore does during a brief outage. It also counts reads of the whole
+// store (no user or object filter).
 type flakyDeleteEngine struct {
 	engine.AuthorizationEngine
 	failDeletes atomic.Int32
+	fullScans   atomic.Int32
+}
+
+func (e *flakyDeleteEngine) ReadTuples(ctx context.Context, filter engine.ReadTuplesFilter) (*engine.ReadTuplesResult, error) {
+	if filter.User == "" && filter.Object == "" {
+		e.fullScans.Add(1)
+	}
+	return e.AuthorizationEngine.ReadTuples(ctx, filter)
 }
 
 func (e *flakyDeleteEngine) DeleteTuples(ctx context.Context, tuples []engine.TupleKey) error {

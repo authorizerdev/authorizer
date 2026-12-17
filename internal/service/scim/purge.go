@@ -10,9 +10,6 @@ import (
 	"github.com/authorizerdev/authorizer/internal/authorization/engine"
 )
 
-// orgFgaPurgePageSize is the ReadTuples page size for PurgeOrgFgaTuplesForUser.
-const orgFgaPurgePageSize = 100
-
 // purgeOrgFgaTuplesForUser is the SCIM deprovision entry point to
 // PurgeOrgFgaTuplesForUser.
 func (p *provider) purgeOrgFgaTuplesForUser(ctx context.Context, orgID, userID string) error {
@@ -50,35 +47,23 @@ func PurgeOrgFgaTuplesForUser(ctx context.Context, eng engine.AuthorizationEngin
 	// "group:<org>/", "role:<org>/", … — match on the part after the type.
 	orgScope := orgID + "/"
 
+	// Only this user's tuples (engine.UserTuples), never the whole store. The
+	// user may appear on either side: as the subject of a grant, or as the
+	// object of one pointing at the account. Leaving either behind is a live
+	// grant to a dead membership.
+	tuples, err := engine.UserTuples(ctx, eng, subject)
+	if err != nil {
+		return err
+	}
 	var stale []engine.TupleKey
-	token := ""
-	for {
-		page, err := eng.ReadTuples(ctx, engine.ReadTuplesFilter{
-			PageSize:          orgFgaPurgePageSize,
-			ContinuationToken: token,
-		})
-		if err != nil {
-			return fmt.Errorf("read tuples: %w", err)
+	for _, t := range tuples {
+		other := t.Object
+		if t.Object == subject {
+			other = t.User
 		}
-		for _, t := range page.Tuples {
-			// The user may appear on either side: as the subject of a grant, or
-			// as the object of one pointing at the account. Leaving either behind
-			// is a live grant to a dead membership.
-			if t.User != subject && t.Object != subject {
-				continue
-			}
-			other := t.Object
-			if t.Object == subject {
-				other = t.User
-			}
-			if objectOrgScope(other) == orgScope {
-				stale = append(stale, t)
-			}
+		if objectOrgScope(other) == orgScope {
+			stale = append(stale, t)
 		}
-		if page.ContinuationToken == "" {
-			break
-		}
-		token = page.ContinuationToken
 	}
 	if len(stale) == 0 {
 		return nil
