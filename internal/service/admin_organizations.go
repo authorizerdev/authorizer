@@ -175,6 +175,12 @@ func (p *provider) DeleteOrganization(ctx context.Context, meta RequestMetadata,
 		return nil, nil, err
 	}
 
+	// From here on the work continues if the caller gives up waiting: the
+	// revocation below reads the whole tuple store, which can outlast a client
+	// timeout on a large store, and a cancelled scan would restart from zero
+	// on every retry.
+	ctx = context.WithoutCancel(ctx)
+
 	// Disable first: a disabled organization's SSO, SAML and SCIM stop at once,
 	// and a SCIM group write already under way undoes its grant when it
 	// re-checks the org (scim grantsLostDuringWrite). Then revoke every grant

@@ -418,9 +418,12 @@ func (p *provider) DeleteUser(ctx context.Context, meta RequestMetadata, params 
 
 	// FGA tuples live outside StorageProvider, so the storage cascade cannot
 	// reach them. Revoke them BEFORE deleting the account, and fail the delete
-	// if that fails: the account is then still there, unchanged, so retrying
-	// the delete finishes the job. Deleting first made a failed revocation
-	// permanent, since a retry found no user, and the grants outlived it.
+	// if that fails: the account then still exists, so retrying the delete
+	// finishes the job. It may already have lost some or all of its grants
+	// (the revocation runs in batches, and the storage delete below can fail
+	// after it), which is what the admin asked for. Deleting first made a
+	// failed revocation permanent, since a retry found no user, and the
+	// grants outlived it.
 	if err := p.purgeFgaTuplesForUser(ctx, user.ID); err != nil {
 		log.Error().Err(err).Msg("failed to revoke the user's FGA grants; user not deleted")
 		return nil, nil, fmt.Errorf("revoking the user's permissions failed, so the user was not deleted; retry")

@@ -179,6 +179,12 @@ type AuthorizationEngine interface {
 	// non-existent tuple may error depending on the backend.
 	DeleteTuples(ctx context.Context, tuples []TupleKey) error
 
+	// DeleteTuplesIfPresent removes the given tuples, treating one that is
+	// already absent as removed (OpenFGA's on_missing "ignore"). For
+	// revocations, where two paths may race to delete the same tuple and the
+	// one that comes second must not fail.
+	DeleteTuplesIfPresent(ctx context.Context, tuples []TupleKey) error
+
 	// ReadTuples returns a page of persisted tuples matching the filter, plus a
 	// continuation token. It is an enumeration surface — always paginate.
 	ReadTuples(ctx context.Context, filter ReadTuplesFilter) (*ReadTuplesResult, error)
@@ -228,12 +234,13 @@ type AuthorizationEngine interface {
 // keeps. A larger request is refused whole.
 const MaxTuplesPerWrite = 100
 
-// DeleteTuplesInBatches deletes tuples in calls of at most MaxTuplesPerWrite.
-// Unlike one DeleteTuples call it is not atomic: if a batch fails, the batches
+// DeleteTuplesInBatches revokes tuples in calls of at most MaxTuplesPerWrite,
+// with DeleteTuplesIfPresent: a tuple another path already deleted is not an
+// error. Unlike one call it is not atomic: if a batch fails, the batches
 // before it stay deleted. Use it only where a partial result is safe to retry,
 // such as purging every grant of a user, which re-reads what is left.
 func DeleteTuplesInBatches(ctx context.Context, eng AuthorizationEngine, tuples []TupleKey) error {
-	return inBatches(tuples, func(batch []TupleKey) error { return eng.DeleteTuples(ctx, batch) })
+	return inBatches(tuples, func(batch []TupleKey) error { return eng.DeleteTuplesIfPresent(ctx, batch) })
 }
 
 // WriteTuplesInBatches writes tuples in calls of at most MaxTuplesPerWrite,

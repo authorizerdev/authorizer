@@ -2,6 +2,7 @@ package scim
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -316,39 +317,50 @@ func (p *provider) deleteGroup(ctx context.Context, orgID, groupID string, a *wr
 	if err != nil {
 		return err
 	}
-	if p.AuthzEngine != nil {
-		// Drop every membership tuple (subjects → group) so no member resolves
-		// through the deleted group.
-		//
-		// ponytail: we do NOT hunt down role→group binding tuples
-		// (role:org/r#assignee@group:org/g#member) here — OpenFGA Read needs an
-		// object filter, so a by-subject sweep isn't a clean call. It is safe to
-		// leave them: group ids are UUIDs and never reused, so once the member
-		// tuples above are gone the dangling binding resolves to nobody. An admin
-		// removes the binding via _fga_delete_tuples if desired.
-		if members, err := p.readMemberSubjects(ctx, orgID, groupID); err == nil && len(members) > 0 {
-			tuples := make([]engine.TupleKey, 0, len(members))
-			for _, subj := range members {
-				tuples = append(tuples, engine.TupleKey{User: subj, Relation: groupMemberRelation, Object: groupObject(orgID, groupID)})
-			}
-			// Not fatal to the delete (the group row is still removed below — a
-			// stuck tuple write here does not block deprovisioning), but MUST be
-			// logged: a failure leaves membership tuples pointing at a
-			// soon-to-be-gone group, which is exactly the kind of authorization
-			// drift that needs an operator's attention rather than silent loss.
-			// In batches: a group can have more members than one OpenFGA
-			// write accepts, and a single call would then always fail.
-			if err := engine.DeleteTuplesInBatches(ctx, p.AuthzEngine, tuples); err != nil {
-				log.Warn().Err(err).Int("member_count", len(tuples)).Msg("failed to delete group membership tuples on group delete — tuples may be orphaned")
-			}
-		}
+	// Drop every membership tuple (subjects → group) so no member resolves
+	// through the deleted group: before deleting the row, failing the delete
+	// if that fails, so the IdP's retry still finds the group and finishes the
+	// job (deleting first left the members holding the group's grants, and the
+	// retry got 404). And again after deleting it, for a sync that added a
+	// member in between (see grantsLostDuringWrite); that pass is logged only.
+	//
+	// ponytail: we do NOT hunt down role→group binding tuples
+	// (role:org/r#assignee@group:org/g#member) here — OpenFGA Read needs an
+	// object filter, so a by-subject sweep isn't a clean call. It is safe to
+	// leave them: group ids are UUIDs and never reused, so once the member
+	// tuples are gone the dangling binding resolves to nobody. An admin removes
+	// the binding via _fga_delete_tuples if desired.
+	if err := p.revokeGroupMembers(ctx, orgID, groupID); err != nil {
+		log.Error().Err(err).Msg("failed to revoke the group's membership tuples; group not deleted")
+		return err
 	}
 	if err := p.StorageProvider.DeleteScimGroup(ctx, group); err != nil {
 		return err
 	}
+	if err := p.revokeGroupMembers(ctx, orgID, groupID); err != nil {
+		log.Warn().Err(err).Msg("second revocation of the deleted group's membership tuples failed; a member added during the delete may remain")
+	}
 	a.set(constants.AuditScimGroupDeletedEvent, groupID)
 	p.fireGroupEvent(ctx, constants.GroupDeletedWebhookEvent, group)
 	return nil
+}
+
+// revokeGroupMembers deletes every membership tuple of a group. A nil engine
+// is a no-op.
+func (p *provider) revokeGroupMembers(ctx context.Context, orgID, groupID string) error {
+	if p.AuthzEngine == nil {
+		return nil
+	}
+	members, err := p.readMemberSubjects(ctx, orgID, groupID)
+	if err != nil {
+		return err
+	}
+	tuples := make([]engine.TupleKey, 0, len(members))
+	for _, subj := range members {
+		tuples = append(tuples, engine.TupleKey{User: subj, Relation: groupMemberRelation, Object: groupObject(orgID, groupID)})
+	}
+	// In batches: a group can have more members than one OpenFGA write accepts.
+	return engine.DeleteTuplesInBatches(ctx, p.AuthzEngine, tuples)
 }
 
 // GroupMembers returns the direct member user ids of an org's group.
@@ -426,39 +438,54 @@ func (p *provider) syncMembers(ctx context.Context, orgID, groupID string, add, 
 	// sync, and each sync recomputes the difference from the stored tuples.
 	var recheckErr error
 	if len(writes) > 0 {
-		if err := engine.WriteTuplesInBatches(ctx, p.AuthzEngine, writes); err != nil {
-			log.Warn().Err(err).Str("group_id", groupID).Int("count", len(writes)).Msg("failed to write group membership tuples")
-			return err
-		}
+		writeErr := engine.WriteTuplesInBatches(ctx, p.AuthzEngine, writes)
+		// Re-check even when the write failed: the batches before the failing
+		// one landed. Undoing a grant that never landed is a no-op.
 		var undo []engine.TupleKey
-		undo, recheckErr = p.grantsLostDuringWrite(ctx, orgID, writes)
+		undo, recheckErr = p.grantsLostDuringWrite(ctx, orgID, groupID, writes)
+		if writeErr != nil {
+			log.Warn().Err(writeErr).Str("group_id", groupID).Int("count", len(writes)).Msg("failed to write group membership tuples")
+			if err := engine.DeleteTuplesInBatches(ctx, p.AuthzEngine, undo); err != nil {
+				log.Error().Err(err).Str("group_id", groupID).Int("count", len(undo)).Msg("failed to undo group grants of members removed during the sync; they may remain")
+				return errors.Join(writeErr, err)
+			}
+			return writeErr
+		}
 		deletes = append(deletes, undo...)
 	}
 	if len(deletes) > 0 {
 		if err := engine.DeleteTuplesInBatches(ctx, p.AuthzEngine, deletes); err != nil {
 			log.Warn().Err(err).Str("group_id", groupID).Int("count", len(deletes)).Msg("failed to delete group membership tuples")
-			return err
+			return errors.Join(err, recheckErr)
 		}
 	}
 	return recheckErr
 }
 
-// grantsLostDuringWrite re-checks, after the write, what syncMembers checked
-// before it: that the organization is enabled and each new member's
-// membership active. It returns the written grants whose holder no longer
-// passes, for the caller to delete.
+// grantsLostDuringWrite re-checks, after the write, what the sync checked
+// before it: that the group still exists in the org, the organization is
+// enabled, and each new member's membership active. It returns the written
+// grants whose holder no longer passes, for the caller to delete.
 //
 // Removals suspend first and revoke grants second (RemoveOrgMember and SCIM
 // deprovisioning deprovision the membership, DeleteOrganization disables the
-// org). So a grant written concurrently with a removal is caught by one side:
-// either this re-check runs after the suspension and sees it, or it ran
-// before, the write preceded the suspension, and the removal's revocation
+// org), or revoke both before and after deleting (DeleteUser, deleteGroup).
+// So a grant written concurrently with a removal is caught by one side:
+// either this re-check runs after the suspension or delete and sees it, or it
+// ran before, so the write preceded it and the removal's revocation after it
 // finds the grant. Checking only before the write left a grant written just
 // after the revocation in place.
 //
 // A lookup that fails cannot confirm the holder, so the grant is undone too
 // (fail closed) and the error returned, so the IdP retries the sync.
-func (p *provider) grantsLostDuringWrite(ctx context.Context, orgID string, writes []engine.TupleKey) ([]engine.TupleKey, error) {
+func (p *provider) grantsLostDuringWrite(ctx context.Context, orgID, groupID string, writes []engine.TupleKey) ([]engine.TupleKey, error) {
+	group, err := p.StorageProvider.GetScimGroupByID(ctx, groupID)
+	if err != nil || group == nil || group.OrgID != orgID {
+		if err != nil && !storage.IsNotFound(err) {
+			return writes, err
+		}
+		return writes, nil
+	}
 	org, err := p.StorageProvider.GetOrganizationByID(ctx, orgID)
 	if err != nil || !org.Enabled {
 		if err != nil && !storage.IsNotFound(err) {

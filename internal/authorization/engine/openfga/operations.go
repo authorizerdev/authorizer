@@ -288,6 +288,17 @@ func (e *engineImpl) WriteTuples(ctx context.Context, tuples []engine.TupleKey) 
 
 // DeleteTuples removes the given relationship tuples.
 func (e *engineImpl) DeleteTuples(ctx context.Context, tuples []engine.TupleKey) error {
+	return e.deleteTuples(ctx, tuples, "")
+}
+
+// DeleteTuplesIfPresent deletes tuples, treating an absent one as deleted.
+func (e *engineImpl) DeleteTuplesIfPresent(ctx context.Context, tuples []engine.TupleKey) error {
+	return e.deleteTuples(ctx, tuples, "ignore")
+}
+
+// deleteTuples deletes tuples with the given on_missing behaviour ("" is
+// OpenFGA's default: a missing tuple fails the whole request).
+func (e *engineImpl) deleteTuples(ctx context.Context, tuples []engine.TupleKey, onMissing string) error {
 	if len(tuples) == 0 {
 		return nil
 	}
@@ -303,7 +314,7 @@ func (e *engineImpl) DeleteTuples(ctx context.Context, tuples []engine.TupleKey)
 	_, err := e.srv.Write(ctx, &openfgav1.WriteRequest{
 		StoreId:              storeID,
 		AuthorizationModelId: modelID,
-		Deletes:              &openfgav1.WriteRequestDeletes{TupleKeys: keys},
+		Deletes:              &openfgav1.WriteRequestDeletes{TupleKeys: keys, OnMissing: onMissing},
 	})
 	if err != nil {
 		metrics.RecordFgaOperation(metrics.FgaOpDeleteTuples, metrics.FgaResultError)

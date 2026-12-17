@@ -23,20 +23,46 @@ type flakyDeleteEngine struct {
 	engine.AuthorizationEngine
 	failDeletes atomic.Int32
 	fullScans   atomic.Int32
+	// beforeRevoke, when set, runs once before the next delete.
+	beforeRevoke func()
+	// onFullScan, when set, runs on each read of the whole store.
+	onFullScan func()
 }
 
 func (e *flakyDeleteEngine) ReadTuples(ctx context.Context, filter engine.ReadTuplesFilter) (*engine.ReadTuplesResult, error) {
 	if filter.User == "" && filter.Object == "" {
 		e.fullScans.Add(1)
+		if e.onFullScan != nil {
+			e.onFullScan()
+		}
 	}
 	return e.AuthorizationEngine.ReadTuples(ctx, filter)
 }
 
-func (e *flakyDeleteEngine) DeleteTuples(ctx context.Context, tuples []engine.TupleKey) error {
+// beforeDelete runs the one-shot hook, then fails if a failure is pending.
+func (e *flakyDeleteEngine) beforeDelete() error {
+	if hook := e.beforeRevoke; hook != nil {
+		e.beforeRevoke = nil
+		hook()
+	}
 	if e.failDeletes.Add(-1) >= 0 {
 		return errors.New("fga datastore unavailable")
 	}
+	return nil
+}
+
+func (e *flakyDeleteEngine) DeleteTuples(ctx context.Context, tuples []engine.TupleKey) error {
+	if err := e.beforeDelete(); err != nil {
+		return err
+	}
 	return e.AuthorizationEngine.DeleteTuples(ctx, tuples)
+}
+
+func (e *flakyDeleteEngine) DeleteTuplesIfPresent(ctx context.Context, tuples []engine.TupleKey) error {
+	if err := e.beforeDelete(); err != nil {
+		return err
+	}
+	return e.AuthorizationEngine.DeleteTuplesIfPresent(ctx, tuples)
 }
 
 // removeMemberHarness boots an FGA-enabled server whose engine can be made to
