@@ -216,24 +216,23 @@ Inside a container, **`localhost` / `127.0.0.1` is the container itself**, not y
 
 Ensure the database accepts **non-localhost** connections (e.g. `listen_addresses` in Postgres, bind address in MySQL) and that your OS firewall allows the Docker subnet.
 
-**Extending the image with env-based config (e.g. Railway):** If you `FROM quay.io/authorizer/authorizer` and use a shell-form `CMD` so that env vars are expanded at runtime, you must override `ENTRYPOINT` in your Dockerfile or the binary will receive `/bin/sh` and `-c` as arguments and fail. Use:
+**Extending the image with env-based config (e.g. Railway):** Authorizer v2 takes CLI flags only, so a platform that injects env vars needs a shell to expand them when the container starts. Override `ENTRYPOINT` with a shell and pass the whole command as **one exec-form `CMD` string**. A shell-form `CMD` does not work here: Docker wraps it in a second `/bin/sh -c`, and the container starts an empty shell instead of Authorizer.
 
 ```dockerfile
-FROM quay.io/authorizer/authorizer:2.0.0-rc.1
-# v2 uses CLI arguments only. Railway (etc.) inject env vars; shell form CMD expands them at runtime.
-# Override ENTRYPOINT so CMD is run by a shell; otherwise the base ENTRYPOINT would receive /bin/sh -c "..." as args.
+FROM quay.io/authorizer/authorizer:2.5.3
 ENTRYPOINT ["/bin/sh", "-c"]
-CMD ./authorizer \
-  --database-type="$${DATABASE_TYPE:-postgres}" \
-  --database-url="$${DATABASE_URL}" \
-  --url="$${AUTHORIZER_URL}" \
-  --client-id="$${CLIENT_ID}" \
-  --client-secret="$${CLIENT_SECRET}" \
-  --admin-secret="$${ADMIN_SECRET}" \
-  ...
+CMD ["exec ./authorizer \
+  --database-type=\"${DATABASE_TYPE:-postgres}\" \
+  --database-url=\"${DATABASE_URL}\" \
+  --url=\"${AUTHORIZER_URL}\" \
+  --client-id=\"${CLIENT_ID}\" \
+  --client-secret=\"${CLIENT_SECRET}\" \
+  --admin-secret=\"${ADMIN_SECRET}\" \
+  --jwt-type=\"${JWT_TYPE:-HS256}\" \
+  --jwt-secret=\"${JWT_SECRET}\""]
 ```
 
-Use `$$` in the Dockerfile so Docker does not expand `$VAR` at build time.
+Write `${VAR}`, not `$${VAR}`: Docker does not expand variables in an exec-form `CMD`, so the shell expands them at startup. `exec` makes Authorizer the container's main process, so `docker stop` shuts it down cleanly. Add other flags the same way.
 
 ### Deploy Authorizer using binaries
 
