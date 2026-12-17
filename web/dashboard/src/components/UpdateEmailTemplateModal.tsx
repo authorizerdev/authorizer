@@ -189,7 +189,16 @@ const UpdateEmailTemplate = ({
 			[EmailTemplateInputDataFields.DESIGN]: '',
 		};
 		if (editor === EmailTemplateEditors.UNLAYER_EDITOR) {
-			emailEditorRef.current?.editor?.exportHtml(async (data) => {
+			const unlayer = emailEditorRef.current?.editor;
+			if (!unlayer) {
+				setLoading(false);
+				toast.error('The email editor is still loading, try again');
+				return;
+			}
+			// Close the drawer only once the export has answered: closing it
+			// unmounts the editor, and Unlayer then never calls back, so the
+			// template was silently never saved.
+			unlayer.exportHtml(async (data) => {
 				const { design, html } = data;
 				if (!html || !design) {
 					setLoading(false);
@@ -201,10 +210,11 @@ const UpdateEmailTemplate = ({
 					[EmailTemplateInputDataFields.DESIGN]: JSON.stringify(design),
 				};
 				await updateTemplate(params);
+				if (view === UpdateModalViews.ADD) setOpen(false);
 			});
-		} else {
-			await updateTemplate(params);
+			return;
 		}
+		await updateTemplate(params);
 		if (view === UpdateModalViews.ADD) setOpen(false);
 	};
 
