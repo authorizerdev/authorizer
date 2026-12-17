@@ -167,3 +167,31 @@ func TestAddOrgMember_RaceIsAlreadyExists(t *testing.T) {
 	requireKind(t, err, KindAlreadyExists)
 	assert.Equal(t, "user is already a member of this organization", err.Error())
 }
+
+// templateRaceStorage: the event has no template when the request checks, and
+// a concurrent create adds one before this request's write lands.
+type templateRaceStorage struct {
+	*inviteStorage
+	created bool
+}
+
+func (s *templateRaceStorage) GetEmailTemplateByEventName(_ context.Context, eventName string) (*schemas.EmailTemplate, error) {
+	if s.created {
+		return &schemas.EmailTemplate{ID: "concurrent", EventName: eventName}, nil
+	}
+	return nil, errors.New("email template not found")
+}
+
+func (s *templateRaceStorage) AddEmailTemplate(_ context.Context, t *schemas.EmailTemplate) (*schemas.EmailTemplate, error) {
+	s.created = true
+	return t, &storage.Error{Err: errors.New("UNIQUE constraint failed: authorizer_email_templates.event_name")}
+}
+
+func TestAddEmailTemplate_RaceIsAlreadyExists(t *testing.T) {
+	p := newInviteProvider(inviteConfig(), &templateRaceStorage{inviteStorage: &inviteStorage{}}, inviteToken{})
+	_, _, err := p.AddEmailTemplate(context.Background(), inviteMeta(), &model.AddEmailTemplateRequest{
+		EventName: "forgot_password", Subject: "s", Template: "t",
+	})
+	requireKind(t, err, KindAlreadyExists)
+	assert.Contains(t, err.Error(), "an email template for the forgot_password event already exists")
+}
