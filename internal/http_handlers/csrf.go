@@ -7,6 +7,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/authorizerdev/authorizer/internal/parsers"
 	"github.com/authorizerdev/authorizer/internal/validators"
 )
 
@@ -161,6 +162,19 @@ func (h *httpProvider) CSRFMiddleware() gin.HandlerFunc {
 		// replay cache — same rationale as /oauth_callback/ above.
 		if strings.HasPrefix(c.Request.URL.Path, "/oauth/saml/") &&
 			strings.HasSuffix(c.Request.URL.Path, "/acs") {
+			c.Next()
+			return
+		}
+
+		// The logout confirmation page (logout_confirm.tmpl) is a plain HTML
+		// form, so it can send neither header the check below demands, and its
+		// "Sign out" button was refused on every click. Let it through only
+		// when the Origin header (not the Referer fallback) names this server
+		// itself: browsers set Origin on every form POST, and a page on any
+		// other origin, an allow-listed one included, still cannot sign a
+		// visitor out. It runs before the allow-list check because this
+		// server's own origin need not be on --allowed-origins.
+		if c.Request.URL.Path == "/logout" && sameOrigin(c.Request.Header.Get("Origin"), parsers.GetHost(c)) {
 			c.Next()
 			return
 		}
