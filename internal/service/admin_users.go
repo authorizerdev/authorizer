@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 
@@ -415,19 +416,28 @@ func (p *provider) DeleteUser(ctx context.Context, meta RequestMetadata, params 
 		return nil, nil, err
 	}
 
+	// FGA tuples live outside StorageProvider, so the storage cascade cannot
+	// reach them. Revoke them BEFORE deleting the account, and fail the delete
+	// if that fails: the account is then still there, unchanged, so retrying
+	// the delete finishes the job. Deleting first made a failed revocation
+	// permanent, since a retry found no user, and the grants outlived it.
+	if err := p.purgeFgaTuplesForUser(ctx, user.ID); err != nil {
+		log.Error().Err(err).Msg("failed to revoke the user's FGA grants; user not deleted")
+		return nil, nil, fmt.Errorf("revoking the user's permissions failed, so the user was not deleted; retry")
+	}
+
 	err = p.StorageProvider.DeleteUser(ctx, user)
 	if err != nil {
 		log.Debug().Err(err).Msg("Failed to delete user")
 		return nil, nil, err
 	}
 
-	// FGA tuples live outside StorageProvider, so the storage cascade cannot
-	// reach them. Purge synchronously (this is security cleanup, and callers
-	// must not observe a deleted user still holding grants) but best-effort: a
-	// tuple-store failure is logged, not returned — the user row is already gone
-	// and failing here would report a delete that did happen as failed.
+	// Again, after the delete. A SCIM group write that passed its membership
+	// checks before the delete removed the user's memberships can land between
+	// the revocation above and the delete; this pass removes it. The account is
+	// gone and its grants already revoked once, so a failure is logged.
 	if err := p.purgeFgaTuplesForUser(ctx, user.ID); err != nil {
-		log.Warn().Err(err).Str("user_id", user.ID).Msg("Failed to purge FGA tuples for deleted user; grants may be orphaned")
+		log.Warn().Err(err).Msg("second revocation of the deleted user's FGA grants failed; a grant written during the delete may remain")
 	}
 
 	res := &model.Response{

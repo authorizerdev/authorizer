@@ -175,6 +175,26 @@ func (p *provider) DeleteOrganization(ctx context.Context, meta RequestMetadata,
 		return nil, nil, err
 	}
 
+	// Disable first: a disabled organization's SSO, SAML and SCIM stop at once,
+	// and a SCIM group write already under way undoes its grant when it
+	// re-checks the org (scim grantsLostDuringWrite). Then revoke every grant
+	// scoped to the org, as RemoveOrgMember does per member, and fail if that
+	// fails: the org stays, disabled, so retrying the delete finishes the job.
+	// Deleting first left every grant the org's groups held in place for good.
+	if org.Enabled {
+		org.Enabled = false
+		if _, err := p.StorageProvider.UpdateOrganization(ctx, org); err != nil {
+			log.Debug().Err(err).Msg("failed to disable the organization before deleting it")
+			p.logOrgFailure(ctx, meta, constants.AuditOrganizationDeleteFailedEvent, params.ID)
+			return nil, nil, err
+		}
+	}
+	if err := scim.PurgeOrgFgaTuples(ctx, p.AuthzEngine, p.Log, org.ID); err != nil {
+		log.Error().Err(err).Str("org_id", org.ID).Msg("revoking the organization's fga grants failed; organization disabled but not deleted")
+		p.logOrgFailure(ctx, meta, constants.AuditOrganizationDeleteFailedEvent, params.ID)
+		return nil, nil, fmt.Errorf("the organization was disabled, but revoking its permissions failed; retry to finish deleting it")
+	}
+
 	if err := p.StorageProvider.DeleteOrganization(ctx, org); err != nil {
 		log.Debug().Err(err).Msg("failed DeleteOrganization")
 		p.logOrgFailure(ctx, meta, constants.AuditOrganizationDeleteFailedEvent, params.ID)
@@ -391,6 +411,10 @@ func (p *provider) RemoveOrgMember(ctx context.Context, meta RequestMetadata, pa
 	// failure is a hard error, as in SCIM: the caller must not be told the member
 	// is gone while their grants survive. The membership row is kept, inactive,
 	// so retrying the removal finds it and finishes the job.
+	//
+	// One pass is enough: a SCIM group write racing this removal re-checks the
+	// membership after writing and undoes its grant once it sees the
+	// deprovisioning above (scim grantsLostDuringWrite).
 	if err := scim.PurgeOrgFgaTuplesForUser(ctx, p.AuthzEngine, p.Log, orgID, userID); err != nil {
 		log.Error().Err(err).Str("org_id", orgID).Str("user_id", userID).Msg("purging the member's org fga tuples failed; membership deprovisioned but kept for a retry")
 		p.logOrgMemberRemoveFailure(ctx, meta, orgID)
@@ -401,14 +425,6 @@ func (p *provider) RemoveOrgMember(ctx context.Context, meta RequestMetadata, pa
 		log.Debug().Err(err).Msg("failed DeleteOrgMembership")
 		p.logOrgMemberRemoveFailure(ctx, meta, orgID)
 		return nil, nil, err
-	}
-
-	// Again, best-effort: a SCIM group write that saw the membership still
-	// active just before it was deprovisioned can land during the purge above.
-	// The member is already gone and their grants already revoked once, so a
-	// failure here is logged, not returned.
-	if err := scim.PurgeOrgFgaTuplesForUser(ctx, p.AuthzEngine, p.Log, orgID, userID); err != nil {
-		log.Warn().Err(err).Str("org_id", orgID).Str("user_id", userID).Msg("second purge of the removed member's org fga tuples failed; a grant written during removal may remain")
 	}
 
 	p.logAdminEvent(ctx, meta, audit.Event{

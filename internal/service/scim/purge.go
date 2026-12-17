@@ -79,3 +79,49 @@ func PurgeOrgFgaTuplesForUser(ctx context.Context, eng engine.AuthorizationEngin
 	}
 	return nil
 }
+
+// PurgeOrgFgaTuples deletes every FGA tuple scoped to one organization: those
+// on its objects ("<type>:<orgID>/…") and those granted to its usersets
+// ("group:<orgID>/<id>#member" on any object, including global ones). A nil
+// engine is a no-op. DeleteOrganization calls it before deleting the org:
+// leaving them kept every member of the org's groups holding what those
+// groups were granted.
+//
+// It reads the whole store. OpenFGA's Read takes an object type only together
+// with a user, and nothing narrower than "every tuple" can find the tuples of
+// one org's id prefix. Deleting an organization is a rare super-admin action,
+// so the cost is accepted here, and here only.
+func PurgeOrgFgaTuples(ctx context.Context, eng engine.AuthorizationEngine, log *zerolog.Logger, orgID string) error {
+	orgID = strings.TrimSpace(orgID)
+	if eng == nil || orgID == "" {
+		return nil
+	}
+	orgScope := orgID + "/"
+	var stale []engine.TupleKey
+	token := ""
+	for {
+		page, err := eng.ReadTuples(ctx, engine.ReadTuplesFilter{PageSize: 100, ContinuationToken: token})
+		if err != nil {
+			return fmt.Errorf("read tuples: %w", err)
+		}
+		for _, t := range page.Tuples {
+			if objectOrgScope(t.Object) == orgScope || objectOrgScope(t.User) == orgScope {
+				stale = append(stale, t)
+			}
+		}
+		if page.ContinuationToken == "" {
+			break
+		}
+		token = page.ContinuationToken
+	}
+	if len(stale) == 0 {
+		return nil
+	}
+	if err := engine.DeleteTuplesInBatches(ctx, eng, stale); err != nil {
+		return fmt.Errorf("delete %d tuples: %w", len(stale), err)
+	}
+	if log != nil {
+		log.Debug().Str("func", "scim.PurgeOrgFgaTuples").Str("org_id", orgID).Int("deleted", len(stale)).Msg("purged the organization's fga tuples")
+	}
+	return nil
+}

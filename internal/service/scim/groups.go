@@ -7,6 +7,7 @@ import (
 
 	"github.com/authorizerdev/authorizer/internal/authorization/engine"
 	"github.com/authorizerdev/authorizer/internal/constants"
+	"github.com/authorizerdev/authorizer/internal/storage"
 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
 )
 
@@ -423,11 +424,15 @@ func (p *provider) syncMembers(ctx context.Context, orgID, groupID string, add, 
 	// In batches: one sync can add or remove more members than one OpenFGA
 	// write accepts. Not atomic, which is safe here: the IdP retries a failed
 	// sync, and each sync recomputes the difference from the stored tuples.
+	var recheckErr error
 	if len(writes) > 0 {
 		if err := engine.WriteTuplesInBatches(ctx, p.AuthzEngine, writes); err != nil {
 			log.Warn().Err(err).Str("group_id", groupID).Int("count", len(writes)).Msg("failed to write group membership tuples")
 			return err
 		}
+		var undo []engine.TupleKey
+		undo, recheckErr = p.grantsLostDuringWrite(ctx, orgID, writes)
+		deletes = append(deletes, undo...)
 	}
 	if len(deletes) > 0 {
 		if err := engine.DeleteTuplesInBatches(ctx, p.AuthzEngine, deletes); err != nil {
@@ -435,7 +440,46 @@ func (p *provider) syncMembers(ctx context.Context, orgID, groupID string, add, 
 			return err
 		}
 	}
-	return nil
+	return recheckErr
+}
+
+// grantsLostDuringWrite re-checks, after the write, what syncMembers checked
+// before it: that the organization is enabled and each new member's
+// membership active. It returns the written grants whose holder no longer
+// passes, for the caller to delete.
+//
+// Removals suspend first and revoke grants second (RemoveOrgMember and SCIM
+// deprovisioning deprovision the membership, DeleteOrganization disables the
+// org). So a grant written concurrently with a removal is caught by one side:
+// either this re-check runs after the suspension and sees it, or it ran
+// before, the write preceded the suspension, and the removal's revocation
+// finds the grant. Checking only before the write left a grant written just
+// after the revocation in place.
+//
+// A lookup that fails cannot confirm the holder, so the grant is undone too
+// (fail closed) and the error returned, so the IdP retries the sync.
+func (p *provider) grantsLostDuringWrite(ctx context.Context, orgID string, writes []engine.TupleKey) ([]engine.TupleKey, error) {
+	org, err := p.StorageProvider.GetOrganizationByID(ctx, orgID)
+	if err != nil || !org.Enabled {
+		if err != nil && !storage.IsNotFound(err) {
+			return writes, err
+		}
+		return writes, nil
+	}
+	var undo []engine.TupleKey
+	var firstErr error
+	for _, w := range writes {
+		uid := strings.TrimPrefix(w.User, "user:")
+		m, err := p.StorageProvider.GetOrgMembership(ctx, orgID, uid)
+		if err == nil && m.Active() {
+			continue
+		}
+		if err != nil && !storage.IsNotFound(err) && firstErr == nil {
+			firstErr = err
+		}
+		undo = append(undo, w)
+	}
+	return undo, firstErr
 }
 
 // replaceMembers sets a group's membership to exactly `desired` (the PUT / SCIM
