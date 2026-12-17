@@ -5,6 +5,44 @@ All notable changes to Authorizer will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.3] - 2026-12-17
+
+A security release. It fixes the findings of a white-box audit of 2.5.2 across authentication, MFA, SSO and SCIM, tokens, the gRPC and REST surface, FGA and storage. **Upgrade every deployment running 2.5.2 or earlier.** Most fixes are invisible to working integrations. A few make the server refuse requests it used to accept: read the [upgrade guide](https://docs.authorizer.dev/migration/v2.5.2-to-v2.5.3) before you deploy.
+
+### Security
+
+- Security fixes from the audit ([#985](https://github.com/authorizerdev/authorizer/pull/985)). The advisories are listed on the [security page](https://github.com/authorizerdev/authorizer/security/advisories).
+- **SSO respects required MFA.** A user with an enrolled factor, or anyone when `--enforce-mfa` is set, completes the MFA step after OIDC or SAML SSO, as after a password login.
+- **Removing access removes FGA grants.** Removing an organisation member, deleting a user, deleting an organisation and deleting a SCIM group now revoke the FGA tuples they leave behind. If revocation fails, the call returns an error and can be retried, and the member, user, organisation or group is kept. An organisation is disabled meanwhile.
+- **Email addresses are case-insensitive** at login, signup, password reset, magic link and OTP. SQL databases and MongoDB get a case-insensitive unique index on email and a unique index on phone number.
+- **Storage outages no longer log users out.** When the server cannot read its database while checking a token, it answers `503` (GraphQL `UNAVAILABLE`, gRPC `Unavailable`) instead of `401`.
+
+### Fixed
+
+- **The logout confirmation page's "Sign out" button works** ([#986](https://github.com/authorizerdev/authorizer/pull/986)). The CSRF check refused its plain form POST on every click since 2.2.1. It is now accepted when the `Origin` header is the server's own origin, and only then.
+- **Email templates built in the dashboard's Unlayer editor are saved** ([#986](https://github.com/authorizerdev/authorizer/pull/986)). "Add Template" closed the editor before it returned the HTML, so nothing was saved and no error was shown, since 2.2.1.
+- **A second email template for the same event is refused with a clear message** ([#986](https://github.com/authorizerdev/authorizer/pull/986)) instead of a masked "internal server error". Backends without a unique index used to store the duplicate.
+
+### Changed
+
+- The login UI uses `@authorizerdev/authorizer-react` 2.2.2 and `@authorizerdev/authorizer-js` 4.2.1 ([#987](https://github.com/authorizerdev/authorizer/pull/987)), which check redirect URLs before navigating to them. Upgrade your own apps to these versions too.
+
+### Upgrade notes
+
+See the [upgrade guide](https://docs.authorizer.dev/migration/v2.5.2-to-v2.5.3) for each of these and how to roll out across replicas and roll back:
+
+- Custom page templates need the CSP nonce on every inline `<script>`.
+- gRPC TLS must be fully configured, or not at all.
+- `https://` allow-list entries no longer admit `http://`.
+- Tokens of self-registered clients no longer work at the first-party API.
+- **Organisations with SSO but no verified domain:** accounts their SSO creates for addresses outside their verified domains start unverified, and a user who proves ownership of the mailbox loses that SSO link until they re-link it themselves. Verify the organisation's domains before upgrading.
+- Organisation admins and SCIM can no longer manage accounts outside their organisation.
+- gRPC login and signup share the HTTP rate limit.
+- `check_permissions` contextual tuples are restricted.
+- Webhook deliveries get new headers and body fields, and metrics labels change.
+- `SIGTERM` now shuts down gracefully, finishing in-flight emails and webhooks. 2.5.2 exited at once.
+- **Building the new email and phone indexes pauses writes to `authorizer_users` once at startup** (about 4 seconds for 2,000,000 users on PostgreSQL in our tests). If two accounts already share an address or number, the index is not built: startup logs a warning naming both, and the application still refuses new duplicates.
+
 ## [2.5.2] - 2026-12-07
 
 Fixes phone verification after a user changes their own phone number.
