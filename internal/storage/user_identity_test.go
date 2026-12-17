@@ -52,13 +52,16 @@ func uniqueLocal(prefix string) string {
 	return prefix + "-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
 }
 
+// uniquePhone returns "+1" and 12 random digits. Each byte of a random UUID
+// gives one digit, so there are always enough (keeping only the UUID's decimal
+// characters sometimes left fewer than 12, and the slice panicked).
 func uniquePhone() string {
-	return "+1" + strings.Map(func(r rune) rune {
-		if r >= '0' && r <= '9' {
-			return r
-		}
-		return -1
-	}, uuid.NewString())[:12]
+	id := uuid.New()
+	digits := make([]byte, 12)
+	for i := range digits {
+		digits[i] = '0' + id[i]%10
+	}
+	return "+1" + string(digits)
 }
 
 func newTestUser(email, phone *string) *schemas.User {
