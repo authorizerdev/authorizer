@@ -234,42 +234,11 @@ CMD ["exec ./authorizer \
 
 Write `${VAR}`, not `$${VAR}`: Docker does not expand variables in an exec-form `CMD`, so the shell expands them at startup. `exec` makes Authorizer the container's main process, so `docker stop` shuts it down cleanly. Add other flags the same way.
 
-### Deploy Authorizer using binaries
+### Run Authorizer as a binary
 
-Deploy / Try Authorizer using binaries. With each [Authorizer Release](https://github.com/authorizerdev/authorizer/releases), binaries are baked with required deployment files and bundled. You can download a specific version for the following operating systems:
+Releases publish the [Docker image](#run-with-docker), not prebuilt binaries. The bundles on the [release page](https://github.com/authorizerdev/authorizer/releases) stop at 1.4.4, which is v1: don't use them.
 
-- macOS (amd64, arm64)
-- Linux (amd64, arm64)
-
-#### Download and unzip bundle
-
-- Download the bundle for your OS/arch from the [release page](https://github.com/authorizerdev/authorizer/releases)
-
-> Note: For Windows, we recommend running Authorizer via Docker.
-
-- Unzip (Mac / Linux):
-  ```sh
-  tar -zxf authorizer-VERSION-OS-ARCH.tar.gz
-  cd authorizer-VERSION-OS-ARCH
-  ```
-
-#### Start Authorizer
-
-- Run the binary with required CLI arguments:
-  ```sh
-  ./authorizer \
-    --database-type=sqlite \
-    --database-url=test.db \
-    --url=http://localhost:8080 \
-    --jwt-type=HS256 \
-    --jwt-secret=test \
-    --encryption-key=test-encryption-key \
-    --admin-secret=admin \
-    --client-id=123456 \
-    --client-secret=secret
-  ```
-
-> **v2:** The binary is named `authorizer` (not `server`). Configuration is passed via CLI arguments; `.env` is not read. On macOS you may need: `xattr -d com.apple.quarantine authorizer`
+To run a binary, build it from source as in [Deploy Authorizer Using Source Code](#deploy-authorizer-using-source-code), including `make build-app build-dashboard`. Start it from the repository root, or copy `build/authorizer` together with the `web/` directory: the login UI, dashboard and email templates are loaded from `web/` relative to the working directory. See [Binary Deployment](https://docs.authorizer.dev/deployment/binary) for a production setup.
 
 ## Step 2: Setup Instance
 
