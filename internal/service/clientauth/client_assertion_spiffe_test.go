@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v4"
+	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -68,7 +69,7 @@ func spiffeClaims() jwt.MapClaims {
 		"aud": testExpectedAud,
 		"iat": now.Unix(),
 		"exp": now.Add(5 * time.Minute).Unix(),
-		"jti": "spiffe-jti-" + now.Format("150405.000000000"),
+		"jti": "spiffe-jti-" + uuid.NewString(),
 	}
 }
 
