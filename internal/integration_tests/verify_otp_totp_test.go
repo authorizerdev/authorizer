@@ -21,7 +21,8 @@ import (
 // now delegates to service.VerifyOTP, which calls p.AuthenticatorProvider).
 // This is the regression guard for the AuthenticatorProvider being wired into
 // the service Dependencies — without it this path nil-panics. It also confirms
-// a valid TOTP passcode and a recovery code both complete authentication.
+// a valid TOTP passcode completes authentication, and a recovery code does so
+// after the authenticator is set up again (issue #442).
 func TestVerifyOTPTOTPThroughService(t *testing.T) {
 	cfg := getTestConfig()
 	cfg.EnableMFA = true
@@ -71,7 +72,22 @@ func TestVerifyOTPTOTPThroughService(t *testing.T) {
 		assert.NotEmpty(t, res.AccessToken, "a valid TOTP passcode must mint an access token")
 	})
 
-	t.Run("valid recovery code completes auth", func(t *testing.T) {
+	// Issue #442: a recovery code means the authenticator app is likely lost,
+	// so it must not mint a token straight away. It returns a fresh secret,
+	// QR and recovery codes (the screen at /app then shows the scanner), and
+	// the login completes once a code from the new secret is confirmed.
+	requireReenrollment := func(t *testing.T, res *model.AuthResponse) {
+		t.Helper()
+		require.NotNil(t, res)
+		assert.Nil(t, res.AccessToken, "a recovery code must not mint a token before the authenticator is set up again")
+		assert.True(t, refs.BoolValue(res.ShouldShowTotpScreen))
+		assert.NotEmpty(t, refs.StringValue(res.AuthenticatorScannerImage))
+		require.NotEmpty(t, refs.StringValue(res.AuthenticatorSecret))
+		assert.NotEqual(t, authConfig.Secret, refs.StringValue(res.AuthenticatorSecret))
+		require.Len(t, res.AuthenticatorRecoveryCodes, len(authConfig.RecoveryCodes))
+	}
+
+	t.Run("valid recovery code starts a TOTP re-enrollment", func(t *testing.T) {
 		armMfaSession()
 		res, err := ts.GraphQLProvider.VerifyOTP(ctx, &model.VerifyOTPRequest{
 			Email:  &email,
@@ -79,8 +95,7 @@ func TestVerifyOTPTOTPThroughService(t *testing.T) {
 			IsTotp: refs.NewBoolRef(true),
 		})
 		require.NoError(t, err)
-		require.NotNil(t, res)
-		assert.NotEmpty(t, res.AccessToken, "a valid recovery code must mint an access token")
+		requireReenrollment(t, res)
 	})
 
 	// The screen at /app posts a recovery code into the same field as a TOTP
@@ -88,6 +103,10 @@ func TestVerifyOTPTOTPThroughService(t *testing.T) {
 	// the provider is not enough: a fresh MFA session is armed below, so the
 	// only thing that can reject the second attempt is the code already having
 	// been spent by the subtest above.
+	var (
+		reenroll       *model.AuthResponse
+		reenrollCookie string
+	)
 	t.Run("a spent recovery code is rejected on replay", func(t *testing.T) {
 		armMfaSession()
 		res, err := ts.GraphQLProvider.VerifyOTP(ctx, &model.VerifyOTPRequest{
@@ -99,16 +118,17 @@ func TestVerifyOTPTOTPThroughService(t *testing.T) {
 		assert.Nil(t, res, "no token may be minted from a spent recovery code")
 
 		// The other nine are untouched — spending one must not burn the rest,
-		// and must not leave them unusable either.
+		// and must not leave them unusable either (the re-enrollment above is
+		// still pending, so the old codes stay live).
 		armMfaSession()
-		res, err = ts.GraphQLProvider.VerifyOTP(ctx, &model.VerifyOTPRequest{
+		reenroll, err = ts.GraphQLProvider.VerifyOTP(ctx, &model.VerifyOTPRequest{
 			Email:  &email,
 			Otp:    authConfig.RecoveryCodes[1],
 			IsTotp: refs.NewBoolRef(true),
 		})
-		require.NoError(t, err)
-		require.NotNil(t, res)
-		assert.NotEmpty(t, res.AccessToken, "an unspent recovery code must still work")
+		require.NoError(t, err, "an unspent recovery code must still work")
+		requireReenrollment(t, reenroll)
+		reenrollCookie = req.Header.Get("Cookie")
 
 		// And that one is now spent too.
 		armMfaSession()
@@ -119,6 +139,44 @@ func TestVerifyOTPTOTPThroughService(t *testing.T) {
 		})
 		require.Error(t, err)
 		assert.Nil(t, res)
+	})
+
+	t.Run("a code from the new secret completes auth and replaces the old codes", func(t *testing.T) {
+		require.NotNil(t, reenroll, "depends on the subtest above")
+		// Same MFA session as the recovery code: the re-enrollment step must
+		// leave it in place for this confirmation.
+		req.Header.Set("Cookie", reenrollCookie)
+		code, err := totp.GenerateCode(refs.StringValue(reenroll.AuthenticatorSecret), time.Now())
+		require.NoError(t, err)
+		res, err := ts.GraphQLProvider.VerifyOTP(ctx, &model.VerifyOTPRequest{
+			Email:  &email,
+			Otp:    code,
+			IsTotp: refs.NewBoolRef(true),
+		})
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		assert.NotEmpty(t, res.AccessToken, "confirming the new secret must mint an access token")
+
+		// The old recovery codes went away with the old secret...
+		armMfaSession()
+		res, err = ts.GraphQLProvider.VerifyOTP(ctx, &model.VerifyOTPRequest{
+			Email:  &email,
+			Otp:    authConfig.RecoveryCodes[2],
+			IsTotp: refs.NewBoolRef(true),
+		})
+		require.Error(t, err, "an old recovery code must not work once the new secret is confirmed")
+		assert.Nil(t, res)
+
+		// ...and the new ones work.
+		armMfaSession()
+		res, err = ts.GraphQLProvider.VerifyOTP(ctx, &model.VerifyOTPRequest{
+			Email:  &email,
+			Otp:    refs.StringValue(reenroll.AuthenticatorRecoveryCodes[0]),
+			IsTotp: refs.NewBoolRef(true),
+		})
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		assert.True(t, refs.BoolValue(res.ShouldShowTotpScreen))
 	})
 
 	t.Run("invalid TOTP passcode is rejected", func(t *testing.T) {

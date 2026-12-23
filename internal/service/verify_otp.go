@@ -189,6 +189,7 @@ func (p *provider) VerifyOTP(ctx context.Context, meta RequestMetadata, params *
 			log.Debug().Err(err).Msg("Failed to validate passcode")
 			return nil, nil, errors.New("error while validating passcode")
 		}
+		usedRecoveryCode := false
 		if !verified {
 			log.Info().Msg("TOTP passcode invalid, checking if it is a recovery code")
 			// ValidateRecoveryCode returns (false, nil) for an invalid or
@@ -199,6 +200,7 @@ func (p *provider) VerifyOTP(ctx context.Context, meta RequestMetadata, params *
 				log.Debug().Err(err).Msg("Failed to validate recovery code")
 				return nil, nil, errors.New("error while validating recovery code")
 			}
+			usedRecoveryCode = verified
 		}
 		if !verified {
 			log.Debug().Msg("Failed to verify otp request: Incorrect value")
@@ -207,6 +209,29 @@ func (p *provider) VerifyOTP(ctx context.Context, meta RequestMetadata, params *
 		// Successful verification clears the failed-attempt counter for this user.
 		if cErr := p.MemoryStoreProvider.DeleteCacheByPrefix(lockKey); cErr != nil {
 			log.Debug().Err(cErr).Msg("Failed to reset totp failed-attempt counter")
+		}
+		// A recovery code means the authenticator app is likely lost (issue
+		// #442): instead of issuing tokens, hand back a fresh secret, QR and
+		// recovery codes so the user sets the app up again. Generate stages
+		// them as a pending re-enrollment, so the old secret and the remaining
+		// old codes keep working until a code from the new secret is
+		// confirmed. That confirmation is the next VerifyOTP call on this same
+		// MFA session, which is therefore left in place, and it completes the
+		// login. A user who still has the old app can enter its code instead.
+		// If the enrollment cannot be generated, the login completes as before
+		// rather than failing after the recovery code was spent.
+		if usedRecoveryCode && p.Config.EnableTOTPLogin {
+			enrollment, gErr := p.generateTOTPEnrollment(ctx, user.ID)
+			if gErr == nil {
+				return &model.AuthResponse{
+					Message:                    `Recovery code accepted, proceed to totp setup`,
+					ShouldShowTotpScreen:       refs.NewBoolRef(true),
+					AuthenticatorScannerImage:  refs.NewStringRef(enrollment.ScannerImage),
+					AuthenticatorSecret:        refs.NewStringRef(enrollment.Secret),
+					AuthenticatorRecoveryCodes: enrollment.RecoveryCodes,
+				}, side, nil
+			}
+			log.Debug().Err(gErr).Msg("Failed to start totp re-enrollment after recovery code")
 		}
 	} else {
 		// Per-user lockout for email/SMS OTP, identical in shape to the TOTP

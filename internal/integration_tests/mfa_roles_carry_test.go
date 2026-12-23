@@ -82,7 +82,10 @@ func TestMFARolesAreCarriedAcrossTheInterruption(t *testing.T) {
 
 	// loginThenVerifyTOTP runs login (expecting the TOTP challenge) and
 	// completes it with verify_otp using otp, returning the token's roles.
-	loginThenVerifyTOTP := func(t *testing.T, ts *testSetup, email, otp string, roles []string) []string {
+	// A recovery code first returns a TOTP re-enrollment (issue #442); the
+	// helper confirms it on the same MFA session, so the roles must survive
+	// that extra step, and also returns the new recovery codes.
+	loginThenVerifyTOTP := func(t *testing.T, ts *testSetup, email, otp string, roles []string) ([]string, []string) {
 		t.Helper()
 		req, ctx := createContext(ts)
 		loginRes, err := ts.GraphQLProvider.Login(ctx, &model.LoginRequest{
@@ -97,8 +100,20 @@ func TestMFARolesAreCarriedAcrossTheInterruption(t *testing.T) {
 			Email: &email, Otp: otp, IsTotp: refs.NewBoolRef(true),
 		})
 		require.NoError(t, err)
+		var newCodes []string
+		if verifyRes.AccessToken == nil && refs.BoolValue(verifyRes.ShouldShowTotpScreen) {
+			for _, c := range verifyRes.AuthenticatorRecoveryCodes {
+				newCodes = append(newCodes, refs.StringValue(c))
+			}
+			code, err := totp.GenerateCode(refs.StringValue(verifyRes.AuthenticatorSecret), time.Now())
+			require.NoError(t, err)
+			verifyRes, err = ts.GraphQLProvider.VerifyOTP(ctx, &model.VerifyOTPRequest{
+				Email: &email, Otp: code, IsTotp: refs.NewBoolRef(true),
+			})
+			require.NoError(t, err)
+		}
 		require.NotNil(t, verifyRes.AccessToken)
-		return tokenRoles(t, *verifyRes.AccessToken)
+		return tokenRoles(t, *verifyRes.AccessToken), newCodes
 	}
 
 	newTS := func(t *testing.T) *testSetup {
@@ -116,7 +131,7 @@ func TestMFARolesAreCarriedAcrossTheInterruption(t *testing.T) {
 
 		code, err := totp.GenerateCode(secret, time.Now())
 		require.NoError(t, err)
-		got := loginThenVerifyTOTP(t, ts, email, code, []string{"editor"})
+		got, _ := loginThenVerifyTOTP(t, ts, email, code, []string{"editor"})
 		assert.Equal(t, []string{"editor"}, got,
 			"the roles requested (and validated) at login must be the roles of the token minted after MFA")
 	})
@@ -142,7 +157,7 @@ func TestMFARolesAreCarriedAcrossTheInterruption(t *testing.T) {
 		require.NoError(t, err)
 		ts.Config.EnableMFA = true
 
-		got := loginThenVerifyTOTP(t, ts, email, recoveryCodes[0], nil)
+		got, _ := loginThenVerifyTOTP(t, ts, email, recoveryCodes[0], nil)
 		assert.Equal(t, baseline, got, "MFA and non-MFA logins must yield identical roles")
 		assert.Equal(t, ts.Config.DefaultRoles, got)
 	})
@@ -187,7 +202,7 @@ func TestMFARolesAreCarriedAcrossTheInterruption(t *testing.T) {
 		// A still-configured role keeps working through the same MFA path.
 		code, err := totp.GenerateCode(secret, time.Now())
 		require.NoError(t, err)
-		got := loginThenVerifyTOTP(t, ts, email, code, []string{"viewer"})
+		got, _ := loginThenVerifyTOTP(t, ts, email, code, []string{"viewer"})
 		assert.Equal(t, []string{"viewer"}, got)
 	})
 
@@ -196,9 +211,10 @@ func TestMFARolesAreCarriedAcrossTheInterruption(t *testing.T) {
 		email, _, recoveryCodes := setupTOTPUser(t, ts)
 		ts.Config.EnableMFA = true
 
-		got := loginThenVerifyTOTP(t, ts, email, recoveryCodes[0], []string{"viewer"})
+		got, newCodes := loginThenVerifyTOTP(t, ts, email, recoveryCodes[0], []string{"viewer"})
+		require.NotEmpty(t, newCodes, "a recovery code must hand back new recovery codes")
 		assert.Equal(t, []string{"viewer"}, got)
-		got = loginThenVerifyTOTP(t, ts, email, recoveryCodes[1], nil)
+		got, _ = loginThenVerifyTOTP(t, ts, email, newCodes[0], nil)
 		assert.Equal(t, ts.Config.DefaultRoles, got)
 	})
 
