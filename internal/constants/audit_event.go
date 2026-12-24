@@ -125,6 +125,11 @@ const (
 	// AuditMFALockedEvent is logged when a user locks their own account
 	// after losing access to their MFA factor(s).
 	AuditMFALockedEvent = "user.mfa_locked"
+	// AuditMFARecoveryCodeUsedEvent is logged when a TOTP recovery code is
+	// accepted at login. Metadata "reenrollment" says whether it started an
+	// authenticator re-enrollment ("started") or completed the login directly
+	// ("skipped", e.g. it was the last unused code).
+	AuditMFARecoveryCodeUsedEvent = "user.mfa_recovery_code_used"
 	// AuditProfileUpdatedEvent is logged when a user updates their profile.
 	AuditProfileUpdatedEvent = "user.profile_updated"
 	// AuditUserDeactivatedEvent is logged when a user deactivates their account.
