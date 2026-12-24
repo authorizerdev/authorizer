@@ -12,7 +12,7 @@ import (
 )
 
 // TestAuditLogRetentionFlagDefaults pins the defaults asked for in issue #539:
-// one year of audit history (PCI DSS 10.7), cleaned once a day.
+// one year of audit history (PCI DSS v4.0 10.5.1), cleaned once a day.
 func TestAuditLogRetentionFlagDefaults(t *testing.T) {
 	for name, want := range map[string]string{
 		"audit-log-retention-period": "8760h0m0s",

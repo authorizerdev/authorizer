@@ -78,7 +78,7 @@ var (
 	// Default RPS cap per IP; raised from 10 to reduce false positives on busy UIs.
 	defaultRateLimitRPS   = 30
 	defaultRateLimitBurst = 20
-	// One year of audit history (PCI DSS 10.7), cleaned once a day.
+	// One year of audit history (PCI DSS v4.0 10.5.1), cleaned once a day.
 	defaultAuditLogRetentionPeriod = 365 * 24 * time.Hour
 	defaultAuditLogCleanupInterval = 24 * time.Hour
 )
