@@ -451,7 +451,11 @@ export const auditActionCategories: Record<string, string[]> = {
 		'user.email_verified',
 		'user.phone_verified',
 	],
-	'User MFA': ['user.mfa_enabled', 'user.mfa_disabled'],
+	'User MFA': [
+		'user.mfa_enabled',
+		'user.mfa_disabled',
+		'user.mfa_recovery_code_used',
+	],
 	'User Account': [
 		'user.profile_updated',
 		'user.deactivated',

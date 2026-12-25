@@ -2,7 +2,9 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -189,6 +191,7 @@ func (p *provider) VerifyOTP(ctx context.Context, meta RequestMetadata, params *
 			log.Debug().Err(err).Msg("Failed to validate passcode")
 			return nil, nil, errors.New("error while validating passcode")
 		}
+		usedRecoveryCode := false
 		if !verified {
 			log.Info().Msg("TOTP passcode invalid, checking if it is a recovery code")
 			// ValidateRecoveryCode returns (false, nil) for an invalid or
@@ -199,6 +202,7 @@ func (p *provider) VerifyOTP(ctx context.Context, meta RequestMetadata, params *
 				log.Debug().Err(err).Msg("Failed to validate recovery code")
 				return nil, nil, errors.New("error while validating recovery code")
 			}
+			usedRecoveryCode = verified
 		}
 		if !verified {
 			log.Debug().Msg("Failed to verify otp request: Incorrect value")
@@ -207,6 +211,39 @@ func (p *provider) VerifyOTP(ctx context.Context, meta RequestMetadata, params *
 		// Successful verification clears the failed-attempt counter for this user.
 		if cErr := p.MemoryStoreProvider.DeleteCacheByPrefix(lockKey); cErr != nil {
 			log.Debug().Err(cErr).Msg("Failed to reset totp failed-attempt counter")
+		}
+		// A recovery code means the authenticator app is likely lost (issue
+		// #442): instead of issuing tokens, hand back a fresh secret, QR and
+		// recovery codes so the user sets the app up again. Generate stages
+		// them as a pending re-enrollment, so the old secret and the remaining
+		// old codes keep working until a code from the new secret is
+		// confirmed. That confirmation is the next VerifyOTP call on this same
+		// MFA session, which is therefore left in place, and it completes the
+		// login. A user who still has the old app can enter its code instead.
+		// If the enrollment cannot be generated, the login completes as before
+		// rather than failing after the recovery code was spent.
+		//
+		// The same goes when that was the user's last unused recovery code:
+		// the pending secret expires, and if setup were not finished in time
+		// nothing would be left to log in with — the old app is gone, the old
+		// codes are spent and the new ones were never confirmed.
+		if usedRecoveryCode {
+			reenrollment := "skipped"
+			if p.Config.EnableTOTPLogin && p.hasUnusedRecoveryCode(ctx, user.ID) {
+				enrollment, gErr := p.generateTOTPEnrollment(ctx, user.ID)
+				if gErr == nil {
+					p.logRecoveryCodeUsed(meta, user, "started")
+					return &model.AuthResponse{
+						Message:                    `Recovery code accepted, proceed to totp setup`,
+						ShouldShowTotpScreen:       refs.NewBoolRef(true),
+						AuthenticatorScannerImage:  refs.NewStringRef(enrollment.ScannerImage),
+						AuthenticatorSecret:        refs.NewStringRef(enrollment.Secret),
+						AuthenticatorRecoveryCodes: enrollment.RecoveryCodes,
+					}, side, nil
+				}
+				log.Debug().Err(gErr).Msg("Failed to start totp re-enrollment after recovery code")
+			}
+			p.logRecoveryCodeUsed(meta, user, reenrollment)
 		}
 	} else {
 		// Per-user lockout for email/SMS OTP, identical in shape to the TOTP
@@ -388,4 +425,43 @@ func (p *provider) VerifyOTP(ctx context.Context, meta RequestMetadata, params *
 	}
 	p.auditSSOCompletion(meta, user, ssoLogin)
 	return res, side, nil
+}
+
+// hasUnusedRecoveryCode reports whether the user's live TOTP authenticator
+// still holds a recovery code that has not been spent. A read or decode
+// failure answers false, which makes VerifyOTP complete the login instead of
+// starting a re-enrollment the user might not be able to recover from.
+func (p *provider) hasUnusedRecoveryCode(ctx context.Context, userID string) bool {
+	authenticator, err := p.StorageProvider.GetAuthenticatorDetailsByUserId(ctx, userID, constants.EnvKeyTOTPAuthenticator)
+	if err != nil || authenticator == nil {
+		return false
+	}
+	codes := map[string]bool{}
+	if err := json.Unmarshal([]byte(refs.StringValue(authenticator.RecoveryCodes)), &codes); err != nil {
+		return false
+	}
+	for _, used := range codes {
+		if !used {
+			return true
+		}
+	}
+	return false
+}
+
+// logRecoveryCodeUsed records that a TOTP recovery code was spent, and whether
+// it started a re-enrollment ("started") or completed the login directly
+// ("skipped"). A spent code whose re-enrollment is never confirmed leaves no
+// other trace.
+func (p *provider) logRecoveryCodeUsed(meta RequestMetadata, user *schemas.User, reenrollment string) {
+	p.AuditProvider.LogEvent(audit.Event{
+		Action:   constants.AuditMFARecoveryCodeUsedEvent,
+		Protocol: meta.Protocol, ActorID: user.ID,
+		ActorType:    constants.AuditActorTypeUser,
+		ActorEmail:   refs.StringValue(user.Email),
+		ResourceType: constants.AuditResourceTypeUser,
+		ResourceID:   user.ID,
+		IPAddress:    meta.IPAddress,
+		UserAgent:    meta.UserAgent,
+		Metadata:     fmt.Sprintf(`{"reenrollment":%q}`, reenrollment),
+	})
 }
