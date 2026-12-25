@@ -66,6 +66,25 @@ func newToken(storedUserID string) *schemas.SessionToken {
 	}
 }
 
+// TestMarshalSessionTokenUserKey pins which rows enter the user_key index.
+func TestMarshalSessionTokenUserKey(t *testing.T) {
+	for storedUserID, want := range map[string]string{
+		"basic_auth:u1":        "u1",
+		"a:b:u1":               "u1",
+		"u1":                   "", // found through the user_id index
+		"__authorizer_cache__": "", // must not create a second hot partition
+		"basic_auth:":          "", // DynamoDB rejects an empty index key
+	} {
+		item, err := marshalSessionToken(newToken(storedUserID))
+		require.NoError(t, err)
+		got, ok := item[sessionTokenUserKeyAttr].(*types.AttributeValueMemberS)
+		require.Equal(t, want != "", ok, storedUserID)
+		if ok {
+			require.Equal(t, want, got.Value, storedUserID)
+		}
+	}
+}
+
 func tokenExists(t *testing.T, p *provider, id string) bool {
 	t.Helper()
 	res, err := p.client.GetItem(context.Background(), &dynamodb.GetItemInput{

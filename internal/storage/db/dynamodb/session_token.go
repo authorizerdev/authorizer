@@ -53,14 +53,18 @@ func sessionTokenUserKey(userID string) string {
 	return userID[strings.LastIndex(userID, ":")+1:]
 }
 
-// marshalSessionToken marshals token and adds its user_key attribute.
+// marshalSessionToken marshals token and adds user_key if its user_id has a
+// login-method prefix. Without one, user_id is already the bare id and the
+// user_id index finds the token. Those rows include every cache entry, all
+// stored under one user_id, so indexing them again would double their write
+// cost on a single hot partition.
 func marshalSessionToken(token *schemas.SessionToken) (map[string]types.AttributeValue, error) {
 	item, err := marshalStruct(token)
 	if err != nil {
 		return nil, err
 	}
 	// DynamoDB rejects an empty string as an index key.
-	if key := sessionTokenUserKey(token.UserID); key != "" {
+	if key := sessionTokenUserKey(token.UserID); key != "" && key != token.UserID {
 		item[sessionTokenUserKeyAttr] = &types.AttributeValueMemberS{Value: key}
 	}
 	return item, nil
@@ -184,9 +188,10 @@ func (p *provider) sessionTokensByUserID(ctx context.Context, userId string) ([]
 	if err != nil {
 		return nil, err
 	}
-	// Tokens written by a version without user_key (before the upgrade, or by
-	// an old replica during a rolling deploy) are not in that index. Missing
-	// one would leave a revoked session alive, so look them up by exact user_id.
+	// Tokens stored under the bare id have no user_key. Neither do tokens
+	// written by a version without it (before the upgrade, or by an old replica
+	// during a rolling deploy). Missing one would leave a revoked session
+	// alive, so look them up by exact user_id.
 	keyless := expression.Name(sessionTokenUserKeyAttr).AttributeNotExists()
 	storedIDs := []string{userId}
 	for _, method := range keylessLoginMethods {
