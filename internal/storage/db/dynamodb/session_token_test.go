@@ -2,7 +2,11 @@ package dynamodb
 
 import (
 	"context"
+	"encoding/json"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -187,4 +191,66 @@ func TestSessionTokenTableUpgrade(t *testing.T) {
 	require.NoError(t, p.DeleteAllSessionTokensByUserID(ctx, strings.TrimPrefix(after.UserID, "google:")))
 	require.False(t, tokenExists(t, p, after.ID), "a token stored before the upgrade must be deleted after it")
 	require.Zero(t, scans.Load())
+}
+
+// TestDeleteAllSessionTokensByUserIDIndexErrors stubs the DynamoDB responses
+// that DynamoDB Local cannot be made to give: it builds an index too quickly to
+// be queried meanwhile. Only a ValidationException may fall back to a scan; any
+// other error must reach the caller, or a throttled query would turn into a
+// full table scan.
+func TestDeleteAllSessionTokensByUserIDIndexErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name, code, message string
+		fallsBack           bool
+	}{
+		{"index is being built", "ValidationException", "Cannot read from backfilling global secondary index: user_key", true},
+		{"index is missing", "ValidationException", "The table does not have the specified index: user_key", true},
+		{"throttled", "ProvisionedThroughputExceededException", "Rate exceeded", false},
+		{"access denied", "AccessDeniedException", "not authorized to perform: dynamodb:Query", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var scans int
+			var deleted []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/x-amz-json-1.0")
+				_, op, _ := strings.Cut(r.Header.Get("X-Amz-Target"), ".")
+				switch op {
+				case "Query":
+					w.WriteHeader(http.StatusBadRequest)
+					_ = json.NewEncoder(w).Encode(map[string]string{"__type": "com.amazonaws.dynamodb.v20120810#" + tc.code, "message": tc.message})
+				case "Scan":
+					scans++
+					_, _ = io.WriteString(w, `{"Items":[
+						{"id":{"S":"mine"},"user_id":{"S":"google:u1"}},
+						{"id":{"S":"mine-bare"},"user_id":{"S":"u1"}},
+						{"id":{"S":"other"},"user_id":{"S":"google:xu1"}}]}`)
+				case "DeleteItem":
+					var in struct{ Key map[string]struct{ S string } }
+					_ = json.NewDecoder(r.Body).Decode(&in)
+					deleted = append(deleted, in.Key["id"].S)
+					_, _ = io.WriteString(w, `{}`)
+				default:
+					w.WriteHeader(http.StatusNotImplemented)
+				}
+			}))
+			defer srv.Close()
+			p := &provider{client: dynamodb.New(dynamodb.Options{
+				Region:           "us-east-1",
+				BaseEndpoint:     aws.String(srv.URL),
+				Credentials:      credentials.NewStaticCredentialsProvider("key", "key", ""),
+				RetryMaxAttempts: 1,
+			})}
+
+			err := p.DeleteAllSessionTokensByUserID(context.Background(), "u1")
+			if tc.fallsBack {
+				require.NoError(t, err)
+				require.Equal(t, 1, scans)
+				require.Equal(t, []string{"mine", "mine-bare"}, deleted)
+				return
+			}
+			require.ErrorContains(t, err, tc.code)
+			require.Zero(t, scans)
+			require.Empty(t, deleted)
+		})
+	}
 }
