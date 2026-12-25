@@ -7,7 +7,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/expression"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/smithy-go"
 	"github.com/google/uuid"
@@ -177,15 +179,13 @@ func (p *provider) DeleteAllSessionTokensByUserID(ctx context.Context, userId st
 
 // sessionTokensByUserID returns every session token that may belong to userId
 // under any login method, reading only that user's items. While the user_key
-// index is missing or still being built the query is rejected with a
-// ValidationException, and it falls back to scanning the table.
+// index is missing or still being built it falls back to scanning the table.
 func (p *provider) sessionTokensByUserID(ctx context.Context, userId string) ([]map[string]types.AttributeValue, error) {
 	items, err := p.queryEq(ctx, schemas.Collections.SessionToken, sessionTokenUserKeyIndex, sessionTokenUserKeyAttr, sessionTokenUserKey(userId), nil)
-	var apiErr smithy.APIError
-	if errors.As(err, &apiErr) && apiErr.ErrorCode() == "ValidationException" {
-		return p.scanAllRaw(ctx, schemas.Collections.SessionToken, nil, nil)
-	}
 	if err != nil {
+		if p.indexUnusable(ctx, schemas.Collections.SessionToken, sessionTokenUserKeyIndex, err) {
+			return p.scanAllRaw(ctx, schemas.Collections.SessionToken, nil, nil)
+		}
 		return nil, err
 	}
 	// Tokens stored under the bare id have no user_key. Neither do tokens
@@ -205,6 +205,32 @@ func (p *provider) sessionTokensByUserID(ctx context.Context, userId string) ([]
 		items = append(items, old...)
 	}
 	return items, nil
+}
+
+// indexUnusable reports whether queryErr, returned by a query on index, is due
+// to the index being missing or not ACTIVE yet. AWS does not document the error
+// for an index that is still being built, and DynamoDB Local answers with an
+// InternalFailure, so the index status decides. The two codes used for a
+// missing index are accepted as is, which keeps the fallback working without
+// the dynamodb:DescribeTable permission.
+func (p *provider) indexUnusable(ctx context.Context, table, index string, queryErr error) bool {
+	var apiErr smithy.APIError
+	if errors.As(queryErr, &apiErr) {
+		switch apiErr.ErrorCode() {
+		case "ValidationException", "ResourceNotFoundException":
+			return true
+		}
+	}
+	desc, err := p.client.DescribeTable(ctx, &dynamodb.DescribeTableInput{TableName: aws.String(table)})
+	if err != nil {
+		return false
+	}
+	for _, idx := range desc.Table.GlobalSecondaryIndexes {
+		if aws.ToString(idx.IndexName) == index {
+			return idx.IndexStatus != types.IndexStatusActive
+		}
+	}
+	return true
 }
 
 // DeleteSessionTokensByNamespace deletes all session tokens for a namespace.

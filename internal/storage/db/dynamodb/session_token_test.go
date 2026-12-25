@@ -194,19 +194,26 @@ func TestSessionTokenTableUpgrade(t *testing.T) {
 }
 
 // TestDeleteAllSessionTokensByUserIDIndexErrors stubs the DynamoDB responses
-// that DynamoDB Local cannot be made to give: it builds an index too quickly to
-// be queried meanwhile. Only a ValidationException may fall back to a scan; any
-// other error must reach the caller, or a throttled query would turn into a
+// for an index that cannot be queried. Whatever the error code, the delete must
+// fall back to a scan while the index is missing or being built. Once it is
+// ACTIVE an error must reach the caller, or a throttled query would turn into a
 // full table scan.
 func TestDeleteAllSessionTokensByUserIDIndexErrors(t *testing.T) {
 	for _, tc := range []struct {
-		name, code, message string
-		fallsBack           bool
+		name, code string
+		// indexes is the DescribeTable answer; "" makes DescribeTable fail.
+		indexes   string
+		fallsBack bool
 	}{
-		{"index is being built", "ValidationException", "Cannot read from backfilling global secondary index: user_key", true},
-		{"index is missing", "ValidationException", "The table does not have the specified index: user_key", true},
-		{"throttled", "ProvisionedThroughputExceededException", "Rate exceeded", false},
-		{"access denied", "AccessDeniedException", "not authorized to perform: dynamodb:Query", false},
+		// What DynamoDB Local answers while it builds the index.
+		{"building, InternalFailure", "InternalFailure", `[{"IndexName":"user_key","IndexStatus":"CREATING"}]`, true},
+		{"building, unknown code", "SomeOtherException", `[{"IndexName":"user_key","IndexStatus":"CREATING"}]`, true},
+		{"missing, unknown code", "SomeOtherException", `[{"IndexName":"user_id","IndexStatus":"ACTIVE"}]`, true},
+		{"ValidationException without DescribeTable", "ValidationException", "", true},
+		{"ResourceNotFoundException without DescribeTable", "ResourceNotFoundException", "", true},
+		{"active, throttled", "ProvisionedThroughputExceededException", `[{"IndexName":"user_key","IndexStatus":"ACTIVE"}]`, false},
+		{"active, InternalFailure", "InternalFailure", `[{"IndexName":"user_key","IndexStatus":"ACTIVE"}]`, false},
+		{"access denied to both", "AccessDeniedException", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var scans int
@@ -214,10 +221,19 @@ func TestDeleteAllSessionTokensByUserIDIndexErrors(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/x-amz-json-1.0")
 				_, op, _ := strings.Cut(r.Header.Get("X-Amz-Target"), ".")
+				fail := func(code string) {
+					w.WriteHeader(http.StatusBadRequest)
+					_ = json.NewEncoder(w).Encode(map[string]string{"__type": "com.amazonaws.dynamodb.v20120810#" + code, "message": "stub"})
+				}
 				switch op {
 				case "Query":
-					w.WriteHeader(http.StatusBadRequest)
-					_ = json.NewEncoder(w).Encode(map[string]string{"__type": "com.amazonaws.dynamodb.v20120810#" + tc.code, "message": tc.message})
+					fail(tc.code)
+				case "DescribeTable":
+					if tc.indexes == "" {
+						fail("AccessDeniedException")
+						return
+					}
+					_, _ = io.WriteString(w, `{"Table":{"GlobalSecondaryIndexes":`+tc.indexes+`}}`)
 				case "Scan":
 					scans++
 					_, _ = io.WriteString(w, `{"Items":[
