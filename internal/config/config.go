@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/authorizerdev/authorizer/internal/constants"
 )
@@ -543,6 +544,13 @@ type Config struct {
 	// empty (default), back-channel logout notifications are disabled.
 	// See OIDC Back-Channel Logout 1.0 §2.5 for the protocol.
 	BackchannelLogoutURI string
+
+	// AuditLogRetentionPeriod is how long audit log entries are kept. Older
+	// entries are deleted by a background cleanup that runs at startup and
+	// then every AuditLogCleanupInterval. Zero keeps them forever.
+	AuditLogRetentionPeriod time.Duration
+	// AuditLogCleanupInterval is how often the audit log cleanup runs.
+	AuditLogCleanupInterval time.Duration
 
 	// OpenFGA / Fine-Grained Authorization engine. Authorizer embeds OpenFGA
 	// in-process — it IS the engine. By default FGA reuses the main database

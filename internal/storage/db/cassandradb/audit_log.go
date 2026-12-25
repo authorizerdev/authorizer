@@ -186,15 +186,17 @@ func (p *provider) ListAuditLogs(ctx context.Context, pagination *model.Paginati
 func (p *provider) DeleteAuditLogsBefore(ctx context.Context, before int64) error {
 	// Partition key is id only; range scans on created_at require ALLOW FILTERING.
 	// Secondary indexes support equality on created_at, not created_at < ?.
+	// Rows are deleted one by one, so both queries carry ctx: the scheduled
+	// cleanup must stop when the server shuts down, not after the last row.
 	query := fmt.Sprintf("SELECT id FROM %s WHERE created_at < ? ALLOW FILTERING", KeySpace+"."+schemas.Collections.AuditLog)
-	scanner := p.db.Query(query, before).Iter().Scanner()
+	deleteQuery := fmt.Sprintf("DELETE FROM %s WHERE id = ?", KeySpace+"."+schemas.Collections.AuditLog)
+	scanner := p.db.Query(query, before).WithContext(ctx).Iter().Scanner()
 	for scanner.Next() {
 		var id string
 		if err := scanner.Scan(&id); err != nil {
 			return err
 		}
-		deleteQuery := fmt.Sprintf("DELETE FROM %s WHERE id = ?", KeySpace+"."+schemas.Collections.AuditLog)
-		if err := p.db.Query(deleteQuery, id).Exec(); err != nil {
+		if err := p.db.Query(deleteQuery, id).WithContext(ctx).Exec(); err != nil {
 			return err
 		}
 	}

@@ -78,6 +78,9 @@ var (
 	// Default RPS cap per IP; raised from 10 to reduce false positives on busy UIs.
 	defaultRateLimitRPS   = 30
 	defaultRateLimitBurst = 20
+	// One year of audit history (PCI DSS v4.0 10.5.1), cleaned once a day.
+	defaultAuditLogRetentionPeriod = 365 * 24 * time.Hour
+	defaultAuditLogCleanupInterval = 24 * time.Hour
 )
 
 var (
@@ -273,6 +276,13 @@ func init() {
 	f.BoolVar(&rootArgs.config.RateLimitFailClosed, "rate-limit-fail-closed", false, "On rate-limit backend errors, reject with 503 instead of allowing the request")
 	f.StringSliceVar(&rootArgs.config.TrustedProxies, "trusted-proxies", nil, "Comma-separated CIDRs (or bare IPs) of trusted reverse proxies. Forwarded headers (X-Forwarded-For, X-Real-Ip) are honoured ONLY from these networks and decide the client IP used for rate limiting, the admin-secret lockout, and audit logs. List EVERY hop (CDN and load balancer both) or the client IP resolves to the outermost unlisted proxy. Empty (default) trusts no proxies and uses the connection peer address.")
 
+	// Audit log retention flags
+	f.DurationVar(&rootArgs.config.AuditLogRetentionPeriod, "audit-log-retention-period", defaultAuditLogRetentionPeriod,
+		"How long audit logs are kept; older entries are deleted by a background cleanup (e.g. 8760h = 1 year, 2160h = 90 days). "+
+			"0 keeps them forever. The default of one year covers the 12 months of audit history PCI DSS asks for")
+	f.DurationVar(&rootArgs.config.AuditLogCleanupInterval, "audit-log-cleanup-interval", defaultAuditLogCleanupInterval,
+		"How often the audit log cleanup runs. The first run is at startup")
+
 	// JWT flags
 	f.StringVar(&rootArgs.config.JWTType, "jwt-type", "", "JWT signing algorithm: HS256, HS384, HS512, RS256, RS384, RS512, ES256, ES384, ES512, or the post-quantum ML-DSA-44, ML-DSA-65, ML-DSA-87 (RFC 9964; relying parties must support it)")
 	f.StringVar(&rootArgs.config.JWTSecret, "jwt-secret", "", "Secret for the JWT")
@@ -466,6 +476,11 @@ func runRoot(c *cobra.Command, args []string) {
 	}
 
 	if err := validateRedirectURIs(&rootArgs.config); err != nil {
+		fmt.Fprintln(os.Stderr, err.Error())
+		os.Exit(1)
+	}
+
+	if err := validateAuditLogRetention(&rootArgs.config); err != nil {
 		fmt.Fprintln(os.Stderr, err.Error())
 		os.Exit(1)
 	}
@@ -889,6 +904,12 @@ func runRoot(c *cobra.Command, args []string) {
 	g.Go(func() error {
 		return svr.Run(ctx)
 	})
+	// Audit log retention (issue #539). Returns at once when disabled, and
+	// with the server otherwise, since ctx is cancelled on shutdown.
+	g.Go(func() error {
+		audit.RunRetention(ctx, &log, storageProvider, rootArgs.config.AuditLogRetentionPeriod, rootArgs.config.AuditLogCleanupInterval)
+		return nil
+	})
 
 	// Setup signal handler to allow for graceful termination. SIGTERM is how
 	// container runtimes, Kubernetes and systemd stop a process; without it
@@ -956,6 +977,20 @@ func validateAuthorizerURL(cfg *config.Config) error {
 		return fmt.Errorf("--url=%q is not a usable canonical URL: it must be an absolute http(s) URL "+
 			"with a host and no user info (e.g. https://auth.example.com). An unusable value is "+
 			"treated as unset, which silently restores header-derived URLs", cfg.AuthorizerURL)
+	}
+	return nil
+}
+
+// validateAuditLogRetention refuses audit log retention settings that cannot
+// mean what the operator asked for. A negative period would be read as "keep
+// forever" by the cleanup, the opposite of a typo like -720h meant as 720h,
+// and a non-positive interval with retention on would never run the cleanup.
+func validateAuditLogRetention(cfg *config.Config) error {
+	if cfg.AuditLogRetentionPeriod < 0 {
+		return fmt.Errorf("--audit-log-retention-period=%s must not be negative (0 keeps audit logs forever)", cfg.AuditLogRetentionPeriod)
+	}
+	if cfg.AuditLogRetentionPeriod > 0 && cfg.AuditLogCleanupInterval <= 0 {
+		return fmt.Errorf("--audit-log-cleanup-interval=%s must be positive while --audit-log-retention-period is set", cfg.AuditLogCleanupInterval)
 	}
 	return nil
 }
