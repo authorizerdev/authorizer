@@ -17,7 +17,12 @@ func (p *provider) putItem(ctx context.Context, table string, v interface{}) err
 	if err != nil {
 		return err
 	}
-	_, err = p.client.PutItem(ctx, &dynamodb.PutItemInput{
+	return p.putRawItem(ctx, table, item)
+}
+
+// putRawItem is putItem for an already marshalled item.
+func (p *provider) putRawItem(ctx context.Context, table string, item map[string]types.AttributeValue) error {
+	_, err := p.client.PutItem(ctx, &dynamodb.PutItemInput{
 		TableName: aws.String(table),
 		Item:      item,
 	})
@@ -33,7 +38,12 @@ func (p *provider) putItemIfAbsent(ctx context.Context, table, hashKey string, v
 	if err != nil {
 		return err
 	}
-	_, err = p.client.PutItem(ctx, &dynamodb.PutItemInput{
+	return p.putRawItemIfAbsent(ctx, table, hashKey, item)
+}
+
+// putRawItemIfAbsent is putItemIfAbsent for an already marshalled item.
+func (p *provider) putRawItemIfAbsent(ctx context.Context, table, hashKey string, item map[string]types.AttributeValue) error {
+	_, err := p.client.PutItem(ctx, &dynamodb.PutItemInput{
 		TableName:           aws.String(table),
 		Item:                item,
 		ConditionExpression: aws.String(fmt.Sprintf("attribute_not_exists(%s)", hashKey)),
