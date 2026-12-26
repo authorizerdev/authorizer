@@ -18,12 +18,14 @@ const parseCSV = (file: File, delimiter: string): Promise<DataTypes[]> => {
 		reader.onload = (e: ProgressEvent<FileReader>) => {
 			const lines = (e.target?.result as string).split('\n');
 			let result = lines.map((line: string) => line.split(delimiter));
-			const flattened = _flatten(result);
+			const flattened = _flatten(result)
+				.map((email) => email.trim())
+				.filter(Boolean);
 			resolve(
 				flattened.map((email: string) => {
 					return {
-						value: email.trim(),
-						isInvalid: !validateEmail(email.trim()),
+						value: email,
+						isInvalid: !validateEmail(email),
 					};
 				}),
 			);
