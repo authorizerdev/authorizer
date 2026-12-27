@@ -43,6 +43,10 @@ func (p *provider) ListAuditLogs(ctx context.Context, pagination *model.Paginati
 		filterQuery += " FILTER d.action == @action"
 		bindVariables["action"] = action
 	}
+	if actorType, ok := filter["actor_type"]; ok && actorType != "" {
+		filterQuery += " FILTER d.actor_type == @actor_type"
+		bindVariables["actor_type"] = actorType
+	}
 	if resourceType, ok := filter["resource_type"]; ok && resourceType != "" {
 		filterQuery += " FILTER d.resource_type == @resource_type"
 		bindVariables["resource_type"] = resourceType

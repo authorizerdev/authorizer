@@ -26,7 +26,7 @@ func (p *provider) AddAuditLog(ctx context.Context, auditLog *schemas.AuditLog) 
 // auditEqualityFilters are the filter keys matched by equality. Only these
 // keys (and the two timestamps below) are read from the caller's filter map,
 // each bound as a variable; any other key is ignored, as on every backend.
-var auditEqualityFilters = []string{"actor_id", "action", "resource_type", "resource_id"}
+var auditEqualityFilters = []string{"actor_id", "actor_type", "action", "resource_type", "resource_id"}
 
 // ListAuditLogs to list audit logs, newest first, filtered by the allow-listed keys
 func (p *provider) ListAuditLogs(ctx context.Context, pagination *model.Pagination, filter map[string]interface{}) ([]*schemas.AuditLog, *model.Pagination, error) {

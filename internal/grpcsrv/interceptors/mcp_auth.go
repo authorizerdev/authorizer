@@ -56,12 +56,14 @@ func MCPTokenResolver(tp token.Provider, resource string) TokenResolver {
 		}
 		loginMethod, _ := claims["login_method"].(string)
 		nonce, _ := claims["nonce"].(string)
+		tokenID, _ := claims["jti"].(string)
 		return &token.SessionOrAccessTokenData{
 			UserID:      userID,
 			LoginMethod: loginMethod,
 			Nonce:       nonce,
 			ActorID:     token.ImmediateActor(claims),
 			Scope:       token.ClaimScopes(claims),
+			TokenID:     tokenID,
 		}, nil
 	}
 }

@@ -344,6 +344,7 @@ func (h *AdminHandler) AuditLogs(ctx context.Context, req *authorizerv1.AuditLog
 		Pagination:    modelPaginationRequest(req.GetPagination()),
 		Action:        req.Action,
 		ActorID:       req.ActorId,
+		ActorType:     req.ActorType,
 		ResourceType:  req.ResourceType,
 		ResourceID:    req.ResourceId,
 		FromTimestamp: req.FromTimestamp,

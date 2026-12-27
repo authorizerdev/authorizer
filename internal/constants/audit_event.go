@@ -21,7 +21,7 @@ const (
 	// with no signal anything unusual had happened.
 	//
 	// ActorID carries the AGENT's client_id; the delegating user is recorded in
-	// the event Metadata under "delegated_user_id" so both halves of "who did
+	// the event Metadata under "on_behalf_of" so both halves of "who did
 	// this, and for whom" survive.
 	AuditActorTypeAgent = "agent"
 	// AuditActorTypeServiceAccount identifies a machine/workload service account
@@ -402,4 +402,15 @@ const (
 	AuditScimGroupDeletedEvent = "scim.group_deleted"
 	// AuditScimGroupDeleteFailedEvent is logged when a SCIM group delete fails.
 	AuditScimGroupDeleteFailedEvent = "scim.group_delete_failed"
+)
+
+// Agent events record API calls made with an RFC 8693 delegated token, on every
+// transport. ActorID is the agent, ResourceID the user it acted for.
+const (
+	// AuditAgentActionEvent is logged when an agent's call passed the scope
+	// gate. The metadata outcome says whether it then succeeded.
+	AuditAgentActionEvent = "agent.action"
+	// AuditAgentActionDeniedEvent is logged when the scope gate refused the
+	// call.
+	AuditAgentActionDeniedEvent = "agent.action_denied"
 )

@@ -77,7 +77,7 @@ func TestAuth_PublicMethodPassesThrough(t *testing.T) {
 	// here used to pin the opposite, which is the bypass GHSA-25j3-4jg3-w352
 	// describes.
 	stub := &stubTokenProvider{tokenErr: status.Error(codes.Unauthenticated, "no credential")}
-	mw := Auth(stub, nil, nil)
+	mw := Auth(stub, nil, nil, AgentRecorder{})
 
 	called := false
 	_, err := mw(context.Background(), &authorizerv1.MetaRequest{}, info(authorizerv1.AuthorizerService_Meta_FullMethodName), func(ctx context.Context, _ any) (any, error) {
@@ -105,7 +105,7 @@ func TestAuth_PublicMethodEnforcesDelegatedScope(t *testing.T) {
 			ActorID: "agent-1",
 			Scope:   []string{"email"},
 		}}
-		mw := Auth(stub, nil, nil)
+		mw := Auth(stub, nil, nil, AgentRecorder{})
 
 		called := false
 		_, err := mw(context.Background(), &authorizerv1.MetaRequest{}, info(authorizerv1.AuthorizerService_Meta_FullMethodName), func(_ context.Context, _ any) (any, error) {
@@ -124,7 +124,7 @@ func TestAuth_PublicMethodEnforcesDelegatedScope(t *testing.T) {
 			ActorID: "agent-1",
 			Scope:   []string{"openid"},
 		}}
-		mw := Auth(stub, nil, nil)
+		mw := Auth(stub, nil, nil, AgentRecorder{})
 
 		called := false
 		_, err := mw(context.Background(), &authorizerv1.MetaRequest{}, info(authorizerv1.AuthorizerService_Meta_FullMethodName), func(ctx context.Context, _ any) (any, error) {
@@ -144,7 +144,7 @@ func TestAuth_PublicMethodEnforcesDelegatedScope(t *testing.T) {
 			UserID: "user-1",
 			Scope:  []string{"email"}, // no openid, and no ActorID
 		}}
-		mw := Auth(stub, nil, nil)
+		mw := Auth(stub, nil, nil, AgentRecorder{})
 
 		called := false
 		_, err := mw(context.Background(), &authorizerv1.MetaRequest{}, info(authorizerv1.AuthorizerService_Meta_FullMethodName), func(_ context.Context, _ any) (any, error) {
@@ -160,7 +160,7 @@ func TestAuth_PublicMethodEnforcesDelegatedScope(t *testing.T) {
 func TestAuth_AdminMethodRequiresSuperAdmin(t *testing.T) {
 	t.Run("rejects missing admin auth", func(t *testing.T) {
 		stub := &stubTokenProvider{superAdmin: false}
-		mw := Auth(stub, nil, nil)
+		mw := Auth(stub, nil, nil, AgentRecorder{})
 		called := false
 		_, err := mw(context.Background(), &authorizerv1.AdminMetaRequest{}, info(authorizerv1.AuthorizerAdminService_AdminMeta_FullMethodName), func(_ context.Context, _ any) (any, error) {
 			called = true
@@ -179,7 +179,7 @@ func TestAuth_AdminMethodRequiresSuperAdmin(t *testing.T) {
 
 	t.Run("attaches admin principal when authorized", func(t *testing.T) {
 		stub := &stubTokenProvider{superAdmin: true}
-		mw := Auth(stub, nil, nil)
+		mw := Auth(stub, nil, nil, AgentRecorder{})
 		called := false
 		_, err := mw(context.Background(), &authorizerv1.AdminMetaRequest{}, info(authorizerv1.AuthorizerAdminService_AdminMeta_FullMethodName), func(ctx context.Context, _ any) (any, error) {
 			called = true
@@ -220,7 +220,7 @@ func TestAuth_AdminMethodAllowsAuthenticatedNonSuperAdmin(t *testing.T) {
 			Nonce:       "nonce-1",
 		},
 	}
-	mw := Auth(stub, nil, nil)
+	mw := Auth(stub, nil, nil, AgentRecorder{})
 	called := false
 	_, err := mw(context.Background(), &authorizerv1.OrgMembersRequest{}, info(authorizerv1.AuthorizerAdminService_OrgMembers_FullMethodName), func(ctx context.Context, _ any) (any, error) {
 		called = true
@@ -251,7 +251,7 @@ func TestAuth_AdminMethodRejectsBadCredential(t *testing.T) {
 		"blank principal": {tokenData: &token.SessionOrAccessTokenData{LoginMethod: "basic_auth"}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			mw := Auth(stub, nil, nil)
+			mw := Auth(stub, nil, nil, AgentRecorder{})
 			called := false
 			_, err := mw(context.Background(), &authorizerv1.OrgMembersRequest{}, info(authorizerv1.AuthorizerAdminService_OrgMembers_FullMethodName), func(_ context.Context, _ any) (any, error) {
 				called = true
@@ -267,7 +267,7 @@ func TestAuth_AdminMethodRejectsBadCredential(t *testing.T) {
 func TestAuth_PrivatePublicServiceMethodRequiresUser(t *testing.T) {
 	t.Run("rejects unauthenticated user", func(t *testing.T) {
 		stub := &stubTokenProvider{tokenErr: status.Error(codes.Unauthenticated, "bad token")}
-		mw := Auth(stub, nil, nil)
+		mw := Auth(stub, nil, nil, AgentRecorder{})
 		called := false
 		_, err := mw(context.Background(), &authorizerv1.ProfileRequest{}, info(authorizerv1.AuthorizerService_Profile_FullMethodName), func(_ context.Context, _ any) (any, error) {
 			called = true
@@ -288,7 +288,7 @@ func TestAuth_PrivatePublicServiceMethodRequiresUser(t *testing.T) {
 				Nonce:       "nonce-1",
 			},
 		}
-		mw := Auth(stub, nil, nil)
+		mw := Auth(stub, nil, nil, AgentRecorder{})
 		called := false
 		_, err := mw(context.Background(), &authorizerv1.ProfileRequest{}, info(authorizerv1.AuthorizerService_Profile_FullMethodName), func(ctx context.Context, _ any) (any, error) {
 			called = true
@@ -310,7 +310,7 @@ func TestAuth_PrivatePublicServiceMethodRequiresUser(t *testing.T) {
 
 func TestAuth_InfrastructureServiceSkipsAuth(t *testing.T) {
 	stub := &stubTokenProvider{}
-	mw := Auth(stub, nil, nil)
+	mw := Auth(stub, nil, nil, AgentRecorder{})
 	called := false
 	_, err := mw(context.Background(), nil, &grpc.UnaryServerInfo{FullMethod: "/grpc.health.v1.Health/Check"}, func(_ context.Context, _ any) (any, error) {
 		called = true
@@ -326,7 +326,7 @@ func TestAuth_SessionRequiresCookieRejectsBearer(t *testing.T) {
 	stub := &stubTokenProvider{
 		tokenData: &token.SessionOrAccessTokenData{UserID: "user-1"},
 	}
-	mw := Auth(stub, nil, nil)
+	mw := Auth(stub, nil, nil, AgentRecorder{})
 	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs(
 		"authorization", "Bearer access-token",
 	))
@@ -350,7 +350,7 @@ func TestAuth_SessionAcceptsCookie(t *testing.T) {
 			Nonce:       "nonce-1",
 		},
 	}
-	mw := Auth(stub, nil, nil)
+	mw := Auth(stub, nil, nil, AgentRecorder{})
 	cookieName := constants.AppCookieName + "_session"
 	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs(
 		"cookie", cookieName+"=sess-token",
@@ -371,7 +371,7 @@ func TestAuth_SessionAcceptsCookie(t *testing.T) {
 
 func TestAuth_LogoutRequiresAuth(t *testing.T) {
 	stub := &stubTokenProvider{tokenErr: status.Error(codes.Unauthenticated, "bad token")}
-	mw := Auth(stub, nil, nil)
+	mw := Auth(stub, nil, nil, AgentRecorder{})
 	called := false
 	_, err := mw(context.Background(), &authorizerv1.LogoutRequest{}, info(authorizerv1.AuthorizerService_Logout_FullMethodName), func(_ context.Context, _ any) (any, error) {
 		called = true
@@ -387,7 +387,7 @@ func TestAuth_LogoutRequiresAuth(t *testing.T) {
 // it. Regression guard that scoping the `public` bypass did not lock admins out.
 func TestAuth_AdminLoginRemainsPublic(t *testing.T) {
 	stub := &stubTokenProvider{superAdmin: false}
-	mw := Auth(stub, nil, nil)
+	mw := Auth(stub, nil, nil, AgentRecorder{})
 	called := false
 	_, err := mw(context.Background(), &authorizerv1.AdminLoginRequest{}, info(authorizerv1.AuthorizerAdminService_AdminLogin_FullMethodName), func(ctx context.Context, _ any) (any, error) {
 		called = true
@@ -434,7 +434,7 @@ func TestShouldRejectUnlistedService(t *testing.T) {
 // TestAuth_NilTokenProviderFailsClosed asserts the interceptor fails closed when
 // no TokenProvider is wired (e.g. during early startup).
 func TestAuth_NilTokenProviderFailsClosed(t *testing.T) {
-	mw := Auth(nil, nil, nil)
+	mw := Auth(nil, nil, nil, AgentRecorder{})
 	called := false
 	_, err := mw(context.Background(), &authorizerv1.ProfileRequest{}, info(authorizerv1.AuthorizerService_Profile_FullMethodName), func(_ context.Context, _ any) (any, error) {
 		called = true
@@ -453,7 +453,7 @@ func TestAuth_SessionOnlyAcceptsPublicService(t *testing.T) {
 	stub := &stubTokenProvider{
 		sessionData: &token.SessionData{Subject: "user-1", LoginMethod: "basic_auth", Nonce: "n"},
 	}
-	mw := Auth(stub, nil, nil)
+	mw := Auth(stub, nil, nil, AgentRecorder{})
 	cookieName := constants.AppCookieName + "_session"
 	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("cookie", cookieName+"=tok"))
 	_, err := mw(ctx, &authorizerv1.SessionRequest{}, info(authorizerv1.AuthorizerService_Session_FullMethodName), func(ctx context.Context, _ any) (any, error) {
@@ -503,7 +503,7 @@ func TestAuth_TokenResolverOverrideAppliesToBothSites(t *testing.T) {
 			mw := Auth(stub, nil, func(_ *gin.Context) (*token.SessionOrAccessTokenData, error) {
 				resolverCalls++
 				return &token.SessionOrAccessTokenData{UserID: "override-user"}, nil
-			})
+			}, AgentRecorder{})
 
 			var seen string
 			_, err := mw(context.Background(), nil, info(tc.method), func(ctx context.Context, _ any) (any, error) {
@@ -526,7 +526,7 @@ func TestAuth_TokenResolverOverrideAppliesToBothSites(t *testing.T) {
 			stub := &stubTokenProvider{tokenData: &token.SessionOrAccessTokenData{UserID: "default-user"}}
 			mw := Auth(stub, nil, func(_ *gin.Context) (*token.SessionOrAccessTokenData, error) {
 				return nil, status.Error(codes.Unauthenticated, "wrong audience")
-			})
+			}, AgentRecorder{})
 
 			called := false
 			_, err := mw(context.Background(), nil, info(tc.method), func(context.Context, any) (any, error) {
@@ -561,7 +561,7 @@ func TestAuth_SoleAuthorityRefusesTheAdminService(t *testing.T) {
 	mw := Auth(stub, nil, func(_ *gin.Context) (*token.SessionOrAccessTokenData, error) {
 		resolverCalls++
 		return &token.SessionOrAccessTokenData{UserID: "mcp-user"}, nil
-	})
+	}, AgentRecorder{})
 
 	called := false
 	_, err := mw(context.Background(), nil, info(authorizerv1.AuthorizerAdminService_OrgMembers_FullMethodName),
@@ -578,7 +578,7 @@ func TestAuth_SoleAuthorityRefusesTheAdminService(t *testing.T) {
 // refusal above must not touch the TCP-listening server every deployment runs.
 func TestAuth_DefaultServerStillServesTheAdminService(t *testing.T) {
 	stub := &stubTokenProvider{superAdmin: true}
-	mw := Auth(stub, nil, nil)
+	mw := Auth(stub, nil, nil, AgentRecorder{})
 
 	called := false
 	_, err := mw(context.Background(), nil, info(authorizerv1.AuthorizerAdminService_OrgMembers_FullMethodName),

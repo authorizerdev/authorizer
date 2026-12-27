@@ -29,6 +29,7 @@ func newAdminRESTServer(t *testing.T, ts *testSetup) string {
 		Config:          ts.Config,
 		ServiceProvider: ts.ServiceProvider,
 		TokenProvider:   ts.TokenProvider,
+		AuditProvider:   ts.AuditProvider,
 	})
 	require.NoError(t, err)
 

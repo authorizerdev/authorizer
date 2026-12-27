@@ -283,6 +283,10 @@ func init() {
 	f.DurationVar(&rootArgs.config.AuditLogCleanupInterval, "audit-log-cleanup-interval", defaultAuditLogCleanupInterval,
 		"How often the audit log cleanup runs. The first run is at startup")
 
+	f.BoolVar(&rootArgs.config.AuditAgentReads, "audit-agent-reads", true,
+		"Write an audit log entry for successful read-only calls by agents (delegated tokens), such as permission checks. "+
+			"Refused, failed and mutating calls and denied permission checks are always written")
+
 	// JWT flags
 	f.StringVar(&rootArgs.config.JWTType, "jwt-type", "", "JWT signing algorithm: HS256, HS384, HS512, RS256, RS384, RS512, ES256, ES384, ES512, or the post-quantum ML-DSA-44, ML-DSA-65, ML-DSA-87 (RFC 9964; relying parties must support it)")
 	f.StringVar(&rootArgs.config.JWTSecret, "jwt-secret", "", "Secret for the JWT")
@@ -819,6 +823,7 @@ func runRoot(c *cobra.Command, args []string) {
 		Config:          &rootArgs.config,
 		ServiceProvider: serviceProvider,
 		TokenProvider:   tokenProvider,
+		AuditProvider:   auditProvider,
 		// Same provider as the HTTP middleware: one per-IP budget across the
 		// HTTP listener and the gRPC listener's unauthenticated (`public`)
 		// methods; authenticated gRPC methods are not limited. (The MCP server
@@ -852,6 +857,7 @@ func runRoot(c *cobra.Command, args []string) {
 			Config:          &rootArgs.config,
 			ServiceProvider: serviceProvider,
 			TokenProvider:   tokenProvider,
+			AuditProvider:   auditProvider,
 			TokenResolver:   interceptors.MCPTokenResolver(tokenProvider, mcpResource),
 		})
 		if mErr != nil {

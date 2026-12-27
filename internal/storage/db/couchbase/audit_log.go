@@ -57,6 +57,10 @@ func (p *provider) ListAuditLogs(ctx context.Context, pagination *model.Paginati
 		clauses = append(clauses, "actor_id=$actorID")
 		params["actorID"] = actorID
 	}
+	if actorType, ok := filter["actor_type"]; ok && actorType != "" {
+		clauses = append(clauses, "actor_type=$actorType")
+		params["actorType"] = actorType
+	}
 	if resourceType, ok := filter["resource_type"]; ok && resourceType != "" {
 		clauses = append(clauses, "resource_type=$resourceType")
 		params["resourceType"] = resourceType

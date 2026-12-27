@@ -1768,6 +1768,31 @@ func testAuditLogOperations(t *testing.T, ctx context.Context, provider Provider
 		assert.Equal(t, resourceType, logs[0].ResourceType)
 	})
 
+	t.Run("filter by actor_type", func(t *testing.T) {
+		actorType := "provider_test_at_" + uuid.New().String()[:8]
+		for _, at := range []string{actorType, constants.AuditActorTypeUser} {
+			require.NoError(t, provider.AddAuditLog(ctx, &schemas.AuditLog{
+				ActorID:      uuid.New().String(),
+				ActorType:    at,
+				Action:       constants.AuditAgentActionEvent,
+				ResourceType: constants.AuditResourceTypeUser,
+				ResourceID:   uuid.New().String(),
+			}))
+		}
+
+		// Alone, and combined with an indexed filter.
+		for _, filter := range []map[string]interface{}{
+			{"actor_type": actorType},
+			{"actor_type": actorType, "action": constants.AuditAgentActionEvent},
+		} {
+			logs, pag, err := provider.ListAuditLogs(ctx, &model.Pagination{Limit: 10, Offset: 0}, filter)
+			require.NoError(t, err)
+			require.Len(t, logs, 1)
+			assert.Equal(t, actorType, logs[0].ActorType)
+			assert.Equal(t, int64(1), pag.Total)
+		}
+	})
+
 	t.Run("filter by action and actor_id and resource_id", func(t *testing.T) {
 		// Several indexed equalities at once. Cassandra/Scylla cannot serve
 		// more than one secondary index in a single query, so this is the case

@@ -100,12 +100,15 @@ var table = []operation{
 var (
 	byGraphQL = map[string]string{}
 	byGRPC    = map[string]string{}
+	// nameByGRPC maps a gRPC method to its GraphQL field name.
+	nameByGRPC = map[string]string{}
 )
 
 func init() {
 	for _, op := range table {
 		byGraphQL[op.graphQL] = op.scope
 		byGRPC[op.grpc] = op.scope
+		nameByGRPC[op.grpc] = op.graphQL
 	}
 }
 
@@ -128,6 +131,25 @@ func RequiredForGRPC(fullMethod string) (string, bool) {
 	}
 	s, ok := byGRPC[fullMethod]
 	return s, ok
+}
+
+// OperationName names a gRPC method for logs and audit records: the GraphQL
+// field name when the operation is in the table, so one operation has one name on
+// every transport, and the bare method name otherwise.
+func OperationName(fullMethod string) string {
+	if i := strings.LastIndex(fullMethod, "/"); i >= 0 {
+		fullMethod = fullMethod[i+1:]
+	}
+	if name, ok := nameByGRPC[fullMethod]; ok {
+		return name
+	}
+	return fullMethod
+}
+
+// ReadOnly reports whether an operation requiring this scope only reads.
+// ScopeOpenID is reserved for those; see its comment.
+func ReadOnly(required string) bool {
+	return required == ScopeOpenID
 }
 
 // Satisfied reports whether a token's scope claim contains the required scope.

@@ -31,7 +31,11 @@ import {
 } from '../components/ui/table';
 import { AuditLogsQuery } from '../graphql/queries';
 import type { AuditLogsResponse, AuditLog, PaginationInfo } from '../types';
-import { auditActionCategories, auditResourceTypes } from '../constants';
+import {
+	auditActionCategories,
+	auditActorTypes,
+	auditResourceTypes,
+} from '../constants';
 import { toast } from 'sonner';
 
 const PAGE_SIZE = 20;
@@ -51,6 +55,7 @@ const AuditLogs = () => {
 
 	const [actionFilter, setActionFilter] = useState('');
 	const [resourceTypeFilter, setResourceTypeFilter] = useState('');
+	const [actorTypeFilter, setActorTypeFilter] = useState('');
 	const [fromDate, setFromDate] = useState('');
 	const [toDate, setToDate] = useState('');
 
@@ -67,6 +72,7 @@ const AuditLogs = () => {
 
 				if (actionFilter) params.action = actionFilter;
 				if (resourceTypeFilter) params.resource_type = resourceTypeFilter;
+				if (actorTypeFilter) params.actor_type = actorTypeFilter;
 				if (fromDate) params.from_timestamp = dayjs(fromDate).unix();
 				if (toDate) params.to_timestamp = dayjs(toDate).endOf('day').unix();
 
@@ -88,7 +94,14 @@ const AuditLogs = () => {
 				setLoading(false);
 			}
 		},
-		[client, actionFilter, resourceTypeFilter, fromDate, toDate],
+		[
+			client,
+			actionFilter,
+			resourceTypeFilter,
+			actorTypeFilter,
+			fromDate,
+			toDate,
+		],
 	);
 
 	useEffect(() => {
@@ -100,12 +113,13 @@ const AuditLogs = () => {
 	const handleClearFilters = () => {
 		setActionFilter('');
 		setResourceTypeFilter('');
+		setActorTypeFilter('');
 		setFromDate('');
 		setToDate('');
 	};
 
 	const hasActiveFilters =
-		actionFilter || resourceTypeFilter || fromDate || toDate;
+		actionFilter || resourceTypeFilter || actorTypeFilter || fromDate || toDate;
 
 	const getActionBadgeVariant = (
 		action: string,
@@ -162,7 +176,7 @@ const AuditLogs = () => {
 					</div>
 				</CardHeader>
 				<CardContent>
-					<div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+					<div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
 						<div>
 							<label className="mb-1 block text-xs font-medium text-gray-500">
 								Action
@@ -199,7 +213,25 @@ const AuditLogs = () => {
 								<option value="">All</option>
 								{auditResourceTypes.map((type) => (
 									<option key={type} value={type}>
-										{type.replace('_', ' ')}
+										{type.replace(/_/g, ' ')}
+									</option>
+								))}
+							</select>
+						</div>
+
+						<div>
+							<label className="mb-1 block text-xs font-medium text-gray-500">
+								Actor
+							</label>
+							<select
+								value={actorTypeFilter}
+								onChange={(e) => setActorTypeFilter(e.target.value)}
+								className="flex h-9 w-full rounded-md border border-gray-100 bg-white px-3 py-1 text-sm transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue-500"
+							>
+								<option value="">All</option>
+								{auditActorTypes.map((type) => (
+									<option key={type} value={type}>
+										{type.replace(/_/g, ' ')}
 									</option>
 								))}
 							</select>

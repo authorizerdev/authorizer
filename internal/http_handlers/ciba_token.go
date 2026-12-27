@@ -168,6 +168,8 @@ func (h *httpProvider) handleCIBAGrant(gc *gin.Context, client *schemas.Client, 
 		"grant_type": constants.GrantTypeCIBA,
 		"request":    reqHash,
 		"resource":   req.Resource,
+		"scope":      strings.Join(req.Scopes, " "),
+		"token_id":   accessToken.ID,
 	})
 	h.AuditProvider.LogEvent(audit.Event{
 		Action:       constants.AuditCIBATokenIssuedEvent,

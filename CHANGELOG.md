@@ -5,6 +5,22 @@ All notable changes to Authorizer will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Every API call an agent makes is recorded.** A call with a delegated token (RFC 8693) over GraphQL, gRPC, REST or MCP now writes an audit entry, a log line and a metric. Before, permission checks, MCP tool calls and refused calls left no audit entry.
+  - `agent.action` records a call that passed the scope check and `agent.action_denied` one that was refused. The actor is the agent and the resource is the user it acted for, so filtering on `resource_id` lists everything agents did for a user. The metadata holds the operation, outcome, scopes, `token_id` and protocol, and for permission checks each decision and which side denied it.
+  - The `token.issued` entry of a token exchange and the `ciba.token_issued` entry carry the same `token_id`, plus the scopes granted.
+  - New metric `authorizer_agent_actions_total{operation, protocol, outcome}`.
+  - `--audit-agent-reads=false` skips the entry for successful read-only calls, for deployments where agents check permissions at a high rate. Refused, failed and mutating calls and denied permission checks are always recorded.
+- **Audit logs can be filtered by `actor_type`** (GraphQL, gRPC and REST), and the dashboard has an Actor filter. Its Action filter now lists every event the server writes.
+- New metric `authorizer_audit_write_failures_total`. An audit entry that cannot be stored is now logged as an error instead of at debug level.
+
+### Changed
+
+- **Audit metadata of agent actions is JSON.** The `user.profile_updated`, `user.deactivated` and `user.logout` entries written for an agent used to hold `delegated_user_id=... delegated_user_email=...` as text. They now have the JSON keys `on_behalf_of`, `on_behalf_of_email` and `token_id`. Update log queries that match the old text; existing entries are not rewritten.
+
 ## [2.5.3] - 2026-12-17
 
 A security release. It fixes the findings of a white-box audit of 2.5.2 across authentication, MFA, SSO and SCIM, tokens, the gRPC and REST surface, FGA and storage. **Upgrade every deployment running 2.5.2 or earlier.** Most fixes are invisible to working integrations. A few make the server refuse requests it used to accept: read the [upgrade guide](https://docs.authorizer.dev/migration/v2.5.2-to-v2.5.3) before you deploy.

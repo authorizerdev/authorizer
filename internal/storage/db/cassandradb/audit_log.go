@@ -102,6 +102,9 @@ func buildAuditLogWhere(filter map[string]interface{}) (string, []interface{}, b
 	if actorID, ok := filter["actor_id"]; ok && actorID != "" {
 		addEq("actor_id", actorID)
 	}
+	if actorType, ok := filter["actor_type"]; ok && actorType != "" {
+		addEq("actor_type", actorType)
+	}
 	if resourceType, ok := filter["resource_type"]; ok && resourceType != "" {
 		addEq("resource_type", resourceType)
 	}

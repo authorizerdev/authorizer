@@ -4070,6 +4070,9 @@
         "to_timestamp": {
           "type": "string",
           "format": "int64"
+        },
+        "actor_type": {
+          "type": "string"
         }
       },
       "description": "AuditLogsRequest mirrors model.ListAuditLogRequest. All filter fields are\noptional; when unset no filtering is applied for that field."

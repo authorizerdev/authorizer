@@ -279,6 +279,24 @@ var (
 			Help: "Total panics recovered from fire-and-forget background goroutines",
 		},
 	)
+
+	// AgentActionsTotal counts API calls made with an RFC 8693 delegated token.
+	AgentActionsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "authorizer_agent_actions_total",
+			Help: "API calls made by agents acting for a user. operation is the delegatable operation's name or other, outcome=success|error|not_delegatable|scope_missing",
+		},
+		[]string{"operation", "protocol", "outcome"},
+	)
+
+	// AuditWriteFailuresTotal counts audit records lost because storage refused
+	// the write. Any nonzero rate means the audit trail has holes.
+	AuditWriteFailuresTotal = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Name: "authorizer_audit_write_failures_total",
+			Help: "Audit log records that could not be stored and were lost",
+		},
+	)
 )
 
 // staticAssetPathSuffixes are path suffixes (after lowercasing) treated as static files
@@ -367,6 +385,8 @@ func Init() {
 		prometheus.MustRegister(FgaCheckDuration)
 		prometheus.MustRegister(FgaOperationsTotal)
 		prometheus.MustRegister(PanicsRecoveredTotal)
+		prometheus.MustRegister(AgentActionsTotal)
+		prometheus.MustRegister(AuditWriteFailuresTotal)
 		prometheus.MustRegister(WeakSignatureVerificationsTotal)
 		prometheus.MustRegister(CIBAOutcomesTotal)
 		prometheus.MustRegister(CIBATimeToDecision)
@@ -624,6 +644,31 @@ func RecordFgaOperation(operation, result string) {
 // background goroutine.
 func RecordPanicRecovered() {
 	PanicsRecoveredTotal.Inc()
+}
+
+// Outcome labels for RecordAgentAction.
+const (
+	AgentOutcomeSuccess = "success"
+	AgentOutcomeError   = "error"
+	// AgentOutcomeNotDelegatable means no delegated token may call the
+	// operation: a client bug, or probing.
+	AgentOutcomeNotDelegatable = "not_delegatable"
+	// AgentOutcomeScopeMissing means this token was not granted the scope.
+	AgentOutcomeScopeMissing = "scope_missing"
+)
+
+// AgentOperationOther labels operations that are not delegatable, which keeps
+// the operation label to the few names in the delegatedscope table.
+const AgentOperationOther = "other"
+
+// RecordAgentAction counts one API call made with a delegated token.
+func RecordAgentAction(operation, protocol, outcome string) {
+	AgentActionsTotal.WithLabelValues(operation, protocol, outcome).Inc()
+}
+
+// RecordAuditWriteFailure counts an audit record that could not be stored.
+func RecordAuditWriteFailure() {
+	AuditWriteFailuresTotal.Inc()
 }
 
 // CIBA outcome labels for RecordCIBAOutcome.

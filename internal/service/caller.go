@@ -26,6 +26,7 @@ func (p *provider) callerTokenData(ctx context.Context, meta RequestMetadata) (*
 			// attributed them correctly. Divergence between transports on WHO
 			// did something is not a cosmetic bug.
 			ActorID: principal.ActorID,
+			TokenID: principal.TokenID,
 		}, nil
 	}
 	gc := &gin.Context{Request: meta.Request}

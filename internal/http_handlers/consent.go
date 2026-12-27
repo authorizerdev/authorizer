@@ -11,7 +11,10 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 
+	"github.com/authorizerdev/authorizer/internal/audit"
+	"github.com/authorizerdev/authorizer/internal/constants"
 	"github.com/authorizerdev/authorizer/internal/metrics"
+	"github.com/authorizerdev/authorizer/internal/utils"
 )
 
 // Pending consents are held in the state store, which applies its own expiry —
@@ -290,7 +293,7 @@ func (h *httpProvider) ConsentHandler() gin.HandlerFunc {
 		// permitted this would stop being a ceiling. Per delegatedscope's own
 		// documented default — an operation absent from the table is DENIED to
 		// delegated callers — this fails closed, mirroring
-		// enforceDelegatedScope's not-delegatable branch.
+		// the interceptors' not-delegatable branch.
 		//
 		// A session cookie is checked BEFORE the bearer token in the resolver,
 		// and the session branch never sets ActorID, so an agent driving the
@@ -302,6 +305,17 @@ func (h *httpProvider) ConsentHandler() gin.HandlerFunc {
 		// this endpoint's.
 		if strings.TrimSpace(tokenData.ActorID) != "" {
 			metrics.RecordSecurityEvent("delegated_insufficient_scope", "consent_not_delegatable")
+			audit.RecordAgentAction(h.AuditProvider, h.Log, audit.AgentAction{
+				AgentID:   tokenData.ActorID,
+				UserID:    tokenData.UserID,
+				TokenID:   tokenData.TokenID,
+				Scope:     tokenData.Scope,
+				Operation: "oauth_consent",
+				Outcome:   metrics.AgentOutcomeNotDelegatable,
+				Protocol:  constants.ProtocolHTTP,
+				IPAddress: utils.GetIP(gc.Request),
+				UserAgent: utils.GetUserAgent(gc.Request),
+			}, h.Config.AuditAgentReads)
 			log.Warn().Msg("consent rejected: a delegated token cannot approve a consent grant")
 			h.consentError(gc, http.StatusForbidden,
 				"Please approve this from your own session",

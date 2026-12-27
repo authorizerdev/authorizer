@@ -162,6 +162,7 @@ func initFGATestSetupWrapped(t *testing.T, cfg *config.Config, wrap func(engine.
 	})
 
 	return &testSetup{
+		AuditProvider:         auditProvider,
 		GraphQLProvider:       gqlProvider,
 		HttpProvider:          httpProvider,
 		HttpServer:            server,
