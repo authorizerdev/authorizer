@@ -14,7 +14,7 @@ import (
 // live bug.
 //
 // A method marked `(authorizer.v1.public) = true` returns from the auth
-// interceptor BEFORE enforceDelegatedScope runs, so its delegated-scope
+// interceptor BEFORE AgentRecorder.call runs, so its delegated-scope
 // requirement — if it has one — is never checked on gRPC/REST/MCP. GraphQL
 // gates every field, so the same operation would be enforced there and silently
 // unenforced here.

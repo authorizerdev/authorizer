@@ -57,6 +57,13 @@ func TestBuildAuditLogWhereAllowFilteringDecision(t *testing.T) {
 			wantVals:  6,
 		},
 		{
+			name:      "actor_type has no index",
+			filter:    map[string]interface{}{"actor_type": "agent"},
+			wantWhere: " WHERE actor_type=?",
+			wantHint:  true,
+			wantVals:  1,
+		},
+		{
 			name:      "empty string filters are ignored, not bound as empty",
 			filter:    map[string]interface{}{"action": "", "actor_id": "u1"},
 			wantWhere: " WHERE actor_id=?",

@@ -16,7 +16,9 @@ import (
 	"google.golang.org/protobuf/reflect/protoregistry"
 
 	authorizerv1 "github.com/authorizerdev/authorizer/gen/go/authorizer/v1"
+	"github.com/authorizerdev/authorizer/internal/audit"
 	"github.com/authorizerdev/authorizer/internal/authctx"
+	"github.com/authorizerdev/authorizer/internal/constants"
 	"github.com/authorizerdev/authorizer/internal/cookie"
 	"github.com/authorizerdev/authorizer/internal/delegatedscope"
 	"github.com/authorizerdev/authorizer/internal/grpcsrv/transport"
@@ -87,12 +89,24 @@ var errCredentialUnverifiable = status.Error(codes.Unavailable, "temporarily una
 // super-admin check, because service.requireSuperAdmin re-derives super-admin
 // from meta.Request on its own — skipping the check here would move it one layer
 // down, not remove it.
-func Auth(tp token.Provider, log *zerolog.Logger, resolve TokenResolver) grpc.UnaryServerInterceptor {
+//
+// Every call by a delegated caller is recorded through rec.
+func Auth(tp token.Provider, log *zerolog.Logger, resolve TokenResolver, rec AgentRecorder) grpc.UnaryServerInterceptor {
 	resolverIsSoleAuthority := resolve != nil
 	if resolve == nil {
 		resolve = func(gc *gin.Context) (*token.SessionOrAccessTokenData, error) {
 			return tp.GetUserIDFromSessionOrAccessToken(gc)
 		}
+	}
+	callGated := func(ctx context.Context, req any, info *grpc.UnaryServerInfo, tokenData *token.SessionOrAccessTokenData, handler grpc.UnaryHandler) (any, error) {
+		if tokenData == nil || strings.TrimSpace(tokenData.ActorID) == "" {
+			return handler(ctx, req) // first-party caller
+		}
+		protocol := transport.Protocol(ctx)
+		if resolverIsSoleAuthority {
+			protocol = constants.ProtocolMCP
+		}
+		return rec.call(ctx, req, info.FullMethod, protocol, tokenData, handler)
 	}
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		methodDesc, ok := methodDescriptor(info.FullMethod)
@@ -126,7 +140,7 @@ func Auth(tp token.Provider, log *zerolog.Logger, resolve TokenResolver) grpc.Un
 		if isNoCredentialMethod(methodDesc) {
 			// `public` means authentication is OPTIONAL. It has never meant that
 			// AUTHORIZATION is skipped, but returning here before resolving any
-			// credential made it mean exactly that: enforceDelegatedScope was
+			// credential made it mean exactly that: the delegated scope gate was
 			// below this line, so no public method ever reached it.
 			//
 			// Six public RPCs are dual-mode — they accept a bearer token AND an
@@ -145,7 +159,7 @@ func Auth(tp token.Provider, log *zerolog.Logger, resolve TokenResolver) grpc.Un
 			// caller with no credential, or an unusable one (a stale cookie, an
 			// expired bearer), must still reach the handler exactly as before.
 			// Only a successfully resolved credential is gated, and
-			// enforceDelegatedScope itself no-ops on a first-party token, so
+			// callGated passes a first-party token straight through, so
 			// this changes nothing for anyone but a delegated caller.
 			//
 			// GraphQL needed no equivalent change: its gate is a resolver
@@ -161,10 +175,9 @@ func Auth(tp token.Provider, log *zerolog.Logger, resolve TokenResolver) grpc.Un
 						Nonce:       tokenData.Nonce,
 						ActorID:     tokenData.ActorID,
 						Scope:       tokenData.Scope,
+						TokenID:     tokenData.TokenID,
 					})
-					if err := enforceDelegatedScope(tokenData, info.FullMethod); err != nil {
-						return nil, err
-					}
+					return callGated(ctx, req, info, tokenData, handler)
 				}
 			}
 			return handler(ctx, req)
@@ -234,11 +247,9 @@ func Auth(tp token.Provider, log *zerolog.Logger, resolve TokenResolver) grpc.Un
 				Nonce:       tokenData.Nonce,
 				ActorID:     tokenData.ActorID,
 				Scope:       tokenData.Scope,
+				TokenID:     tokenData.TokenID,
 			})
-			if err := enforceDelegatedScope(tokenData, info.FullMethod); err != nil {
-				return nil, err
-			}
-			return handler(ctx, req)
+			return callGated(ctx, req, info, tokenData, handler)
 		}
 
 		// Session rotates the browser session cookie only; bearer tokens are ignored.
@@ -277,45 +288,71 @@ func Auth(tp token.Provider, log *zerolog.Logger, resolve TokenResolver) grpc.Un
 			Nonce:       tokenData.Nonce,
 			ActorID:     tokenData.ActorID,
 			Scope:       tokenData.Scope,
+			TokenID:     tokenData.TokenID,
 		})
-		if err := enforceDelegatedScope(tokenData, info.FullMethod); err != nil {
-			return nil, err
-		}
-		return handler(ctx, req)
+		return callGated(ctx, req, info, tokenData, handler)
 	}
 }
 
-// enforceDelegatedScope gates a DELEGATED caller on the scope its token
-// actually carries. First-party callers are untouched — see the
-// delegatedscope package comment for why that asymmetry is deliberate.
+// AgentRecorder is what Auth needs to record delegated callers' calls. The zero
+// value enforces scope and counts metrics, and writes no log line or audit row.
+type AgentRecorder struct {
+	Audit audit.Provider
+	Log   *zerolog.Logger
+	// AuditReads is config.AuditAgentReads.
+	AuditReads bool
+}
+
+// call gates a DELEGATED caller on the scope its token actually carries, runs
+// the handler if it passes, and records the call either way. First-party
+// callers never get here — see the delegatedscope package comment for why that
+// asymmetry is deliberate.
 //
 // This is the choke point for gRPC, the REST gateway (which dispatches through
 // these same methods) and the MCP server (which serves over an in-process
 // bufconn). GraphQL has its own, in http_handlers.
-func enforceDelegatedScope(tokenData *token.SessionOrAccessTokenData, fullMethod string) error {
-	if tokenData == nil || strings.TrimSpace(tokenData.ActorID) == "" {
-		return nil
+func (r AgentRecorder) call(ctx context.Context, req any, fullMethod, protocol string, tokenData *token.SessionOrAccessTokenData, handler grpc.UnaryHandler) (any, error) {
+	required, delegatable := delegatedscope.RequiredForGRPC(fullMethod)
+	meta := transport.MetaFromGRPC(ctx)
+	action := audit.AgentAction{
+		AgentID:     tokenData.ActorID,
+		UserID:      tokenData.UserID,
+		TokenID:     tokenData.TokenID,
+		Scope:       tokenData.Scope,
+		Operation:   delegatedscope.OperationName(fullMethod),
+		Delegatable: delegatable,
+		ReadOnly:    delegatedscope.ReadOnly(required),
+		Protocol:    protocol,
+		IPAddress:   meta.IPAddress,
+		UserAgent:   meta.UserAgent,
 	}
-	// Both refusals below are metered, matching the GraphQL choke point. This was
-	// silent on every transport, so an operator could not see agents hitting
-	// their ceiling — the number needed before deciding whether to widen one. The
-	// labels distinguish the two, because they call for opposite actions:
-	// "not_delegatable" means the method is not on the delegated allow-list at
-	// all (a client bug, or probing), "scope_missing" means it is reachable but
-	// this token was not granted the scope. Method names are NOT included — they
-	// would be a high-cardinality label on an internet-facing path.
-	required, ok := delegatedscope.RequiredForGRPC(fullMethod)
-	if !ok {
+	// The two refusals have separate labels because they call for opposite
+	// actions: "not_delegatable" means the method is not on the delegated
+	// allow-list at all (a client bug, or probing), "scope_missing" means it is
+	// reachable but this token was not granted the scope. Method names are NOT a
+	// label — they would be high-cardinality on an internet-facing path.
+	if !delegatable {
 		// Fail closed: an operation nobody has cleared for delegated callers is
 		// out of reach for an agent, whatever scope it holds.
 		metrics.RecordSecurityEvent("delegated_insufficient_scope", "grpc_not_delegatable")
-		return status.Error(codes.PermissionDenied, "insufficient_scope")
+		action.Outcome = metrics.AgentOutcomeNotDelegatable
+		audit.RecordAgentAction(r.Audit, r.Log, action, r.AuditReads)
+		return nil, status.Error(codes.PermissionDenied, "insufficient_scope")
 	}
 	if !delegatedscope.Satisfied(tokenData.Scope, required) {
 		metrics.RecordSecurityEvent("delegated_insufficient_scope", "grpc_scope_missing")
-		return status.Error(codes.PermissionDenied, "insufficient_scope")
+		action.Outcome = metrics.AgentOutcomeScopeMissing
+		audit.RecordAgentAction(r.Audit, r.Log, action, r.AuditReads)
+		return nil, status.Error(codes.PermissionDenied, "insufficient_scope")
 	}
-	return nil
+	ctx, action.Details = audit.WithAgentDetails(ctx)
+	resp, err := handler(ctx, req)
+	action.Outcome = metrics.AgentOutcomeSuccess
+	if err != nil {
+		action.Outcome = metrics.AgentOutcomeError
+	}
+	audit.RecordAgentAction(r.Audit, r.Log, action, r.AuditReads)
+	return resp, err
 }
 
 func methodDescriptor(fullMethod string) (protoreflect.MethodDescriptor, bool) {

@@ -169,6 +169,8 @@ func loginMethodToAMR(method string) []string {
 
 // JWTToken is a struct to hold JWT token and its expiration time
 type JWTToken struct {
+	// ID is the token's `jti`. Set only for delegated access tokens.
+	ID        string `json:"-"`
 	Token     string `json:"token"`
 	ExpiresAt int64  `json:"expires_at"`
 }
@@ -1023,6 +1025,9 @@ type SessionOrAccessTokenData struct {
 	// internal/delegatedscope enforces it per operation. Without it here the
 	// attenuation is computed, returned to the caller, and then ignored.
 	Scope []string
+	// TokenID is the token's `jti`, for audit records. Every delegated token
+	// has one.
+	TokenID string
 }
 
 // ImmediateActor extracts the `act.sub` of an RFC 8693 delegated token.
@@ -1097,12 +1102,14 @@ func (p *provider) GetUserIDFromSessionOrAccessToken(gc *gin.Context) (*SessionO
 	}
 	loginMethod, _ := claims["login_method"].(string)
 	nonce, _ := claims["nonce"].(string)
+	tokenID, _ := claims["jti"].(string)
 	return &SessionOrAccessTokenData{
 		UserID:      userID,
 		LoginMethod: loginMethod,
 		Nonce:       nonce,
 		ActorID:     ImmediateActor(claims),
 		Scope:       claimToScopeSlice(claims["scope"]),
+		TokenID:     tokenID,
 	}, nil
 }
 

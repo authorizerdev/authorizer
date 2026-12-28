@@ -21,6 +21,7 @@ import (
 	"github.com/vektah/gqlparser/v2/ast"
 	"github.com/vektah/gqlparser/v2/gqlerror"
 
+	"github.com/authorizerdev/authorizer/internal/audit"
 	"github.com/authorizerdev/authorizer/internal/constants"
 	"github.com/authorizerdev/authorizer/internal/delegatedscope"
 	"github.com/authorizerdev/authorizer/internal/graph"
@@ -292,26 +293,48 @@ func (h *httpProvider) gqlDelegatedScopeMiddleware() gql.FieldMiddleware {
 			return next(ctx) // first-party token; see the package comment.
 		}
 
-		// Both refusals below are metered. This is the agent scope-ceiling
-		// enforcement point, and it was previously silent on every transport: an
-		// operator had no way to see that agents were hitting their ceiling, which
-		// is exactly the number needed before deciding whether to widen one. The
-		// two outcomes are separate labels because they call for opposite actions
-		// — "not_delegatable" means the operation is not on the delegated
-		// allow-list at all (a client bug, or probing), while "scope_missing"
-		// means it is reachable but this token was not granted it.
+		// Both refusals below are recorded. The two outcomes are separate
+		// because they call for opposite actions — "not_delegatable" means the
+		// operation is not on the delegated allow-list at all (a client bug, or
+		// probing), while "scope_missing" means it is reachable but this token
+		// was not granted it.
 		required, ok := delegatedscope.RequiredForGraphQL(fc.Field.Name)
+		userID, _ := claims["sub"].(string)
+		tokenID, _ := claims["jti"].(string)
+		action := audit.AgentAction{
+			AgentID:     token.ImmediateActor(claims),
+			UserID:      userID,
+			TokenID:     tokenID,
+			Scope:       token.ClaimScopes(claims),
+			Operation:   fc.Field.Name,
+			Delegatable: ok,
+			ReadOnly:    delegatedscope.ReadOnly(required),
+			Protocol:    constants.ProtocolGraphQL,
+			IPAddress:   utils.GetIP(gc.Request),
+			UserAgent:   utils.GetUserAgent(gc.Request),
+		}
 		if !ok {
 			// Fail closed: an operation nobody has cleared for delegated
 			// callers is out of reach for an agent, whatever scope it holds.
 			metrics.RecordSecurityEvent("delegated_insufficient_scope", "graphql_not_delegatable")
+			action.Outcome = metrics.AgentOutcomeNotDelegatable
+			audit.RecordAgentAction(h.AuditProvider, h.Log, action, h.Config.AuditAgentReads)
 			return nil, gqlerror.Errorf("insufficient_scope")
 		}
-		if !delegatedscope.Satisfied(token.ClaimScopes(claims), required) {
+		if !delegatedscope.Satisfied(action.Scope, required) {
 			metrics.RecordSecurityEvent("delegated_insufficient_scope", "graphql_scope_missing")
+			action.Outcome = metrics.AgentOutcomeScopeMissing
+			audit.RecordAgentAction(h.AuditProvider, h.Log, action, h.Config.AuditAgentReads)
 			return nil, gqlerror.Errorf("insufficient_scope")
 		}
-		return next(ctx)
+		ctx, action.Details = audit.WithAgentDetails(ctx)
+		res, rErr := next(ctx)
+		action.Outcome = metrics.AgentOutcomeSuccess
+		if rErr != nil {
+			action.Outcome = metrics.AgentOutcomeError
+		}
+		audit.RecordAgentAction(h.AuditProvider, h.Log, action, h.Config.AuditAgentReads)
+		return res, rErr
 	}
 }
 

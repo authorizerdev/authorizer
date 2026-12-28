@@ -32,6 +32,7 @@ func publicClientForSetup(t *testing.T, ts *testSetup) authorizerv1.AuthorizerSe
 		Config:          ts.Config,
 		ServiceProvider: ts.ServiceProvider,
 		TokenProvider:   ts.TokenProvider,
+		AuditProvider:   ts.AuditProvider,
 	})
 	require.NoError(t, err)
 
@@ -55,7 +56,7 @@ func publicClientForSetup(t *testing.T, ts *testSetup) authorizerv1.AuthorizerSe
 // means authentication is OPTIONAL — never that authorization is skipped.
 //
 // The gRPC auth interceptor used to return `handler(ctx, req)` for every public
-// method before it resolved any credential, so enforceDelegatedScope never ran
+// method before it resolved any credential, so AgentRecorder.call never ran
 // on that path (GHSA-25j3-4jg3-w352). Six public RPCs also accept a bearer
 // token and treat it as the user's own identity, so an agent holding an
 // `openid`-scoped delegated token could call TotpMfaSetup, receive a Verified
@@ -133,7 +134,7 @@ func TestPublicRPCsEnforceDelegatedScope(t *testing.T) {
 	})
 }
 
-// TestMachineTokenCannotEnrollMFA covers the case enforceDelegatedScope cannot:
+// TestMachineTokenCannotEnrollMFA covers the case AgentRecorder.call cannot:
 // a pure client_credentials token carries no `act` claim, so ImmediateActor
 // returns "" and the delegated gate deliberately ignores it.
 //
@@ -212,7 +213,7 @@ func TestPublicRPCsRemainReachableWithoutCredentials(t *testing.T) {
 
 // TestFirstPartyTokenStillReachesMFASetup guards the legitimate path: an
 // ordinary logged-in user adding a second factor from account settings carries
-// a first-party bearer, which enforceDelegatedScope deliberately does not gate.
+// a first-party bearer, which AgentRecorder.call deliberately does not gate.
 func TestFirstPartyTokenStillReachesMFASetup(t *testing.T) {
 	// MFA deliberately left off: enabling it makes login withhold the token
 	// behind the first-time-offer gate, and the assertion here is about the

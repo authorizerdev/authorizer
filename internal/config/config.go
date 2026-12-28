@@ -551,6 +551,9 @@ type Config struct {
 	AuditLogRetentionPeriod time.Duration
 	// AuditLogCleanupInterval is how often the audit log cleanup runs.
 	AuditLogCleanupInterval time.Duration
+	// AuditAgentReads writes an audit entry for successful read-only calls made
+	// with a delegated token. Other agent calls are always written.
+	AuditAgentReads bool
 
 	// OpenFGA / Fine-Grained Authorization engine. Authorizer embeds OpenFGA
 	// in-process — it IS the engine. By default FGA reuses the main database

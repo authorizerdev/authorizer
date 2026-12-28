@@ -12,4 +12,8 @@ const (
 	ProtocolGRPC = "grpc"
 	// ProtocolREST marks an operation served via the REST (grpc-gateway) surface.
 	ProtocolREST = "rest"
+	// ProtocolMCP marks an operation served as an MCP tool call.
+	ProtocolMCP = "mcp"
+	// ProtocolHTTP marks a plain HTTP endpoint such as /oauth/consent.
+	ProtocolHTTP = "http"
 )

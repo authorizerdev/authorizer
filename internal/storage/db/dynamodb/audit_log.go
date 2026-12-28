@@ -54,6 +54,9 @@ func auditLogExtraFilter(filter map[string]interface{}, omitKey string) *express
 			conds = append(conds, expression.Name("action").Equal(expression.Value(action)))
 		}
 	}
+	if actorType, ok := filter["actor_type"]; ok && actorType != "" {
+		conds = append(conds, expression.Name("actor_type").Equal(expression.Value(actorType)))
+	}
 	if resourceType, ok := filter["resource_type"]; ok && resourceType != "" {
 		conds = append(conds, expression.Name("resource_type").Equal(expression.Value(resourceType)))
 	}

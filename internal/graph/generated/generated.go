@@ -5518,6 +5518,7 @@ input ListAuditLogRequest {
   pagination: PaginationRequest
   action: String
   actor_id: String
+  actor_type: String
   resource_type: String
   resource_id: String
   from_timestamp: Int64
@@ -25466,7 +25467,7 @@ func (ec *executionContext) unmarshalInputListAuditLogRequest(ctx context.Contex
 		asMap[k] = v
 	}
 
-	fieldsInOrder := [...]string{"pagination", "action", "actor_id", "resource_type", "resource_id", "from_timestamp", "to_timestamp"}
+	fieldsInOrder := [...]string{"pagination", "action", "actor_id", "actor_type", "resource_type", "resource_id", "from_timestamp", "to_timestamp"}
 	for _, k := range fieldsInOrder {
 		v, ok := asMap[k]
 		if !ok {
@@ -25494,6 +25495,13 @@ func (ec *executionContext) unmarshalInputListAuditLogRequest(ctx context.Contex
 				return it, err
 			}
 			it.ActorID = data
+		case "actor_type":
+			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("actor_type"))
+			data, err := ec.unmarshalOString2ᚖstring(ctx, v)
+			if err != nil {
+				return it, err
+			}
+			it.ActorType = data
 		case "resource_type":
 			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("resource_type"))
 			data, err := ec.unmarshalOString2ᚖstring(ctx, v)

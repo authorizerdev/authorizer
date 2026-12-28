@@ -13,6 +13,7 @@ import (
 const (
 	auditFilterAction        = "action"
 	auditFilterActorID       = "actor_id"
+	auditFilterActorType     = "actor_type"
 	auditFilterResourceType  = "resource_type"
 	auditFilterResourceID    = "resource_id"
 	auditFilterFromTimestamp = "from_timestamp"
@@ -37,6 +38,9 @@ func (p *provider) AuditLogs(ctx context.Context, meta RequestMetadata, params *
 		}
 		if refs.StringValue(params.ActorID) != "" {
 			filter[auditFilterActorID] = refs.StringValue(params.ActorID)
+		}
+		if refs.StringValue(params.ActorType) != "" {
+			filter[auditFilterActorType] = refs.StringValue(params.ActorType)
 		}
 		if refs.StringValue(params.ResourceType) != "" {
 			filter[auditFilterResourceType] = refs.StringValue(params.ResourceType)

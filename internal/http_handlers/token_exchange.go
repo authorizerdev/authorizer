@@ -307,6 +307,8 @@ func (h *httpProvider) handleTokenExchangeGrant(gc *gin.Context, agent *schemas.
 		"on_behalf_of_type": onBehalfOfType,
 		"delegation_chain":  delegationChainString(act, subject),
 		"resource":          resource,
+		"scope":             strings.Join(effective, " "),
+		"token_id":          delegated.ID,
 	})
 	h.AuditProvider.LogEvent(audit.Event{
 		Action:       constants.AuditTokenIssuedEvent,

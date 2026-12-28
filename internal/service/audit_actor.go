@@ -1,11 +1,12 @@
 package service
 
 import (
-	"fmt"
+	"encoding/json"
 	"strings"
 
 	"github.com/authorizerdev/authorizer/internal/audit"
 	"github.com/authorizerdev/authorizer/internal/constants"
+	"github.com/authorizerdev/authorizer/internal/token"
 )
 
 // applyDelegationActor rewrites an audit event so that, when the caller is an
@@ -29,46 +30,39 @@ import (
 //	ActorType    -> constants.AuditActorTypeAgent
 //	ActorEmail   -> cleared; an agent has no mailbox, and leaving the user's
 //	                address there is precisely the confusion being removed
-//	Metadata     -> gains "delegated_user_id" (and the user's email when the
-//	                event carried one), so "who did this, and for whom" both
-//	                survive
+//	Metadata     -> gains "on_behalf_of" (the user's id), "on_behalf_of_email"
+//	                when the event carried one, and "token_id", so "who did
+//	                this, and for whom" both survive
 //
-// An empty actorID — an ordinary, non-delegated caller — returns the event
-// unchanged, so every existing call site keeps its current behaviour exactly.
+// A caller with no ActorID — ordinary, non-delegated — gets the event back
+// unchanged.
 //
-// The actor is passed in rather than read from the context on purpose. It used
-// to come from authctx.Principal, which ONLY the gRPC interceptor populates, so
-// on GraphQL every agent action was attributed to the human and the whole
-// mechanism was dead on the primary surface. Callers already hold the resolved
-// caller identity (callerTokenData), which knows the actor on every transport;
-// taking it from there makes the attribution transport-independent by
-// construction rather than by a second lookup that can drift again.
-func applyDelegationActor(actorID string, event audit.Event) audit.Event {
-	actorID = strings.TrimSpace(actorID)
+// caller must come from callerTokenData, which knows the actor on every
+// transport. authctx.Principal exists only on gRPC.
+func applyDelegationActor(caller *token.SessionOrAccessTokenData, event audit.Event) audit.Event {
+	actorID := strings.TrimSpace(caller.ActorID)
 	if actorID == "" {
 		return event
 	}
 
-	delegatedUserID := event.ActorID
-	delegatedEmail := event.ActorEmail
+	meta := map[string]any{}
+	if event.Metadata != "" && json.Unmarshal([]byte(event.Metadata), &meta) != nil {
+		// Call sites also write bare strings; keep those under the key
+		// audit.metadataWithProtocol uses for them.
+		meta = map[string]any{"metadata": event.Metadata}
+	}
+	meta["on_behalf_of"] = event.ActorID
+	if event.ActorEmail != "" {
+		meta["on_behalf_of_email"] = event.ActorEmail
+	}
+	if caller.TokenID != "" {
+		meta["token_id"] = caller.TokenID
+	}
+	metadata, _ := json.Marshal(meta)
 
 	event.ActorID = actorID
 	event.ActorType = constants.AuditActorTypeAgent
 	event.ActorEmail = ""
-	event.Metadata = mergeAuditMetadata(event.Metadata, delegatedUserID, delegatedEmail)
+	event.Metadata = string(metadata)
 	return event
-}
-
-// mergeAuditMetadata folds the delegating user's identity into an event's
-// Metadata without assuming the existing value is JSON — call sites write both
-// JSON objects and bare "key=value" strings today, so this only ever appends.
-func mergeAuditMetadata(existing, delegatedUserID, delegatedEmail string) string {
-	addition := fmt.Sprintf("delegated_user_id=%s", delegatedUserID)
-	if delegatedEmail != "" {
-		addition = fmt.Sprintf("%s delegated_user_email=%s", addition, delegatedEmail)
-	}
-	if existing == "" {
-		return addition
-	}
-	return existing + " " + addition
 }

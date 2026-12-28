@@ -7,6 +7,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/authorizerdev/authorizer/internal/asyncutil"
+	"github.com/authorizerdev/authorizer/internal/metrics"
 	"github.com/authorizerdev/authorizer/internal/storage"
 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
 )
@@ -120,7 +121,10 @@ func (p *provider) LogEvent(event Event) {
 	asyncutil.Go(p.deps.Log, func() {
 		log := p.deps.Log.With().Str("func", "LogEvent").Logger()
 		if err := p.deps.StorageProvider.AddAuditLog(context.Background(), buildAuditLog(event)); err != nil {
-			log.Debug().Err(err).Str("action", event.Action).Msg("Failed to add audit log")
+			// The caller already answered, so this is the only trace of the
+			// lost record.
+			metrics.RecordAuditWriteFailure()
+			log.Error().Err(err).Str("action", event.Action).Msg("Failed to add audit log")
 		}
 	})
 }

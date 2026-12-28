@@ -1052,6 +1052,7 @@ input ListAuditLogRequest {
   pagination: PaginationRequest
   action: String
   actor_id: String
+  actor_type: String
   resource_type: String
   resource_id: String
   from_timestamp: Int64

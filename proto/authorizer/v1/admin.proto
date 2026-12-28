@@ -1125,6 +1125,7 @@ message AuditLogsRequest {
   optional string resource_id = 5;
   optional int64 from_timestamp = 6;
   optional int64 to_timestamp = 7;
+  optional string actor_type = 8;
 }
 message AuditLogsResponse {
   repeated AuditLog audit_logs = 1;

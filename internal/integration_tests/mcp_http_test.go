@@ -41,6 +41,7 @@ func mcpRouter(t *testing.T, ts *testSetup, cfg *config.Config) http.Handler {
 		Config:          cfg,
 		ServiceProvider: ts.ServiceProvider,
 		TokenProvider:   ts.TokenProvider,
+		AuditProvider:   ts.AuditProvider,
 		TokenResolver:   interceptors.MCPTokenResolver(ts.TokenProvider, cfg.MCPResource()),
 	})
 	require.NoError(t, err)

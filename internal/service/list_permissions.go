@@ -8,6 +8,7 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"github.com/authorizerdev/authorizer/internal/audit"
 	"github.com/authorizerdev/authorizer/internal/graph/model"
 	"github.com/authorizerdev/authorizer/internal/metrics"
 	"github.com/authorizerdev/authorizer/internal/refs"
@@ -161,6 +162,9 @@ func (p *provider) ListPermissions(ctx context.Context, meta RequestMetadata, pa
 			break
 		}
 	}
+	audit.AddAgentDetail(ctx, "relation", relationFilter, false)
+	audit.AddAgentDetail(ctx, "object_type", typeFilter, false)
+	audit.AddAgentDetail(ctx, "permissions_returned", len(permissions), false)
 	return &model.ListPermissionsResponse{
 		Objects:     objects,
 		Permissions: permissions,

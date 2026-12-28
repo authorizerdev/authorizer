@@ -18,6 +18,7 @@ import (
 	healthv1 "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/reflection"
 
+	"github.com/authorizerdev/authorizer/internal/audit"
 	"github.com/authorizerdev/authorizer/internal/config"
 	"github.com/authorizerdev/authorizer/internal/grpcsrv/handlers"
 	"github.com/authorizerdev/authorizer/internal/grpcsrv/inprocess"
@@ -35,6 +36,9 @@ type Dependencies struct {
 	Config          *config.Config
 	ServiceProvider service.Provider
 	TokenProvider   token.Provider
+	// AuditProvider records calls made with delegated tokens. nil writes no
+	// audit rows for them.
+	AuditProvider audit.Provider
 	// TokenResolver overrides how the auth interceptor turns a request into
 	// the caller's identity. nil means the default: a browser session cookie or
 	// a first-party bearer token.
@@ -89,6 +93,10 @@ func New(addr string, deps *Dependencies) (*Server, error) {
 		opts = append(opts, grpc.Creds(inprocess.ServerCredentials(tlsCreds)))
 	}
 
+	agentRecorder := interceptors.AgentRecorder{Audit: deps.AuditProvider, Log: deps.Log}
+	if deps.Config != nil {
+		agentRecorder.AuditReads = deps.Config.AuditAgentReads
+	}
 	srv := grpc.NewServer(append(opts,
 		grpc.ChainUnaryInterceptor(
 			interceptors.Recovery(deps.Log),
@@ -100,7 +108,7 @@ func New(addr string, deps *Dependencies) (*Server, error) {
 			// logging/metrics (rejections are still observed, as on HTTP) and
 			// before any auth or handler work.
 			interceptors.RateLimit(deps.RateLimitProvider, deps.Config, deps.Log),
-			interceptors.Auth(deps.TokenProvider, deps.Log, deps.TokenResolver),
+			interceptors.Auth(deps.TokenProvider, deps.Log, deps.TokenResolver, agentRecorder),
 			validate,
 			// Innermost: wraps the handler directly so it can translate typed
 			// service.Error values into proper gRPC status codes. Must stay

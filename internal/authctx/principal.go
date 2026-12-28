@@ -28,6 +28,8 @@ type Principal struct {
 	// enforce per-operation scope for delegated callers. See
 	// internal/delegatedscope.
 	Scope []string
+	// TokenID is the `jti` of a delegated token, for audit records.
+	TokenID string
 	// AuthMode records HOW a super-admin caller authenticated — one of
 	// constants.AuditAuthModeAdminSession or
 	// constants.AuditAuthModeSharedSecret. Empty for non-admin callers.

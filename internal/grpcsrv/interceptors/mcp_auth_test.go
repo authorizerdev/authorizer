@@ -146,7 +146,7 @@ func TestAuth_SoleAuthorityDisablesCookieAndAdminSecretPaths(t *testing.T) {
 		stub := &stubTokenProvider{superAdmin: true, tokenErr: status.Error(codes.Unauthenticated, "no")}
 		mw := Auth(stub, nil, func(_ *gin.Context) (*token.SessionOrAccessTokenData, error) {
 			return nil, status.Error(codes.Unauthenticated, "wrong audience")
-		})
+		}, AgentRecorder{})
 
 		called := false
 		_, err := mw(context.Background(), nil, info(authorizerv1.AuthorizerAdminService_OrgMembers_FullMethodName),
@@ -162,7 +162,7 @@ func TestAuth_SoleAuthorityDisablesCookieAndAdminSecretPaths(t *testing.T) {
 	t.Run("super-admin still works on a default server", func(t *testing.T) {
 		// The inverse: the guard must not disturb every existing gRPC server.
 		stub := &stubTokenProvider{superAdmin: true}
-		mw := Auth(stub, nil, nil)
+		mw := Auth(stub, nil, nil, AgentRecorder{})
 
 		var isSuper bool
 		_, err := mw(context.Background(), nil, info(authorizerv1.AuthorizerAdminService_OrgMembers_FullMethodName),
@@ -181,7 +181,7 @@ func TestAuth_SoleAuthorityDisablesCookieAndAdminSecretPaths(t *testing.T) {
 		stub := &stubTokenProvider{sessionData: &token.SessionData{Subject: "cookie-user"}}
 		mw := Auth(stub, nil, func(_ *gin.Context) (*token.SessionOrAccessTokenData, error) {
 			return nil, status.Error(codes.Unauthenticated, "wrong audience")
-		})
+		}, AgentRecorder{})
 
 		ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs(
 			"cookie", constants.AppCookieName+"_session=sess-token",

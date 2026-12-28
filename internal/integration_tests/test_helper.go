@@ -62,6 +62,7 @@ type testSetup struct {
 	// gRPC/REST transport tests can mount the same fully-wired service the
 	// GraphQL path uses.
 	ServiceProvider service.Provider
+	AuditProvider   audit.Provider
 	// DNSResolver is the programmable stub wired into the service layer for
 	// domain-verification tests, so no real DNS is ever queried.
 	DNSResolver *mockDNSResolver
@@ -497,6 +498,7 @@ func initTestSetup(t *testing.T, cfg *config.Config) *testSetup {
 	})
 
 	return &testSetup{
+		AuditProvider:          auditProvider,
 		GraphQLProvider:        gqlProvider,
 		HttpProvider:           httpProvider,
 		ClientMetadataProvider: httpDeps.ClientMetadataProvider,

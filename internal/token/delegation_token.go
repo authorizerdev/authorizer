@@ -175,13 +175,14 @@ func ParseDelegationSessionID(sid string) (sessionKey, nonce string, ok bool) {
 // reserved and there is no resource-owner user object to feed the script.
 func (p *provider) CreateDelegatedAccessToken(cfg *DelegationTokenConfig) (*JWTToken, error) {
 	expiresAt := time.Now().Add(DelegatedAccessTokenTTL).Unix()
+	tokenID := uuid.New().String()
 	claims := jwt.MapClaims{
 		"iss":        cfg.HostName,
 		"aud":        cfg.Audience,
 		"sub":        cfg.Subject,
 		"exp":        expiresAt,
 		"iat":        time.Now().Unix(),
-		"jti":        uuid.New().String(),
+		"jti":        tokenID,
 		"token_type": constants.TokenTypeAccessToken,
 		"scope":      cfg.Scope,
 		"client_id":  cfg.ClientID,
@@ -210,5 +211,5 @@ func (p *provider) CreateDelegatedAccessToken(cfg *DelegationTokenConfig) (*JWTT
 	if err != nil {
 		return nil, err
 	}
-	return &JWTToken{Token: signed, ExpiresAt: expiresAt}, nil
+	return &JWTToken{ID: tokenID, Token: signed, ExpiresAt: expiresAt}, nil
 }

@@ -328,7 +328,7 @@ func (p *provider) UpdateProfile(ctx context.Context, meta RequestMetadata, para
 		}
 		return nil, nil, err
 	}
-	p.AuditProvider.LogEvent(applyDelegationActor(tokenData.ActorID, audit.Event{
+	p.AuditProvider.LogEvent(applyDelegationActor(tokenData, audit.Event{
 		Action:   constants.AuditProfileUpdatedEvent,
 		Protocol: meta.Protocol, ActorID: user.ID,
 		ActorType:    constants.AuditActorTypeUser,
@@ -344,7 +344,7 @@ func (p *provider) UpdateProfile(ctx context.Context, meta RequestMetadata, para
 	// IN ADDITION to the generic event so nothing that consumes
 	// user.profile_updated today stops seeing these updates.
 	securityEvent := func(action string) {
-		p.AuditProvider.LogEvent(applyDelegationActor(tokenData.ActorID, audit.Event{
+		p.AuditProvider.LogEvent(applyDelegationActor(tokenData, audit.Event{
 			Action:   action,
 			Protocol: meta.Protocol, ActorID: user.ID,
 			ActorType:    constants.AuditActorTypeUser,

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/authorizerdev/authorizer/internal/audit"
 	"github.com/authorizerdev/authorizer/internal/authorization/engine"
 	"github.com/authorizerdev/authorizer/internal/graph/model"
 	"github.com/authorizerdev/authorizer/internal/metrics"
@@ -130,6 +131,8 @@ func (p *provider) CheckPermissions(ctx context.Context, meta RequestMetadata, p
 	// with one subject there is nothing to attribute a denial to.
 	delegated := len(subjects) > 1
 	out := &model.CheckPermissionsResponse{Results: make([]*model.PermissionCheckResult, 0, n)}
+	agentDecisions := make([]map[string]any, 0, n)
+	deniedCount := 0
 	for j := 0; j < n; j++ {
 		allowed := true
 		deniedBy := -1
@@ -153,6 +156,20 @@ func (p *provider) CheckPermissions(ctx context.Context, meta RequestMetadata, p
 				metrics.RecordFgaDelegatedCheck(metrics.FgaOpCheckPermissions, metrics.FgaDelegatedDeniedByUser)
 			}
 		}
+		if !allowed {
+			deniedCount++
+		}
+		if len(agentDecisions) < maxAuditedDecisions {
+			decision := map[string]any{
+				"relation": params.Checks[j].Relation,
+				"object":   params.Checks[j].Object,
+				"allowed":  allowed,
+			}
+			if delegated && !allowed {
+				decision["denied_by"] = map[bool]string{true: "agent", false: "user"}[deniedBy == 0]
+			}
+			agentDecisions = append(agentDecisions, decision)
+		}
 		// Record each decision so adoption/denial rates reflect every pair.
 		metrics.RecordFgaCheckResult(metrics.FgaOpCheckPermissions, allowed)
 		out.Results = append(out.Results, &model.PermissionCheckResult{
@@ -161,8 +178,15 @@ func (p *provider) CheckPermissions(ctx context.Context, meta RequestMetadata, p
 			Allowed:  allowed,
 		})
 	}
+	audit.AddAgentDetail(ctx, "decisions", agentDecisions, deniedCount > 0)
+	audit.AddAgentDetail(ctx, "checks", n, false)
+	audit.AddAgentDetail(ctx, "denied", deniedCount, false)
 	return out, nil, nil
 }
+
+// maxAuditedDecisions caps the decisions listed in one agent.action audit row.
+// Its "checks" and "denied" details hold the full counts.
+const maxAuditedDecisions = 50
 
 // checkContextualTupleScope limits which contextual tuples a caller may send.
 //

@@ -69,7 +69,7 @@ func TestDelegatedActionIsAuditedAsTheAgent(t *testing.T) {
 			"the actor type must say an agent did this, not a user")
 		assert.Empty(t, l.ActorEmail,
 			"an agent has no mailbox; the delegating user's address must not sit in the actor field")
-		assert.Contains(t, l.Metadata, "delegated_user_id="+userID,
+		assert.Contains(t, l.Metadata, `"on_behalf_of":"`+userID+`"`,
 			"'for whom' must survive alongside 'who' — an agent action with no trace of its "+
 				"delegating user is as useless for incident response as one with no trace of the agent")
 	}
