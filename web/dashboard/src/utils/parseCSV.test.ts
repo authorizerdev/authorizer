@@ -21,6 +21,15 @@ describe('parseCSV', () => {
 		]);
 	});
 
+	it('skips empty cells and the final newline in an invite list', async () => {
+		const file = new File(['a@b.com, ,bad\r\n\r\nc@d.com,\r\n'], 'users.csv');
+		expect(await parseCSV(file, ',')).toEqual([
+			{ value: 'a@b.com', isInvalid: false },
+			{ value: 'bad', isInvalid: true },
+			{ value: 'c@d.com', isInvalid: false },
+		]);
+	});
+
 	it('rejects (does not hang) when the FileReader errors', async () => {
 		// Stub FileReader so readAsText drives the error path deterministically.
 		class ErroringFileReader {
