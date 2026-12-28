@@ -7,12 +7,70 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/expression"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/aws/smithy-go"
 	"github.com/google/uuid"
 
+	"github.com/authorizerdev/authorizer/internal/constants"
 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
 )
+
+// sessionTokenUserKeyAttr is a DynamoDB-only attribute holding the bare user id,
+// i.e. user_id without its "<loginMethod>:" prefix. DynamoDB cannot query by
+// suffix, so sessionTokenUserKeyIndex on it is what finds all of a user's
+// tokens without knowing their login methods.
+const (
+	sessionTokenUserKeyAttr  = "user_key"
+	sessionTokenUserKeyIndex = "user_key"
+)
+
+// keylessLoginMethods are the login methods used by versions that did not write
+// user_key. The list is closed: tokens of any later login method carry user_key,
+// so do not add new methods here.
+var keylessLoginMethods = []string{
+	constants.AuthRecipeMethodBasicAuth,
+	constants.AuthRecipeMethodMobileBasicAuth,
+	constants.AuthRecipeMethodMagicLinkLogin,
+	constants.AuthRecipeMethodMobileOTP,
+	constants.AuthRecipeMethodWebauthn,
+	constants.AuthRecipeMethodGoogle,
+	constants.AuthRecipeMethodGithub,
+	constants.AuthRecipeMethodFacebook,
+	constants.AuthRecipeMethodLinkedIn,
+	constants.AuthRecipeMethodApple,
+	constants.AuthRecipeMethodDiscord,
+	constants.AuthRecipeMethodTwitter,
+	constants.AuthRecipeMethodMicrosoft,
+	constants.AuthRecipeMethodTwitch,
+	constants.AuthRecipeMethodRoblox,
+	constants.AuthRecipeMethodSSO,
+	constants.AuthRecipeMethodServiceAccount,
+}
+
+// sessionTokenUserKey returns the part of a stored user_id after its last ":".
+func sessionTokenUserKey(userID string) string {
+	return userID[strings.LastIndex(userID, ":")+1:]
+}
+
+// marshalSessionToken marshals token and adds user_key if its user_id has a
+// login-method prefix. Without one, user_id is already the bare id and the
+// user_id index finds the token. Those rows include every cache entry, all
+// stored under one user_id, so indexing them again would double their write
+// cost on a single hot partition.
+func marshalSessionToken(token *schemas.SessionToken) (map[string]types.AttributeValue, error) {
+	item, err := marshalStruct(token)
+	if err != nil {
+		return nil, err
+	}
+	// DynamoDB rejects an empty string as an index key.
+	if key := sessionTokenUserKey(token.UserID); key != "" && key != token.UserID {
+		item[sessionTokenUserKeyAttr] = &types.AttributeValueMemberS{Value: key}
+	}
+	return item, nil
+}
 
 // AddSessionToken adds a session token to the database
 func (p *provider) AddSessionToken(ctx context.Context, token *schemas.SessionToken) error {
@@ -26,7 +84,11 @@ func (p *provider) AddSessionToken(ctx context.Context, token *schemas.SessionTo
 	if token.UpdatedAt == 0 {
 		token.UpdatedAt = time.Now().Unix()
 	}
-	return p.putItem(ctx, schemas.Collections.SessionToken, token)
+	item, err := marshalSessionToken(token)
+	if err != nil {
+		return err
+	}
+	return p.putRawItem(ctx, schemas.Collections.SessionToken, item)
 }
 
 // GetSessionTokenByUserIDAndKey retrieves a session token by user ID and key
@@ -95,7 +157,7 @@ func (p *provider) DeleteSessionTokenByUserIDAndKey(ctx context.Context, userId,
 // covering it lived inside a SQL-only subtest. It now runs on every backend as
 // "Anchored Session Token Delete".
 func (p *provider) DeleteAllSessionTokensByUserID(ctx context.Context, userId string) error {
-	items, err := p.scanAllRaw(ctx, schemas.Collections.SessionToken, nil, nil)
+	items, err := p.sessionTokensByUserID(ctx, userId)
 	if err != nil {
 		return err
 	}
@@ -104,6 +166,8 @@ func (p *provider) DeleteAllSessionTokensByUserID(ctx context.Context, userId st
 		if err := unmarshalItem(it, &t); err != nil {
 			return err
 		}
+		// The key is only the last segment, so a userId that itself contains
+		// ":" shares it with other ids. Keep the exact predicate.
 		if t.UserID == userId || strings.HasSuffix(t.UserID, ":"+userId) {
 			if err := p.deleteItemByHash(ctx, schemas.Collections.SessionToken, "id", t.ID); err != nil {
 				return err
@@ -113,10 +177,70 @@ func (p *provider) DeleteAllSessionTokensByUserID(ctx context.Context, userId st
 	return nil
 }
 
-// DeleteSessionTokensByNamespace deletes all session tokens for a namespace
+// sessionTokensByUserID returns every session token that may belong to userId
+// under any login method, reading only that user's items. While the user_key
+// index is missing or still being built it falls back to scanning the table.
+func (p *provider) sessionTokensByUserID(ctx context.Context, userId string) ([]map[string]types.AttributeValue, error) {
+	items, err := p.queryEq(ctx, schemas.Collections.SessionToken, sessionTokenUserKeyIndex, sessionTokenUserKeyAttr, sessionTokenUserKey(userId), nil)
+	if err != nil {
+		if p.indexUnusable(ctx, schemas.Collections.SessionToken, sessionTokenUserKeyIndex, err) {
+			return p.scanAllRaw(ctx, schemas.Collections.SessionToken, nil, nil)
+		}
+		return nil, err
+	}
+	// Tokens stored under the bare id have no user_key. Neither do tokens
+	// written by a version without it (before the upgrade, or by an old replica
+	// during a rolling deploy). Missing one would leave a revoked session
+	// alive, so look them up by exact user_id.
+	keyless := expression.Name(sessionTokenUserKeyAttr).AttributeNotExists()
+	storedIDs := []string{userId}
+	for _, method := range keylessLoginMethods {
+		storedIDs = append(storedIDs, method+":"+userId)
+	}
+	for _, storedID := range storedIDs {
+		old, err := p.queryEq(ctx, schemas.Collections.SessionToken, "user_id", "user_id", storedID, &keyless)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, old...)
+	}
+	return items, nil
+}
+
+// indexUnusable reports whether queryErr, returned by a query on index, is due
+// to the index being missing or not ACTIVE yet. AWS does not document the error
+// for an index that is still being built, and DynamoDB Local answers with an
+// InternalFailure, so the index status decides. The two codes used for a
+// missing index are accepted as is, which keeps the fallback working without
+// the dynamodb:DescribeTable permission.
+func (p *provider) indexUnusable(ctx context.Context, table, index string, queryErr error) bool {
+	var apiErr smithy.APIError
+	if errors.As(queryErr, &apiErr) {
+		switch apiErr.ErrorCode() {
+		case "ValidationException", "ResourceNotFoundException":
+			return true
+		}
+	}
+	desc, err := p.client.DescribeTable(ctx, &dynamodb.DescribeTableInput{TableName: aws.String(table)})
+	if err != nil {
+		return false
+	}
+	for _, idx := range desc.Table.GlobalSecondaryIndexes {
+		if aws.ToString(idx.IndexName) == index {
+			return idx.IndexStatus != types.IndexStatusActive
+		}
+	}
+	return true
+}
+
+// DeleteSessionTokensByNamespace deletes all session tokens for a namespace.
+//
+// This still reads the whole table: a namespace is a login method, so an index
+// on it would put most of the table's writes on one partition. Only the
+// matching items are returned.
 func (p *provider) DeleteSessionTokensByNamespace(ctx context.Context, namespace string) error {
-	prefix := namespace + ":"
-	items, err := p.scanAllRaw(ctx, schemas.Collections.SessionToken, nil, nil)
+	f := expression.Name("user_id").BeginsWith(namespace + ":")
+	items, err := p.scanFilteredAll(ctx, schemas.Collections.SessionToken, nil, &f)
 	if err != nil {
 		return err
 	}
@@ -125,10 +249,8 @@ func (p *provider) DeleteSessionTokensByNamespace(ctx context.Context, namespace
 		if err := unmarshalItem(it, &t); err != nil {
 			return err
 		}
-		if strings.HasPrefix(t.UserID, prefix) {
-			if err := p.deleteItemByHash(ctx, schemas.Collections.SessionToken, "id", t.ID); err != nil {
-				return err
-			}
+		if err := p.deleteItemByHash(ctx, schemas.Collections.SessionToken, "id", t.ID); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -381,7 +503,11 @@ func (p *provider) ClaimSessionToken(ctx context.Context, token *schemas.Session
 	if token.UpdatedAt == 0 {
 		token.UpdatedAt = time.Now().Unix()
 	}
-	err := p.putItemIfAbsent(ctx, schemas.Collections.SessionToken, "id", token)
+	item, err := marshalSessionToken(token)
+	if err != nil {
+		return false, err
+	}
+	err = p.putRawItemIfAbsent(ctx, schemas.Collections.SessionToken, "id", item)
 	var lost *types.ConditionalCheckFailedException
 	switch {
 	case err == nil:

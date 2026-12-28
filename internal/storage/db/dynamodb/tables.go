@@ -147,8 +147,12 @@ func (p *provider) ensureTables(ctx context.Context) error {
 			attr: []types.AttributeDefinition{
 				{AttributeName: aws.String("id"), AttributeType: types.ScalarAttributeTypeS},
 				{AttributeName: aws.String("user_id"), AttributeType: types.ScalarAttributeTypeS},
+				{AttributeName: aws.String(sessionTokenUserKeyAttr), AttributeType: types.ScalarAttributeTypeS},
 			},
-			gsi: []types.GlobalSecondaryIndex{gsi("user_id", "user_id")},
+			gsi: []types.GlobalSecondaryIndex{
+				gsi("user_id", "user_id"),
+				gsi(sessionTokenUserKeyIndex, sessionTokenUserKeyAttr),
+			},
 		},
 		{
 			name: schemas.Collections.MFASession,
@@ -316,6 +320,13 @@ func (p *provider) ensureTables(ctx context.Context) error {
 		gsi(verificationRequestEmailIndex, "email")); err != nil {
 		p.dependencies.Log.Warn().Err(err).Str("table", schemas.Collections.VerificationRequest).
 			Msg("could not add the email index to the existing verification request table; lookups by email will scan until it exists")
+	}
+	// Same for the session token user_key index, on the same terms.
+	if err := ensureGSI(ctx, p.client, schemas.Collections.SessionToken,
+		types.AttributeDefinition{AttributeName: aws.String(sessionTokenUserKeyAttr), AttributeType: types.ScalarAttributeTypeS},
+		gsi(sessionTokenUserKeyIndex, sessionTokenUserKeyAttr)); err != nil {
+		p.dependencies.Log.Warn().Err(err).Str("table", schemas.Collections.SessionToken).
+			Msg("could not add the user_key index to the existing session token table; deleting all of a user's sessions will scan until it exists")
 	}
 	return nil
 }
