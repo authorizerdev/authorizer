@@ -14,10 +14,15 @@ import (
 	"github.com/authorizerdev/authorizer/internal/graph/model"
 	"github.com/authorizerdev/authorizer/internal/metrics"
 	"github.com/authorizerdev/authorizer/internal/refs"
+	"github.com/authorizerdev/authorizer/internal/storage"
 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
 	"github.com/authorizerdev/authorizer/internal/token"
 	"github.com/authorizerdev/authorizer/internal/validators"
 )
+
+// resetOTPAttemptsCachePrefix namespaces the failed-code counter of one password
+// reset session. The threshold and window are VerifyOTP's.
+const resetOTPAttemptsCachePrefix = "reset_otp_failed_attempts:"
 
 // ResetPassword resets a user's password using either an email verification
 // token or a mobile OTP. Transport-agnostic port of
@@ -120,9 +125,35 @@ func (p *provider) ResetPassword(ctx context.Context, meta RequestMetadata, para
 			log.Debug().Err(err).Msg("Failed to get mfa session")
 			return nil, nil, Unauthenticated(`invalid session`)
 		}
+		failed := func(reason string) {
+			metrics.RecordAuthEvent(metrics.EventResetPwd, metrics.StatusFailure)
+			p.auditUser(meta, user, constants.AuditOTPFailedEvent, constants.AuditResourceTypeUser,
+				map[string]string{"factor": auditFactorSMSOTP, "reason": reason, "purpose": "password_reset"})
+		}
+		// Reserve this attempt before checking the code (increment-then-check;
+		// see VerifyOTP for why). Keyed by the session, not by the user as in
+		// VerifyOTP: ForgotPassword hands out these sessions without any
+		// credential, so a per-user lockout would let anyone who knows a phone
+		// number stop its owner from resetting the password. Guessing stays
+		// bounded because every new session also replaces the code.
+		lockKey := resetOTPAttemptsCachePrefix + mfaSession
+		attempts, incErr := p.MemoryStoreProvider.IncrementCache(lockKey, totpLockoutWindowSeconds)
+		if incErr != nil {
+			// Fail open on a store fault, like VerifyOTP.
+			log.Debug().Err(incErr).Msg("Failed to increment reset otp failed-attempt counter")
+		} else if attempts > totpMaxFailedAttempts {
+			metrics.RecordSecurityEvent("otp_verification_locked", "reset_password")
+			log.Warn().Str("user_id", user.ID).Int64("attempts", attempts).Str("ip", meta.IPAddress).Msg("Password reset code locked: too many failed attempts")
+			p.auditLockout(meta, user, constants.AuditOTPLockedEvent, auditFactorSMSOTP, attempts, totpMaxFailedAttempts)
+			return nil, nil, TooManyRequests(`too many failed attempts, please try again later`)
+		}
 		otpRequest, err = p.StorageProvider.GetOTPByPhoneNumber(ctx, phoneNumber)
 		if err != nil {
 			log.Debug().Err(err).Msg("Failed to get otp request by phone number")
+			// Anything else is a storage fault, not a wrong code.
+			if storage.IsNotFound(err) {
+				failed(auditReasonCodeNotFound)
+			}
 			return nil, nil, InvalidArgument(`invalid otp`)
 		}
 		// OTPs are stored as HMAC-SHA256 digests; we deliberately do NOT
@@ -130,11 +161,17 @@ func (p *provider) ResetPassword(ctx context.Context, meta RequestMetadata, para
 		// replayed as a credential by anyone with DB read access.
 		if !crypto.VerifyOTPHash(otp, otpRequest.Otp, p.Config.EncryptionKey) {
 			log.Debug().Msg("Failed to verify otp request: Incorrect value")
+			failed(auditReasonInvalidCode)
 			return nil, nil, InvalidArgument(`invalid otp`)
 		}
 		if otpRequest.ExpiresAt < time.Now().Unix() {
 			log.Debug().Msg("OTP has expired")
+			failed(auditReasonCodeExpired)
 			return nil, nil, InvalidArgument("otp expired")
+		}
+		// The code is right: a password rejected below must not use up attempts.
+		if cErr := p.MemoryStoreProvider.DeleteCacheByPrefix(lockKey); cErr != nil {
+			log.Debug().Err(cErr).Msg("Failed to reset reset-otp failed-attempt counter")
 		}
 	}
 	if params.Password != params.ConfirmPassword {

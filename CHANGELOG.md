@@ -26,6 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `user.login_failed` now says why in its metadata (`bad_password`, `account_revoked` or `mfa_locked`) and also covers logins refused because the account is revoked or its MFA is locked.
 - New metric `authorizer_audit_write_failures_total`. An audit entry that cannot be stored is now logged as an error instead of at debug level.
 
+### Security
+
+- **SMS password reset codes can no longer be guessed without limit.** After five wrong codes, `reset_password` refuses the reset session and the user has to request a new code. Codes for login already had such a limit. Wrong codes and lockouts are recorded as `user.otp_failed` and `user.otp_locked`.
+
 ### Fixed
 
 - **Invite CSV files with blank lines or a final newline import correctly** ([#1003](https://github.com/authorizerdev/authorizer/pull/1003)). The dashboard counted each blank as an invite, so 100 addresses could exceed the batch limit.

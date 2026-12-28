@@ -136,11 +136,12 @@ const (
 	// AuditMFASetupSkippedEvent is logged when a user declines the optional MFA
 	// setup offered at login.
 	AuditMFASetupSkippedEvent = "user.mfa_setup_skipped"
-	// AuditOTPFailedEvent is logged when verify_otp refuses a code: TOTP,
-	// recovery, email or SMS. Metadata holds the factor and the reason.
+	// AuditOTPFailedEvent is logged when verify_otp refuses a code (TOTP,
+	// recovery, email or SMS), or reset_password refuses an SMS code (metadata
+	// "purpose":"password_reset"). Metadata holds the factor and the reason.
 	AuditOTPFailedEvent = "user.otp_failed"
 	// AuditOTPLockedEvent is logged once when failed codes lock an account's
-	// code verification for the lockout window. Not to be confused with
+	// code verification, or one password reset session. Not to be confused with
 	// AuditMFALockedEvent, which the user triggers themselves.
 	AuditOTPLockedEvent = "user.otp_locked"
 	// AuditProfileUpdatedEvent is logged when a user updates their profile.
