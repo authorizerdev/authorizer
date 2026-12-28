@@ -7,8 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+> **Audit logs older than one year are deleted from the first start after upgrading.** To keep them longer, set `--audit-log-retention-period` **before** you upgrade, or set it to `0` to keep them forever. Deleted entries can only come back from a backup. See the upgrade notes below.
+
 ### Added
 
+- **Audit log retention** ([#1001](https://github.com/authorizerdev/authorizer/pull/1001)). Audit logs used to grow without bound. A background cleanup now deletes entries older than `--audit-log-retention-period` (default `8760h`, one year, the minimum history PCI DSS asks for; `0` keeps them forever). It runs at startup and then every `--audit-log-cleanup-interval` (default `24h`).
 - **Every API call an agent makes is recorded.** A call with a delegated token (RFC 8693) over GraphQL, gRPC, REST or MCP now writes an audit entry, a log line and a metric. Before, permission checks, MCP tool calls and refused calls left no audit entry.
   - `agent.action` records a call that passed the scope check and `agent.action_denied` one that was refused. The actor is the agent and the resource is the user it acted for, so filtering on `resource_id` lists everything agents did for a user. The metadata holds the operation, outcome, scopes, `token_id` and protocol, and for permission checks each decision and which side denied it.
   - The `token.issued` entry of a token exchange and the `ciba.token_issued` entry carry the same `token_id`, plus the scopes granted.
@@ -23,10 +26,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `user.login_failed` now says why in its metadata (`bad_password`, `account_revoked` or `mfa_locked`) and also covers logins refused because the account is revoked or its MFA is locked.
 - New metric `authorizer_audit_write_failures_total`. An audit entry that cannot be stored is now logged as an error instead of at debug level.
 
+### Fixed
+
+- **Invite CSV files with blank lines or a final newline import correctly** ([#1003](https://github.com/authorizerdev/authorizer/pull/1003)). The dashboard counted each blank as an invite, so 100 addresses could exceed the batch limit.
+- **Deleting a user's sessions on DynamoDB no longer scans the whole session token table** ([#1002](https://github.com/authorizerdev/authorizer/pull/1002)). It uses a new index, which the server adds to existing tables at startup.
+
 ### Changed
 
+- **A TOTP recovery code now starts a new authenticator setup** ([#999](https://github.com/authorizerdev/authorizer/pull/999)). After a recovery code is accepted, `verify_otp` returns `should_show_totp_screen` with a new secret, QR code and recovery codes instead of tokens, and the login completes once a code from the new authenticator is confirmed. The user's last unused recovery code still logs them in directly. Each recovery code used is recorded as `user.mfa_recovery_code_used`.
 - **Audit metadata of agent actions is JSON.** The `user.profile_updated`, `user.deactivated` and `user.logout` entries written for an agent used to hold `delegated_user_id=... delegated_user_email=...` as text. They now have the JSON keys `on_behalf_of`, `on_behalf_of_email` and `token_id`. Update log queries that match the old text; existing entries are not rewritten.
 - **`user.email_verified` and `user.phone_verified` are written only when an address is verified.** Every login completed with an MFA code or a magic link used to write one, and no login event. Those logins now write `user.login_success`. Update reports that counted verifications as logins.
+
+### Upgrade notes
+
+- **Audit log retention:** decide on a period before you upgrade. The default deletes entries older than one year at the first start. Some rules ask for longer, and a period under 12 months does not meet PCI DSS unless you archive the logs elsewhere.
+- **Custom login UIs:** handle the TOTP setup screen after a recovery code. A UI that expects tokens there will not complete the login. The hosted login page and `@authorizerdev/authorizer-react` 2.2.2 already handle it.
+- **DynamoDB:** grant the server `dynamodb:UpdateTable`, or add the `user_key` index on the session token table yourself. Without it sessions are still deleted correctly, but with the full scan, and startup logs a warning.
 
 ## [2.5.3] - 2026-12-17
 
