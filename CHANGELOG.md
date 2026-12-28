@@ -24,7 +24,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `token.refresh_reuse_detected` when a rotated refresh token is replayed and its session is revoked, with the `client_id` and `family_id`.
   - `user.mfa_setup_skipped` when a user declines the optional MFA setup.
   - `user.login_failed` now says why in its metadata (`bad_password`, `account_revoked` or `mfa_locked`) and also covers logins refused because the account is revoked or its MFA is locked.
+- **Token and client activity is in the audit log.** New events:
+  - `oauth.client_registered` when a client registers itself, with its name and redirect URIs. Its actor type is the new `anonymous`.
+  - `oauth.consent_granted` and `oauth.consent_denied` for a user's decision about a self-registered client, with the scopes and redirect URI.
+  - `agent.token_rejected` when a genuine delegated token is refused because its session ended, its user is inactive or it was issued for another resource. Once per token and reason.
+  - `sso.callback_failed` when an organisation's OIDC SSO login fails, as `saml.acs_failed` already did for SAML.
+  - `token.revoked` is now also written, and counted in the metrics, when a token is revoked through the GraphQL, gRPC or REST API.
+- **Requests can be traced through the logs.** HTTP and gRPC log lines carry a `request_id`, which is returned in the `X-Request-Id` response header. An ID sent by a proxy or client is kept. gRPC log lines also name the caller (`user_id`, `agent_id` or `super_admin`).
 - New metric `authorizer_audit_write_failures_total`. An audit entry that cannot be stored is now logged as an error instead of at debug level.
+
+### Security
+
+- **The organisation SSO callback no longer puts text from the URL into a metric label.** In 2.5.3, an anonymous caller could add a new `sso_state_not_bound` series to memory with every made-up organisation name. The label is now the constant `oidc`; the organisation is in the `sso.callback_failed` audit entry.
 
 ### Fixed
 
@@ -35,6 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **A TOTP recovery code now starts a new authenticator setup** ([#999](https://github.com/authorizerdev/authorizer/pull/999)). After a recovery code is accepted, `verify_otp` returns `should_show_totp_screen` with a new secret, QR code and recovery codes instead of tokens, and the login completes once a code from the new authenticator is confirmed. The user's last unused recovery code still logs them in directly. Each recovery code used is recorded as `user.mfa_recovery_code_used`.
 - **Audit metadata of agent actions is JSON.** The `user.profile_updated`, `user.deactivated` and `user.logout` entries written for an agent used to hold `delegated_user_id=... delegated_user_email=...` as text. They now have the JSON keys `on_behalf_of`, `on_behalf_of_email` and `token_id`. Update log queries that match the old text; existing entries are not rewritten.
+- **Metadata of `token.issued` and `token.refreshed` is JSON.** It used to be the bare grant type. It now has the keys `grant_type`, `client_id` and `scope`. Update any log query that matches the old text.
 - **`user.email_verified` and `user.phone_verified` are written only when an address is verified.** Every login completed with an MFA code or a magic link used to write one, and no login event. Those logins now write `user.login_success`. Update reports that counted verifications as logins.
 
 ### Upgrade notes

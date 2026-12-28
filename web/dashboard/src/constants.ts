@@ -445,10 +445,15 @@ export const auditActorTypes = [
 	'agent',
 	'service_account',
 	'scim',
+	'anonymous',
 ];
 
 export const auditActionCategories: Record<string, string[]> = {
-	'Agents (acting for a user)': ['agent.action', 'agent.action_denied'],
+	'Agents (acting for a user)': [
+		'agent.action',
+		'agent.action_denied',
+		'agent.token_rejected',
+	],
 	'User Auth': [
 		'user.login_success',
 		'user.login_failed',
@@ -502,6 +507,9 @@ export const auditActionCategories: Record<string, string[]> = {
 		'oauth.callback_success',
 		'oauth.callback_failed',
 		'oauth.unverified_account_replaced',
+		'oauth.consent_granted',
+		'oauth.consent_denied',
+		'oauth.client_registered',
 	],
 	Tokens: [
 		'token.issued',
@@ -522,6 +530,7 @@ export const auditActionCategories: Record<string, string[]> = {
 	'SSO and SAML': [
 		'sso.login_initiated',
 		'sso.callback_success',
+		'sso.callback_failed',
 		'saml.login_initiated',
 		'saml.acs_success',
 		'saml.acs_failed',

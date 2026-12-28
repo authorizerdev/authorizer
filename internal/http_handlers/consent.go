@@ -267,7 +267,7 @@ func (h *httpProvider) ConsentHandler() gin.HandlerFunc {
 		tokenData, err := h.TokenProvider.GetUserIDFromSessionOrAccessToken(gc)
 		if err != nil || tokenData == nil || tokenData.UserID != pending.UserID {
 			metrics.RecordSecurityEvent("cimd_consent_session_mismatch", "authorize")
-			log.Warn().Msg("consent rejected: submitted by a different session than it was issued to")
+			log.Warn().Str("user_id", pending.UserID).Str("client_id", pending.ClientID).Msg("consent rejected: submitted by a different session than it was issued to")
 			h.consentError(gc, http.StatusUnauthorized,
 				"Please sign in again",
 				"This approval was created for a different sign-in session, so it was not applied.",
@@ -329,6 +329,7 @@ func (h *httpProvider) ConsentHandler() gin.HandlerFunc {
 			// registered redirect_uri, not rendered here — the client is waiting
 			// on that callback and would otherwise hang.
 			metrics.RecordSecurityEvent("cimd_consent_denied", "authorize")
+			h.auditConsent(gc, constants.AuditOAuthConsentDeniedEvent, &pending)
 			// redirectErrorToRP, not a hand-rolled query-string redirect: the
 			// original request may have asked for fragment, form_post or
 			// web_message, and delivering a query-string 302 to a client that
@@ -364,8 +365,30 @@ func (h *httpProvider) ConsentHandler() gin.HandlerFunc {
 				"Please return to the application and try connecting again.")
 			return
 		}
+		h.auditConsent(gc, constants.AuditOAuthConsentGrantedEvent, &pending)
 		gc.Redirect(http.StatusFound, "/authorize?"+pending.Query)
 	}
+}
+
+// auditConsent records the user's decision about a client: what it was shown
+// asking for, and where the authorization code goes.
+func (h *httpProvider) auditConsent(gc *gin.Context, action string, pending *pendingConsent) {
+	metadata, _ := json.Marshal(map[string]string{
+		"client_id":    pending.ClientID,
+		"client_name":  pending.ClientName,
+		"redirect_uri": pending.RedirectURI,
+		"scope":        strings.Join(pending.Scopes, " "),
+	})
+	h.AuditProvider.LogEvent(audit.Event{
+		Action:       action,
+		ActorID:      pending.UserID,
+		ActorType:    constants.AuditActorTypeUser,
+		ResourceType: constants.AuditResourceTypeClient,
+		ResourceID:   pending.ClientID,
+		Metadata:     string(metadata),
+		IPAddress:    utils.GetIP(gc.Request),
+		UserAgent:    utils.GetUserAgent(gc.Request),
+	})
 }
 
 // consentGrantKey names the single-use marker that tells the authorize handler

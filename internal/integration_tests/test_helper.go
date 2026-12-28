@@ -383,6 +383,12 @@ func initTestSetup(t *testing.T, cfg *config.Config) *testSetup {
 	})
 	require.NoError(t, err)
 
+	// Initialize audit provider
+	auditProvider := audit.New(&audit.Dependencies{
+		Log:             &logger,
+		StorageProvider: storageProvider,
+	})
+
 	tokenStorage := storage.Provider(storageProvider)
 	if testTokenStorage != nil {
 		tokenStorage = testTokenStorage(storageProvider)
@@ -391,6 +397,7 @@ func initTestSetup(t *testing.T, cfg *config.Config) *testSetup {
 		Log:                 &logger,
 		MemoryStoreProvider: memoryStoreProvider,
 		StorageProvider:     tokenStorage,
+		AuditProvider:       auditProvider,
 	})
 	require.NoError(t, err)
 
@@ -403,12 +410,6 @@ func initTestSetup(t *testing.T, cfg *config.Config) *testSetup {
 		Log: &logger,
 	})
 	require.NoError(t, err)
-
-	// Initialize audit provider
-	auditProvider := audit.New(&audit.Dependencies{
-		Log:             &logger,
-		StorageProvider: storageProvider,
-	})
 
 	// Programmable DNS stub for domain-verification tests — never hits real DNS.
 	dnsResolver := newMockDNSResolver()

@@ -8,6 +8,8 @@ import (
 	"github.com/authorizerdev/authorizer/internal/crypto"
 	"github.com/authorizerdev/authorizer/internal/graph/model"
 	"github.com/authorizerdev/authorizer/internal/memory_store"
+	"github.com/authorizerdev/authorizer/internal/metrics"
+	"github.com/authorizerdev/authorizer/internal/storage/schemas"
 )
 
 // Revoke invalidates a refresh token. Typed mirror of RFC 7009.
@@ -66,5 +68,9 @@ func (p *provider) Revoke(ctx context.Context, meta RequestMetadata, params *mod
 		log.Debug().Err(err).Msg("failed to delete user session")
 		return nil, nil, err
 	}
+	metrics.RecordAuthEvent(metrics.EventTokenRevoke, metrics.StatusSuccess)
+	clientID, _ := claims["aud"].(string)
+	p.auditUser(meta, &schemas.User{ID: userID}, constants.AuditTokenRevokedEvent, constants.AuditResourceTypeToken,
+		map[string]string{"client_id": clientID})
 	return &model.Response{Message: "Token revoked"}, nil, nil
 }

@@ -28,6 +28,7 @@ import (
 	authorizerv1 "github.com/authorizerdev/authorizer/gen/go/authorizer/v1"
 	"github.com/authorizerdev/authorizer/internal/grpcsrv/inprocess"
 	"github.com/authorizerdev/authorizer/internal/parsers"
+	"github.com/authorizerdev/authorizer/internal/utils"
 )
 
 // bufconn size; large enough that in-process gateway calls never block.
@@ -295,6 +296,10 @@ func incomingHeaderMatcher(fallback func(string) (string, bool)) func(string) (s
 	return func(key string) (string, bool) {
 
 		if strings.EqualFold(key, "x-authorizer-admin-secret") {
+			return key, true
+		}
+		// Lets the gRPC log line of a REST call carry the HTTP request's ID.
+		if strings.EqualFold(key, utils.RequestIDHeader) {
 			return key, true
 		}
 		// Refuse client-supplied forwarding headers outright. The full set is

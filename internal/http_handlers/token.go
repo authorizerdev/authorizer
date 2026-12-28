@@ -1011,6 +1011,11 @@ func (h *httpProvider) TokenHandler() gin.HandlerFunc {
 		} else {
 			metrics.RecordAuthEvent(metrics.EventTokenIssued, metrics.StatusSuccess)
 		}
+		issuedMetadata, _ := json.Marshal(map[string]string{
+			"grant_type": grantType,
+			"client_id":  resolvedClient.ClientID,
+			"scope":      strings.Join(scope, " "),
+		})
 		auditAction := constants.AuditTokenIssuedEvent
 		if isRefreshTokenGrant {
 			auditAction = constants.AuditTokenRefreshedEvent
@@ -1022,7 +1027,7 @@ func (h *httpProvider) TokenHandler() gin.HandlerFunc {
 			ActorEmail:   refs.StringValue(user.Email),
 			ResourceType: constants.AuditResourceTypeToken,
 			ResourceID:   user.ID,
-			Metadata:     grantType,
+			Metadata:     string(issuedMetadata),
 			IPAddress:    utils.GetIP(gc.Request),
 			UserAgent:    utils.GetUserAgent(gc.Request),
 		})

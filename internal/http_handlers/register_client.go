@@ -1,6 +1,7 @@
 package http_handlers
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
@@ -10,10 +11,12 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 
+	"github.com/authorizerdev/authorizer/internal/audit"
 	"github.com/authorizerdev/authorizer/internal/constants"
 	"github.com/authorizerdev/authorizer/internal/graph/model"
 	"github.com/authorizerdev/authorizer/internal/metrics"
 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
+	"github.com/authorizerdev/authorizer/internal/utils"
 )
 
 // maxRegisteredClients is a hard ceiling on the number of rows in the client
@@ -232,6 +235,16 @@ func (h *httpProvider) RegisterClientHandler() gin.HandlerFunc {
 		metrics.RecordSecurityEvent("dcr_client_registered", "register")
 		log.Info().Str("client_id", created.ClientID).Str("client_name", clientName).
 			Msg("dynamically registered a new public client")
+		metadata, _ := json.Marshal(map[string]any{"client_name": clientName, "redirect_uris": normalized})
+		h.AuditProvider.LogEvent(audit.Event{
+			Action:       constants.AuditClientSelfRegisteredEvent,
+			ActorType:    constants.AuditActorTypeAnonymous,
+			ResourceType: constants.AuditResourceTypeClient,
+			ResourceID:   created.ClientID,
+			Metadata:     string(metadata),
+			IPAddress:    utils.GetIP(gc.Request),
+			UserAgent:    utils.GetUserAgent(gc.Request),
+		})
 
 		// RFC 7591 §3.2.1: 201 Created, no-store, and the registered metadata
 		// echoed back. client_secret and client_secret_expires_at are absent

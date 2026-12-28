@@ -288,6 +288,15 @@ func TestDynamicClientRegistrationEndToEnd(t *testing.T) {
 		require.NoError(t, cErr)
 		assert.Equal(t, "http://localhost:8099/mcp", claims["aud"],
 			"the rotated token must stay bound to the resource the user consented to")
+
+		// The audit trail names the client on both the issue and the refresh.
+		for _, action := range []string{constants.AuditTokenIssuedEvent, constants.AuditTokenRefreshedEvent} {
+			rows := actionRows(t, ts, action)
+			require.NotEmpty(t, rows, action)
+			for _, l := range rows {
+				assert.Equal(t, clientID, auditMeta(t, l)["client_id"], action)
+			}
+		}
 	})
 
 	t.Run("an implicit response type is refused", func(t *testing.T) {
