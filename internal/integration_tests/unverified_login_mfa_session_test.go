@@ -3,6 +3,7 @@ package integration_tests
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,6 +17,8 @@ import (
 	"github.com/authorizerdev/authorizer/internal/crypto"
 	"github.com/authorizerdev/authorizer/internal/graph/model"
 	"github.com/authorizerdev/authorizer/internal/refs"
+	"github.com/authorizerdev/authorizer/internal/service"
+	"github.com/authorizerdev/authorizer/internal/storage"
 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
 )
 
@@ -92,15 +95,45 @@ func lookupChannelUser(ctx context.Context, t *testing.T, ts *testSetup, ch unve
 	return user
 }
 
-// TestUnverifiedLoginMFASessionCannotBypassPassword: a login against an
-// account whose email/phone is still unverified sends a verification OTP
-// before the password is checked. The MFA session it arms may only be
-// redeemed by verify_otp with that OTP; it must not be accepted as proof of a
-// completed first factor by any endpoint, or a wrong password would be enough
-// to obtain tokens or enroll a factor.
-func TestUnverifiedLoginMFASessionCannotBypassPassword(t *testing.T) {
+// TestUnverifiedLoginChecksPasswordFirst: a login against an account whose
+// email/phone is still unverified must not send a code, or hand out a session,
+// for a wrong password. Whoever received that code would sign in with it, and
+// verify the contact, on an account whose password somebody else may have set.
+func TestUnverifiedLoginChecksPasswordFirst(t *testing.T) {
 	const password = "RealPassword@123"
-	const wrongPassword = "WrongPassword@123"
+	ts := initTestSetup(t, unverifiedLoginTestConfig())
+	_, ctx := createContext(ts)
+	for _, ch := range newUnverifiedLoginChannels(ctx, t, ts, password) {
+		t.Run(ch.name, func(t *testing.T) {
+			before := latestMfaSessionCookie(ts)
+			res, err := ts.GraphQLProvider.Login(ctx, ch.loginRequest("WrongPassword@123"))
+			requireServiceErrorKind(t, err, service.KindUnauthenticated, "invalid")
+			assert.Nil(t, res)
+			assert.Equal(t, before, latestMfaSessionCookie(ts))
+			if ch.email != nil {
+				_, err = ts.StorageProvider.GetOTPByEmail(ctx, *ch.email)
+			} else {
+				_, err = ts.StorageProvider.GetOTPByPhoneNumber(ctx, *ch.phoneNumber)
+			}
+			assert.True(t, storage.IsNotFound(err), "no code may be stored, got %v", err)
+
+			// Wrong passwords count towards the lockout here too.
+			for range 20 {
+				if _, err = ts.GraphQLProvider.Login(ctx, ch.loginRequest("WrongPassword@123")); err != nil && strings.Contains(err.Error(), "too many") {
+					break
+				}
+			}
+			requireServiceErrorKind(t, err, service.KindTooManyRequests, "too many failed attempts")
+		})
+	}
+}
+
+// TestUnverifiedLoginMFASessionCannotSkipVerification: a login with the right
+// password on an account whose email/phone is still unverified arms an MFA
+// session that may only be redeemed by verify_otp with the code just sent. No
+// other endpoint may accept it, or the contact would never be proved.
+func TestUnverifiedLoginMFASessionCannotSkipVerification(t *testing.T) {
+	const password = "RealPassword@123"
 
 	cfg := unverifiedLoginTestConfig()
 	ts := initTestSetup(t, cfg)
@@ -114,13 +147,13 @@ func TestUnverifiedLoginMFASessionCannotBypassPassword(t *testing.T) {
 			t.Helper()
 			ch = newUnverifiedLoginChannels(ctx, t, ts, password)[i]
 		}
-		// armWrongPassword logs in with a wrong password and attaches the
+		// armUnverified logs in with the right password and attaches the
 		// resulting MFA session cookie to req.
-		armWrongPassword := func(t *testing.T) {
+		armUnverified := func(t *testing.T) {
 			t.Helper()
 			req.Header.Set("Cookie", "")
 			req.Header.Set("Authorization", "")
-			res, err := ts.GraphQLProvider.Login(ctx, ch.loginRequest(wrongPassword))
+			res, err := ts.GraphQLProvider.Login(ctx, ch.loginRequest(password))
 			require.NoError(t, err)
 			require.NotNil(t, res)
 			assert.Equal(t, ch.otpMessage, res.Message)
@@ -132,13 +165,13 @@ func TestUnverifiedLoginMFASessionCannotBypassPassword(t *testing.T) {
 
 		t.Run(name+"/skip_mfa_setup", func(t *testing.T) {
 			freshAccount(t)
-			armWrongPassword(t)
+			armUnverified(t)
 			res, err := ts.GraphQLProvider.SkipMFASetup(ctx, &model.SkipMfaSetupRequest{Email: ch.email, PhoneNumber: ch.phoneNumber})
 			assert.Error(t, err)
 			assert.True(t, res == nil || res.AccessToken == nil, "skip_mfa_setup must not issue tokens")
 
 			// The identifier-less form resolves the account from the session.
-			armWrongPassword(t)
+			armUnverified(t)
 			res, err = ts.GraphQLProvider.SkipMFASetup(ctx, &model.SkipMfaSetupRequest{})
 			assert.Error(t, err)
 			assert.True(t, res == nil || res.AccessToken == nil, "skip_mfa_setup must not issue tokens")
@@ -146,10 +179,10 @@ func TestUnverifiedLoginMFASessionCannotBypassPassword(t *testing.T) {
 
 		t.Run(name+"/lock_mfa", func(t *testing.T) {
 			freshAccount(t)
-			armWrongPassword(t)
+			armUnverified(t)
 			_, err := ts.GraphQLProvider.LockMFA(ctx, &model.LockMfaRequest{Email: ch.email, PhoneNumber: ch.phoneNumber})
 			assert.Error(t, err)
-			armWrongPassword(t)
+			armUnverified(t)
 			_, err = ts.GraphQLProvider.LockMFA(ctx, &model.LockMfaRequest{})
 			assert.Error(t, err)
 			assert.Nil(t, lookupChannelUser(ctx, t, ts, ch).MFALockedAt, "account must not be locked")
@@ -159,20 +192,20 @@ func TestUnverifiedLoginMFASessionCannotBypassPassword(t *testing.T) {
 			freshAccount(t)
 			setupReq := &model.OtpMfaSetupRequest{Email: ch.email, PhoneNumber: ch.phoneNumber}
 
-			armWrongPassword(t)
+			armUnverified(t)
 			_, err := ts.GraphQLProvider.EmailOTPMFASetup(ctx, setupReq)
 			assert.Error(t, err, "email_otp_mfa_setup")
 
-			armWrongPassword(t)
+			armUnverified(t)
 			_, err = ts.GraphQLProvider.SMSOTPMFASetup(ctx, setupReq)
 			assert.Error(t, err, "sms_otp_mfa_setup")
 
-			armWrongPassword(t)
+			armUnverified(t)
 			totpRes, err := ts.GraphQLProvider.TOTPMFASetup(ctx, setupReq)
 			assert.Error(t, err, "totp_mfa_setup")
 			assert.True(t, totpRes == nil || totpRes.AuthenticatorSecret == nil, "totp_mfa_setup must not return a secret")
 
-			armWrongPassword(t)
+			armUnverified(t)
 			_, err = ts.GraphQLProvider.TOTPMFASetup(ctx, &model.OtpMfaSetupRequest{})
 			assert.Error(t, err, "totp_mfa_setup without identifier")
 
@@ -185,24 +218,24 @@ func TestUnverifiedLoginMFASessionCannotBypassPassword(t *testing.T) {
 
 		t.Run(name+"/resend_otp_without_identifier", func(t *testing.T) {
 			freshAccount(t)
-			armWrongPassword(t)
+			armUnverified(t)
 			_, err := ts.GraphQLProvider.ResendOTP(ctx, &model.ResendOTPRequest{})
 			assert.Error(t, err)
 		})
 
 		t.Run(name+"/webauthn_registration", func(t *testing.T) {
 			freshAccount(t)
-			armWrongPassword(t)
+			armUnverified(t)
 			_, err := ts.GraphQLProvider.WebauthnRegistrationOptions(ctx, ch.email, ch.phoneNumber)
 			assert.Error(t, err, "webauthn_registration_options")
 
-			armWrongPassword(t)
+			armUnverified(t)
 			_, err = ts.GraphQLProvider.WebauthnRegistrationOptions(ctx, nil, nil)
 			assert.Error(t, err, "webauthn_registration_options without identifier")
 
 			// The session check must reject the caller before the credential
 			// is even looked at.
-			armWrongPassword(t)
+			armUnverified(t)
 			res, err := ts.GraphQLProvider.WebauthnRegistrationVerify(ctx, &model.WebauthnRegistrationVerifyRequest{
 				Credential:  "{}",
 				Email:       ch.email,
@@ -216,17 +249,17 @@ func TestUnverifiedLoginMFASessionCannotBypassPassword(t *testing.T) {
 		t.Run(name+"/verify_otp_without_correct_otp", func(t *testing.T) {
 			freshAccount(t)
 			for _, otp := range []string{"", "000000"} {
-				armWrongPassword(t)
+				armUnverified(t)
 				res, err := ts.GraphQLProvider.VerifyOTP(ctx, &model.VerifyOTPRequest{Email: ch.email, PhoneNumber: ch.phoneNumber, Otp: otp})
 				assert.Error(t, err)
 				assert.True(t, res == nil || res.AccessToken == nil, "verify_otp(%q) must not issue tokens", otp)
 
-				armWrongPassword(t)
+				armUnverified(t)
 				res, err = ts.GraphQLProvider.VerifyOTP(ctx, &model.VerifyOTPRequest{Otp: otp})
 				assert.Error(t, err)
 				assert.True(t, res == nil || res.AccessToken == nil, "verify_otp(%q) without identifier must not issue tokens", otp)
 
-				armWrongPassword(t)
+				armUnverified(t)
 				res, err = ts.GraphQLProvider.VerifyOTP(ctx, &model.VerifyOTPRequest{Email: ch.email, PhoneNumber: ch.phoneNumber, Otp: otp, IsTotp: refs.NewBoolRef(true)})
 				assert.Error(t, err)
 				assert.True(t, res == nil || res.AccessToken == nil, "verify_otp(%q, totp) must not issue tokens", otp)

@@ -24,6 +24,9 @@ const (
 	// the event Metadata under "on_behalf_of" so both halves of "who did
 	// this, and for whom" survive.
 	AuditActorTypeAgent = "agent"
+	// AuditActorTypeAnonymous identifies an unauthenticated caller, e.g. a client
+	// registering itself.
+	AuditActorTypeAnonymous = "anonymous"
 	// AuditActorTypeServiceAccount identifies a machine/workload service account
 	// as the audit actor (client_credentials grant, RFC 6749 §4.4).
 	AuditActorTypeServiceAccount = "service_account"
@@ -62,6 +65,9 @@ const (
 	AuditResourceTypeEmailTemplate = "email_template"
 	// AuditResourceTypeToken represents an auth token.
 	AuditResourceTypeToken = "token"
+	// AuditResourceTypeClient identifies an OAuth client by its client_id. Used
+	// for clients nobody vouched for: self-registered ones, and consent to them.
+	AuditResourceTypeClient = "client"
 	// AuditResourceTypeFgaModel represents a fine-grained authorization model.
 	AuditResourceTypeFgaModel = "fga_model"
 	// AuditResourceTypeFgaTuple represents a fine-grained authorization tuple.
@@ -136,11 +142,12 @@ const (
 	// AuditMFASetupSkippedEvent is logged when a user declines the optional MFA
 	// setup offered at login.
 	AuditMFASetupSkippedEvent = "user.mfa_setup_skipped"
-	// AuditOTPFailedEvent is logged when verify_otp refuses a code: TOTP,
-	// recovery, email or SMS. Metadata holds the factor and the reason.
+	// AuditOTPFailedEvent is logged when verify_otp refuses a code (TOTP,
+	// recovery, email or SMS), or reset_password refuses an SMS code (metadata
+	// "purpose":"password_reset"). Metadata holds the factor and the reason.
 	AuditOTPFailedEvent = "user.otp_failed"
 	// AuditOTPLockedEvent is logged once when failed codes lock an account's
-	// code verification for the lockout window. Not to be confused with
+	// code verification, or one password reset session. Not to be confused with
 	// AuditMFALockedEvent, which the user triggers themselves.
 	AuditOTPLockedEvent = "user.otp_locked"
 	// AuditProfileUpdatedEvent is logged when a user updates their profile.
@@ -151,6 +158,12 @@ const (
 	AuditOTPResentEvent = "user.otp_resent"
 	// AuditVerifyEmailResentEvent is logged when a verification email is resent.
 	AuditVerifyEmailResentEvent = "user.verify_email_resent"
+	// AuditUnvouchedCredentialsRemovedEvent is logged when proving ownership of
+	// a never-verified email address removes the credentials the account
+	// collected before that proof (account pre-hijacking defense), or a password
+	// reset by SMS removes a never-verified email address. The metadata names
+	// what was removed.
+	AuditUnvouchedCredentialsRemovedEvent = "user.unvouched_credentials_removed"
 	// AuditOAuthUnverifiedAccountReplacedEvent is logged when a social login
 	// deletes an unverified pre-existing account holding the same email
 	// (account pre-hijacking defense) and provisions a fresh one for the
@@ -210,11 +223,20 @@ const (
 	AuditOAuthCallbackSuccessEvent = "oauth.callback_success"
 	// AuditOAuthCallbackFailedEvent is logged when an OAuth callback fails.
 	AuditOAuthCallbackFailedEvent = "oauth.callback_failed"
+	// AuditOAuthConsentGrantedEvent is logged when a user approves a
+	// self-registered client's access on the consent page.
+	AuditOAuthConsentGrantedEvent = "oauth.consent_granted"
+	// AuditOAuthConsentDeniedEvent is logged when a user refuses it.
+	AuditOAuthConsentDeniedEvent = "oauth.consent_denied"
+	// AuditClientSelfRegisteredEvent is logged when a client registers itself
+	// through /oauth/register (RFC 7591). The caller is anonymous.
+	AuditClientSelfRegisteredEvent = "oauth.client_registered"
 	// AuditSSOLoginInitiatedEvent is logged when an org OIDC SSO login is started.
 	AuditSSOLoginInitiatedEvent = "sso.login_initiated"
 	// AuditSSOCallbackSuccessEvent is logged when an org OIDC SSO callback succeeds.
 	AuditSSOCallbackSuccessEvent = "sso.callback_success"
-	// AuditSSOCallbackFailedEvent: RESERVED, never emitted — the org OIDC callback currently records failures in logs and metrics only.
+	// AuditSSOCallbackFailedEvent is logged when an org OIDC SSO callback is
+	// refused. Metadata is "<org slug>:<error code>", like AuditSAMLACSFailedEvent.
 	AuditSSOCallbackFailedEvent = "sso.callback_failed"
 	// AuditSAMLLoginInitiatedEvent is logged when an org SAML SP login is started.
 	AuditSAMLLoginInitiatedEvent = "saml.login_initiated"
@@ -431,4 +453,8 @@ const (
 	// AuditAgentActionDeniedEvent is logged when the scope gate refused the
 	// call.
 	AuditAgentActionDeniedEvent = "agent.action_denied"
+	// AuditAgentTokenRejectedEvent is logged when a genuine delegated token is
+	// refused before any operation runs: its user's session is gone, its user is
+	// inactive, or it was issued for another resource. Once per token and reason.
+	AuditAgentTokenRejectedEvent = "agent.token_rejected"
 )

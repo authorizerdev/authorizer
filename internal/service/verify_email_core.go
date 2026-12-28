@@ -143,6 +143,18 @@ func (p *provider) ConsumeEmailVerificationToken(ctx context.Context, meta Reque
 	// See the ORDER IS LOAD-BEARING note above.
 	isSignUp := user.EmailVerifiedAt == nil
 	if isSignUp {
+		// A magic link proves the mailbox and nothing else, so nothing set up on
+		// the account before that proof may survive it. A sign-up link does not
+		// get here: its password is the one the account was created with, and
+		// dropping it would undo every ordinary sign-up. Nor does an address
+		// change: the caller already holds the account.
+		if verificationRequest.Identifier == constants.VerificationTypeMagicLinkLogin {
+			user, err = p.dropUnvouchedCredentials(ctx, meta, user, verificationRequest)
+			if err != nil {
+				log.Debug().Err(err).Msg("failed dropUnvouchedCredentials")
+				return nil, err
+			}
+		}
 		now := time.Now().Unix()
 		user.EmailVerifiedAt = &now
 		user, err = p.StorageProvider.UpdateUser(ctx, user)
@@ -158,7 +170,7 @@ func (p *provider) ConsumeEmailVerificationToken(ctx context.Context, meta Reque
 	// The link proved control of the mailbox. An address change is left out:
 	// the caller already holds the account, so it is no takeover of it.
 	if verificationRequest.Identifier != constants.VerificationTypeUpdateEmail {
-		p.pruneUnvouchedFederatedIdentities(ctx, meta, user)
+		_ = p.pruneUnvouchedFederatedIdentities(ctx, meta, user)
 	}
 
 	redirectURI, _ := claim["redirect_uri"].(string)

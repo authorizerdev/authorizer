@@ -74,17 +74,29 @@ func (p *provider) SkipMFASetup(ctx context.Context, meta RequestMetadata, param
 		}
 	}
 
+	// The account may have been locked since this session was armed.
+	if user.MFALockedAt != nil {
+		log.Debug().Msg("User's MFA is locked, refusing to skip setup")
+		p.auditLoginFailed(meta, user, "", auditReasonMFALocked)
+		return nil, nil, FailedPrecondition(mfaLockedErrMsg)
+	}
+
 	// Recompute the gate: only a genuine mfaGateOfferAll offer (MFA available,
 	// not enforced, no verified factor yet, never skipped before) may be
 	// skipped. Anything else — enforcement, a verified second factor the user
 	// must not bypass (mfaGateBlockVerify), or an already-decided state — is
 	// not skippable.
+	factors, err := p.lookupMFAFactors(ctx, user)
+	if err != nil {
+		log.Debug().Err(err).Msg("Failed to look up mfa factors")
+		return nil, nil, err
+	}
 	gate := resolveMFAGate(
 		effectiveMFAEnabled(p.Config, user),
 		p.Config.EnforceMFA,
 		// The factors the login gate counted (usableMFAFactors): counting one
 		// whose channel is off would refuse to skip the very offer that gate made.
-		p.usableMFAFactors(ctx, user).any(),
+		factors.any(),
 		user.HasSkippedMFASetupAt != nil,
 	)
 	if gate != mfaGateOfferAll {

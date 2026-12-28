@@ -1,17 +1,20 @@
 package token
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"strings"
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/authorizerdev/authorizer/internal/audit"
 	"github.com/authorizerdev/authorizer/internal/constants"
 	"github.com/authorizerdev/authorizer/internal/metrics"
 	"github.com/authorizerdev/authorizer/internal/parsers"
 	"github.com/authorizerdev/authorizer/internal/storage"
 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
+	"github.com/authorizerdev/authorizer/internal/utils"
 )
 
 // ValidateDelegatedAccessToken validates an RFC 8693 delegated access token
@@ -180,7 +183,7 @@ func (p *provider) validateDelegatedForAudience(gc *gin.Context, accessToken str
 			p.dependencies.Log.Debug().Str("aud", aud).Str("expected", expectedAud).
 				Msg("delegated token rejected: audience names a different resource server")
 		}
-		metrics.RecordSecurityEvent("delegated_token_rejected", "audience_mismatch")
+		p.recordDelegatedRejection(gc, res, "audience_mismatch")
 		return res, fmt.Errorf(`unauthorized: token audience is not this server`)
 	}
 
@@ -193,12 +196,12 @@ func (p *provider) validateDelegatedForAudience(gc *gin.Context, accessToken str
 		// visible signal that logout / password reset / admin revoke is actually
 		// taking an agent's access down with the user's session — everything else
 		// about it is a Debug log.
-		metrics.RecordSecurityEvent("delegated_token_rejected", "session_revoked")
+		p.recordDelegatedRejection(gc, res, "session_revoked")
 		return res, fmt.Errorf(`unauthorized: originating session is no longer valid`)
 	}
 
 	if !p.subjectIsLive(gc, userID) {
-		metrics.RecordSecurityEvent("delegated_token_rejected", "subject_inactive")
+		p.recordDelegatedRejection(gc, res, "subject_inactive")
 		return res, fmt.Errorf(`unauthorized: delegation subject is not active`)
 	}
 
@@ -219,6 +222,50 @@ func (p *provider) validateDelegatedForAudience(gc *gin.Context, accessToken str
 	}
 
 	return res, nil
+}
+
+// rejectionSeenTTLSeconds outlives any delegated token, so a rejection is
+// recorded once however long the agent keeps retrying.
+const rejectionSeenTTLSeconds = 24 * 60 * 60
+
+// recordDelegatedRejection counts a refused delegated token every time and
+// writes the log line and audit row once per token and reason: an agent retries
+// a dead token, and one request may validate it more than once. claims come from
+// a token whose signature was verified, so the agent and user are genuine.
+func (p *provider) recordDelegatedRejection(gc *gin.Context, claims map[string]interface{}, reason string) {
+	metrics.RecordSecurityEvent("delegated_token_rejected", reason)
+
+	tokenID, _ := claims["jti"].(string)
+	if tokenID != "" && p.dependencies.MemoryStoreProvider != nil {
+		n, err := p.dependencies.MemoryStoreProvider.IncrementCache("delegated_rejected:"+reason+":"+tokenID, rejectionSeenTTLSeconds)
+		if err == nil && n > 1 {
+			return
+		}
+	}
+	agentID := ImmediateActor(claims)
+	userID, _ := claims["sub"].(string)
+	aud, _ := claims["aud"].(string)
+	p.dependencies.Log.Warn().Str("agent_id", agentID).Str("on_behalf_of", userID).
+		Str("token_id", tokenID).Str("reason", reason).Msg("delegated token rejected")
+	if p.dependencies.AuditProvider == nil {
+		return
+	}
+	metadata, _ := json.Marshal(map[string]string{
+		"on_behalf_of": userID,
+		"token_id":     tokenID,
+		"reason":       reason,
+		"resource":     aud,
+	})
+	p.dependencies.AuditProvider.LogEvent(audit.Event{
+		Action:       constants.AuditAgentTokenRejectedEvent,
+		ActorID:      agentID,
+		ActorType:    constants.AuditActorTypeAgent,
+		ResourceType: constants.AuditResourceTypeUser,
+		ResourceID:   userID,
+		IPAddress:    utils.GetIP(gc.Request),
+		UserAgent:    utils.GetUserAgent(gc.Request),
+		Metadata:     string(metadata),
+	})
 }
 
 // delegationSessionIsLive reports whether the session this delegation was

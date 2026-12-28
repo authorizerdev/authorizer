@@ -41,6 +41,10 @@ func (p *provider) UpsertOTP(ctx context.Context, otpParam *schemas.OTP) (*schem
 		}
 		shouldCreate = true
 	} else {
+		// The row now belongs to the account this code is issued to, so it must
+		// not keep the email or phone number of an earlier issue.
+		otp.Email = otpParam.Email
+		otp.PhoneNumber = otpParam.PhoneNumber
 		otp.Otp = otpParam.Otp
 		otp.ExpiresAt = otpParam.ExpiresAt
 	}
@@ -49,7 +53,13 @@ func (p *provider) UpsertOTP(ctx context.Context, otpParam *schemas.OTP) (*schem
 	if shouldCreate {
 		err = p.putItem(ctx, schemas.Collections.OTP, otp)
 	} else {
-		err = p.updateByHashKey(ctx, schemas.Collections.OTP, "id", otp.ID, otp)
+		// email keys a GSI, so "" is never stored: it is left out of the item
+		// (omitempty) and a previous value must be removed explicitly.
+		var remove []string
+		if otp.Email == "" {
+			remove = []string{"email"}
+		}
+		err = p.updateByHashKeyWithRemoves(ctx, schemas.Collections.OTP, "id", otp.ID, otp, remove)
 	}
 	if err != nil {
 		return nil, err

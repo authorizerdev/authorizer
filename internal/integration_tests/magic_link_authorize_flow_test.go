@@ -297,7 +297,7 @@ func TestMagicLinkAuthorizeCodeWithheldByMFA(t *testing.T) {
 	assert.Empty(t, loc.Query().Get("code"), "no code while MFA withholds the session")
 	assert.NotContains(t, loc.String(), "access_token")
 
-	remaining, _ := ts.MemoryStoreProvider.GetState(state)
+	remaining, _ := ts.MemoryStoreProvider.GetState(codestate.AuthorizeStateKey(state))
 	assert.NotEmpty(t, remaining, "the authorize state must not be consumed by a withheld session")
 }
 
@@ -397,7 +397,7 @@ func TestMagicLinkRedirectValidatedAgainstAuthorizeClient(t *testing.T) {
 
 	const binding = "third-party-browser-binding"
 	state := uuid.NewString()
-	require.NoError(t, ts.MemoryStoreProvider.SetState(state, codestate.EncodeAuthorize(codestate.Authorize{
+	require.NoError(t, ts.MemoryStoreProvider.SetState(codestate.AuthorizeStateKey(state), codestate.EncodeAuthorize(codestate.Authorize{
 		Code:           uuid.NewString(),
 		Challenge:      s256Challenge("third-party-verifier-long-enough-to-be-valid-000") + "::S256",
 		Nonce:          uuid.NewString(),
@@ -443,7 +443,7 @@ func TestMagicLinkThirdPartyRedirectNeedsBrowserBinding(t *testing.T) {
 	freshLink := func(t *testing.T) string {
 		t.Helper()
 		state := uuid.NewString()
-		require.NoError(t, ts.MemoryStoreProvider.SetState(state, codestate.EncodeAuthorize(codestate.Authorize{
+		require.NoError(t, ts.MemoryStoreProvider.SetState(codestate.AuthorizeStateKey(state), codestate.EncodeAuthorize(codestate.Authorize{
 			Code:           uuid.NewString(),
 			Challenge:      s256Challenge("other-verifier-long-enough-to-be-valid-0000000000") + "::S256",
 			Nonce:          uuid.NewString(),

@@ -10,9 +10,11 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	authorizerv1 "github.com/authorizerdev/authorizer/gen/go/authorizer/v1"
+	"github.com/authorizerdev/authorizer/internal/authctx"
 )
 
 // info builds a *grpc.UnaryServerInfo for a fake RPC. The full-method name is
@@ -154,4 +156,24 @@ func TestValidate_BuildsCleanly(t *testing.T) {
 	require.NotNil(t, mw)
 	// Sanity check: the returned interceptor type is what gRPC expects.
 	_ = grpc.UnaryServerInterceptor(mw)
+}
+
+func TestLogging_NamesCallerAndRequest(t *testing.T) {
+	call := func(requestID string) string {
+		var buf bytes.Buffer
+		log := zerolog.New(&buf)
+		ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("x-request-id", requestID))
+		_, err := Logging(&log)(ctx, nil, info("/svc/Foo"), func(ctx context.Context, _ any) (any, error) {
+			// As Auth does, further down the chain.
+			authctx.WithPrincipal(ctx, &authctx.Principal{UserID: "u1", ActorID: "a1"})
+			return "ok", nil
+		})
+		require.NoError(t, err)
+		return buf.String()
+	}
+	out := call("req-42")
+	assert.Contains(t, out, `"request_id":"req-42"`)
+	assert.Contains(t, out, `"user_id":"u1"`)
+	assert.Contains(t, out, `"agent_id":"a1"`)
+	assert.NotContains(t, call("bad id\nforged line"), "forged", "an unsafe request ID must be replaced")
 }

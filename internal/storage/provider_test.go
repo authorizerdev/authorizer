@@ -290,6 +290,9 @@ func TestStorageProvider(t *testing.T) {
 				testAnchoredSessionTokenDelete(t, ctx, provider)
 			})
 
+			t.Run("Clearing User Emails", func(t *testing.T) {
+				testClearingUserEmails(t, ctx, provider)
+			})
 			t.Run("AddUser Uniqueness With Email And Phone", func(t *testing.T) {
 				testAddUserUniquenessWithEmailAndPhone(t, ctx, provider)
 			})
@@ -380,6 +383,39 @@ func testSQLCRUDCorrectnessFixes(t *testing.T, ctx context.Context, provider Pro
 	assert.Equal(t, "user", refetched.Roles, "roles must be preserved")
 
 	require.NoError(t, provider.DeleteUser(ctx, refetched))
+}
+
+// testClearingUserEmails pins that UpdateUser removes an email address: the row
+// is no longer found by it, a second user without one is no duplicate, and the
+// address is free for another account.
+func testClearingUserEmails(t *testing.T, ctx context.Context, provider Provider) {
+	suffix := uuid.New().String()
+	add := func(email, phone string) *schemas.User {
+		u, err := provider.AddUser(ctx, &schemas.User{
+			ID: uuid.New().String(), Email: &email, PhoneNumber: &phone,
+			Password: refs.NewStringRef("hash"), SignupMethods: "mobile_basic_auth",
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = provider.DeleteUser(ctx, u) })
+		return u
+	}
+	for _, n := range []string{"1", "2"} {
+		email, phone := "clear"+n+"_"+suffix+"@test.com", "+177"+n+suffix[:8]
+		id := add(email, phone).ID
+		u, err := provider.GetUserByID(ctx, id)
+		require.NoError(t, err)
+		u.Email = nil
+		_, err = provider.UpdateUser(ctx, u)
+		require.NoError(t, err)
+
+		u, err = provider.GetUserByPhoneNumber(ctx, phone)
+		require.NoError(t, err)
+		require.Equal(t, id, u.ID)
+		require.Empty(t, refs.StringValue(u.Email))
+		_, err = provider.GetUserByEmail(ctx, email)
+		require.True(t, IsNotFound(err), "got %v", err)
+		require.NotEqual(t, id, add(email, "+188"+n+suffix[:8]).ID)
+	}
 }
 
 // testAddUserUniquenessWithEmailAndPhone asserts AddUser checks email and

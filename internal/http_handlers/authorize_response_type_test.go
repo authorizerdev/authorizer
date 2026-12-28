@@ -28,7 +28,7 @@ func TestAuthorize_MissingResponseType_NoRedirectURI_ReturnsJSONError(t *testing
 	logger := zerolog.Nop()
 	h := &httpProvider{
 		Config:       &config.Config{},
-		Dependencies: Dependencies{Log: &logger},
+		Dependencies: Dependencies{Log: &logger, StorageProvider: &redirectURIClientStore{}},
 	}
 
 	c, rec := authorizeCtx("client_id=abc&state=xyz")

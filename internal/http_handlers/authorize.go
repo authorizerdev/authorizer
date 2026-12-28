@@ -161,13 +161,29 @@ func (h *httpProvider) AuthorizeHandler() gin.HandlerFunc {
 		// than being created by an operator. Set during redirect validation below,
 		// and read by the consent gate and the PKCE check.
 		//
-		// It stays false when no redirect_uri was supplied, because that branch
-		// does no client lookup. That is deliberate and safe rather than a gap:
-		// with no redirect_uri the code is delivered to this server's own /app,
-		// so a client that skipped consent this way never receives it.
+		// Without a redirect_uri the response goes to this server's own /app. A
+		// self-registered client has no use for that, and always registers its
+		// redirect URIs, so it must name one.
 		var selfRegistered bool
 
 		if redirectURI == "" {
+			client, cErr := h.StorageProvider.GetClientByClientID(gc.Request.Context(), clientID)
+			if cErr != nil {
+				log.Warn().Err(cErr).Str("client_id", clientID).Msg("client lookup failed")
+				gc.JSON(http.StatusServiceUnavailable, gin.H{
+					"error":             "temporarily_unavailable",
+					"error_description": "could not verify the client; please retry",
+				})
+				return
+			}
+			if client != nil && constants.IsSelfRegistered(client.Kind) {
+				log.Debug().Str("client_id", clientID).Msg("rejected: self-registered client sent no redirect_uri")
+				gc.JSON(http.StatusBadRequest, gin.H{
+					"error":             "invalid_request",
+					"error_description": "redirect_uri is required",
+				})
+				return
+			}
 			redirectURI = "/app"
 		} else {
 			hostname := parsers.GetHost(gc)
@@ -350,7 +366,8 @@ func (h *httpProvider) AuthorizeHandler() gin.HandlerFunc {
 		// Answered as 400 rather than redirected to the client, matching the
 		// neighbouring PKCE validations above and the MCP authorization spec's
 		// error table, which maps a malformed authorization request to 400.
-		if selfRegistered || (h.ClientMetadataProvider != nil && clientmetadata.IsMetadataClientIDFor(clientID, h.Config.ClientID)) {
+		selfAsserted := selfRegistered || (h.ClientMetadataProvider != nil && clientmetadata.IsMetadataClientIDFor(clientID, h.Config.ClientID))
+		if selfAsserted {
 			// A self-asserted client may not use an implicit response type at
 			// all, so PKCE below is unconditional rather than carved out for
 			// flows that issue no code.
@@ -363,7 +380,10 @@ func (h *httpProvider) AuthorizeHandler() gin.HandlerFunc {
 			// response_types ["code"] anyway (the registration endpoint refuses
 			// anything else, and the CIMD spec's example does the same), so this
 			// enforces at /authorize what the client already said it would do.
-			if isImplicit {
+			//
+			// The hybrid types are refused too: they put tokens in the fragment just
+			// as the implicit ones do.
+			if responseType != constants.ResponseTypeCode {
 				metrics.RecordSecurityEvent("self_registered_client_implicit_rejected", "authorize_endpoint")
 				log.Debug().Str("client_id", clientID).Str("response_type", responseType).
 					Msg("rejected: self-registered client requested an implicit response type")
@@ -496,7 +516,10 @@ func (h *httpProvider) AuthorizeHandler() gin.HandlerFunc {
 			authState += "&resource=" + url.QueryEscape(resource)
 		}
 
-		if hasCodeFlow {
+		// The code of a self-asserted client is not left for the login to complete:
+		// a magic link or a social login would then deliver it without the consent
+		// page. Its login resumes through /authorize, which asks for consent.
+		if hasCodeFlow && !selfAsserted {
 			authState += "&code=" + code
 			// Store code_challenge with method so token endpoint can verify.
 			// Format: "challenge::method@@session" or "@@session" (no PKCE).
@@ -515,7 +538,7 @@ func (h *httpProvider) AuthorizeHandler() gin.HandlerFunc {
 			// existing session, or a prompt=none renew, must not overwrite the
 			// binding of a magic-link flow still pending in another tab.
 			browserBinding := rand.Text()
-			if err := h.MemoryStoreProvider.SetState(state, codestate.EncodeAuthorize(codestate.Authorize{
+			if err := h.MemoryStoreProvider.SetState(codestate.AuthorizeStateKey(state), codestate.EncodeAuthorize(codestate.Authorize{
 				Code:           code,
 				Challenge:      challengeData,
 				Nonce:          nonce,
@@ -530,7 +553,7 @@ func (h *httpProvider) AuthorizeHandler() gin.HandlerFunc {
 			}
 			gc.Set(pendingAuthorizeBindingKey, pendingAuthorizeBinding{value: browserBinding, secure: h.Config.AppCookieSecure})
 		} else {
-			if err := h.MemoryStoreProvider.SetState(state, nonce); err != nil {
+			if err := h.MemoryStoreProvider.SetState(codestate.AuthorizeStateKey(state), codestate.EncodeNonce(nonce)); err != nil {
 				log.Debug().Err(err).Msg("Error setting temp nonce")
 				gc.JSON(http.StatusInternalServerError, gin.H{"error": "internal server error"})
 				return
@@ -717,7 +740,7 @@ func (h *httpProvider) AuthorizeHandler() gin.HandlerFunc {
 			// redeemed twice by concurrent callers.
 			grantKey := consentGrantKey(user.ID, clientID, originalParams(gc).Encode())
 			granted, gErr := h.MemoryStoreProvider.GetAndRemoveState(grantKey)
-			if gErr != nil || granted == "" {
+			if gErr != nil || granted != consentGranted {
 				// Both kinds of self-asserted client reach the same page, because
 				// the user-facing fact is the same either way: nobody at this
 				// deployment vouched for the name being displayed. RFC 7591 §5
@@ -811,6 +834,8 @@ func (h *httpProvider) AuthorizeHandler() gin.HandlerFunc {
 			// on the AuthTokenConfig causes CreateAuthToken to populate
 			// cfg.CodeHash, which in turn causes CreateIDToken to emit
 			// the c_hash claim per OIDC Core §3.3.2.11.
+			// Resource binds the access token's aud (RFC 8707); the id_token's
+			// aud stays the client.
 			authToken, err := h.TokenProvider.CreateAuthToken(gc, &token.AuthTokenConfig{
 				User:        user,
 				Nonce:       nonce,
@@ -821,6 +846,7 @@ func (h *httpProvider) AuthorizeHandler() gin.HandlerFunc {
 				HostName:    hostname,
 				AuthTime:    claims.EffectiveAuthTime(),
 				ClientID:    clientID,
+				Resource:    resource,
 			})
 			if err != nil {
 				log.Debug().Err(err).Msg("Error creating auth token for hybrid response")
@@ -840,6 +866,7 @@ func (h *httpProvider) AuthorizeHandler() gin.HandlerFunc {
 				Session:     authToken.FingerPrintHash,
 				Nonce:       nonce,
 				RedirectURI: redirectURI,
+				Resource:    resource,
 				ClientID:    clientID,
 			})); err != nil {
 				log.Debug().Err(err).Msg("Error setting temp code for hybrid")
@@ -882,7 +909,7 @@ func (h *httpProvider) AuthorizeHandler() gin.HandlerFunc {
 			}
 
 			// Build the fragment params string for redirect modes.
-			params := "code=" + code + "&state=" + state + "&token_type=Bearer&expires_in=" + strconv.FormatInt(expiresIn, 10)
+			params := "code=" + code + "&state=" + url.QueryEscape(state) + "&token_type=Bearer&expires_in=" + strconv.FormatInt(expiresIn, 10)
 			if hasAccessToken {
 				params += "&access_token=" + authToken.AccessToken.Token
 			}
@@ -920,6 +947,7 @@ func (h *httpProvider) AuthorizeHandler() gin.HandlerFunc {
 				HostName:    hostname,
 				AuthTime:    claims.EffectiveAuthTime(),
 				ClientID:    clientID,
+				Resource:    resource,
 			})
 			if err != nil {
 				log.Debug().Err(err).Msg("Error creating auth token for id_token token response")
@@ -955,7 +983,7 @@ func (h *httpProvider) AuthorizeHandler() gin.HandlerFunc {
 			params := "access_token=" + authToken.AccessToken.Token +
 				"&id_token=" + authToken.IDToken.Token +
 				"&token_type=Bearer&expires_in=" + strconv.FormatInt(expiresIn, 10) +
-				"&state=" + state
+				"&state=" + url.QueryEscape(state)
 
 			// Fragment-only: tokens MUST NOT appear in query strings.
 			if responseMode == constants.ResponseModeFragment {
@@ -1038,7 +1066,7 @@ func (h *httpProvider) AuthorizeHandler() gin.HandlerFunc {
 			// })
 
 			// RFC 6749 §4.1.2: Authorization code response MUST only include code and state
-			params := "code=" + code + "&state=" + state
+			params := "code=" + code + "&state=" + url.QueryEscape(state)
 			switch responseMode {
 			case constants.ResponseModeQuery:
 				if strings.Contains(redirectURI, "?") {
@@ -1100,7 +1128,7 @@ func (h *httpProvider) AuthorizeHandler() gin.HandlerFunc {
 				"id_token": authToken.IDToken.Token,
 				"state":    state,
 			}
-			params := "id_token=" + authToken.IDToken.Token + "&state=" + state
+			params := "id_token=" + authToken.IDToken.Token + "&state=" + url.QueryEscape(state)
 
 			if responseMode == constants.ResponseModeFragment {
 				if strings.Contains(redirectURI, "#") {
@@ -1131,6 +1159,7 @@ func (h *httpProvider) AuthorizeHandler() gin.HandlerFunc {
 				HostName:    hostname,
 				AuthTime:    claims.EffectiveAuthTime(),
 				ClientID:    clientID,
+				Resource:    resource,
 			})
 			if err != nil {
 				log.Debug().Err(err).Msg("Error creating auth token")
@@ -1160,7 +1189,7 @@ func (h *httpProvider) AuthorizeHandler() gin.HandlerFunc {
 			// RFC 6749 §4.2.2: implicit token response params.
 			params := "access_token=" + authToken.AccessToken.Token +
 				"&token_type=Bearer&expires_in=" + strconv.FormatInt(expiresIn, 10) +
-				"&state=" + state
+				"&state=" + url.QueryEscape(state)
 
 			res := map[string]interface{}{
 				"access_token": authToken.AccessToken.Token,

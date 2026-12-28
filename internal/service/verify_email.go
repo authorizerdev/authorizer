@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/authorizerdev/authorizer/internal/asyncutil"
+	"github.com/authorizerdev/authorizer/internal/codestate"
 	"github.com/authorizerdev/authorizer/internal/constants"
 	"github.com/authorizerdev/authorizer/internal/cookie"
 	"github.com/authorizerdev/authorizer/internal/crypto"
@@ -61,11 +62,17 @@ func (p *provider) VerifyEmail(ctx context.Context, meta RequestMetadata, params
 	// mirroring login.go's identical early branch — ported here because this
 	// endpoint used to fall straight into the TOTP/WebAuthn-only gate below
 	// with no way to ever challenge an email/SMS-OTP factor at all.
-	emailOTPAuthenticator, _ := p.StorageProvider.GetAuthenticatorDetailsByUserId(ctx, user.ID, constants.EnvKeyEmailOTPAuthenticator)
-	emailOTPEnrolled := emailOTPAuthenticator != nil && emailOTPAuthenticator.VerifiedAt != nil
-	if effectiveMFAEnabled(p.Config, user) && isMFAEnabled && p.Config.EnableEmailOTP && p.Config.IsEmailServiceEnabled && emailOTPEnrolled {
+	//
+	// The factors come from lookupMFAFactors, as at login, so the two cannot
+	// disagree on which factor is owed, and a failed lookup signs nobody in.
+	factors, err := p.lookupMFAFactors(ctx, user)
+	if err != nil {
+		log.Debug().Err(err).Msg("Failed to look up mfa factors")
+		return nil, nil, err
+	}
+	if factors.emailOTP {
 		expiresAt := time.Now().Add(1 * time.Minute).Unix()
-		otpData, err := p.generateAndStoreOTP(ctx, user, expiresAt)
+		otpData, err := p.generateAndStoreOTP(ctx, user, constants.EnvKeyEmailOTPAuthenticator, expiresAt)
 		if err != nil {
 			log.Debug().Err(err).Msg("Failed to generate otp")
 			return nil, nil, err
@@ -91,11 +98,9 @@ func (p *provider) VerifyEmail(ctx context.Context, meta RequestMetadata, params
 		}, side, nil
 	}
 	// SMS-OTP twin of the email branch above.
-	smsOTPAuthenticator, _ := p.StorageProvider.GetAuthenticatorDetailsByUserId(ctx, user.ID, constants.EnvKeySMSOTPAuthenticator)
-	smsOTPEnrolled := smsOTPAuthenticator != nil && smsOTPAuthenticator.VerifiedAt != nil
-	if effectiveMFAEnabled(p.Config, user) && isMFAEnabled && p.Config.EnableSMSOTP && p.Config.IsSMSServiceEnabled && smsOTPEnrolled {
+	if factors.smsOTP {
 		expiresAt := time.Now().Add(1 * time.Minute).Unix()
-		otpData, err := p.generateAndStoreOTP(ctx, user, expiresAt)
+		otpData, err := p.generateAndStoreOTP(ctx, user, constants.EnvKeySMSOTPAuthenticator, expiresAt)
 		if err != nil {
 			log.Debug().Err(err).Msg("Failed to generate otp")
 			return nil, nil, err
@@ -134,18 +139,13 @@ func (p *provider) VerifyEmail(ctx context.Context, meta RequestMetadata, params
 	// challenge. Replaced with the same resolveMFAGate call every other
 	// entry point uses. Reaching this point means neither email-OTP nor
 	// SMS-OTP is the user's enrolled factor (those returned above), so
-	// totpVerified/hasWebauthnCredential is the correct authenticatorVerified
-	// set here — mirrors login.go's identical structure and reasoning.
+	// factors.any() is exactly TOTP-or-passkey here — mirrors login.go's
+	// identical structure and reasoning.
 	if isMFAEnabled {
-		totpAuthenticator, totpErr := p.StorageProvider.GetAuthenticatorDetailsByUserId(ctx, user.ID, constants.EnvKeyTOTPAuthenticator)
-		totpVerified := totpErr == nil && totpAuthenticator != nil && totpAuthenticator.VerifiedAt != nil
-		webauthnCreds, _ := p.StorageProvider.ListWebauthnCredentialsByUserID(ctx, user.ID)
-		hasWebauthnCredential := len(webauthnCreds) > 0
-		authenticatorVerified := totpVerified || hasWebauthnCredential
 		gate := resolveMFAGate(
 			effectiveMFAEnabled(p.Config, user),
 			p.Config.EnforceMFA,
-			authenticatorVerified,
+			factors.any(),
 			user.HasSkippedMFASetupAt != nil,
 		)
 		switch gate {
@@ -156,10 +156,10 @@ func (p *provider) VerifyEmail(ctx context.Context, meta RequestMetadata, params
 				return nil, nil, err
 			}
 			res := &model.AuthResponse{Message: `Proceed to mfa verification`}
-			if totpVerified && isTOTPLoginEnabled {
+			if factors.totp && isTOTPLoginEnabled {
 				res.ShouldShowTotpScreen = refs.NewBoolRef(true)
 			}
-			if hasWebauthnCredential {
+			if factors.webauthn {
 				res.ShouldOfferWebauthnMfaVerify = refs.NewBoolRef(true)
 			}
 			return res, side, nil
@@ -209,17 +209,20 @@ func (p *provider) VerifyEmail(ctx context.Context, meta RequestMetadata, params
 	nonce := ""
 	if params.State != nil {
 		// Get state from store
-		authorizeState, _ := p.MemoryStoreProvider.GetState(refs.StringValue(params.State))
+		authorizeState, _ := p.MemoryStoreProvider.GetState(codestate.AuthorizeStateKey(refs.StringValue(params.State)))
 		if authorizeState != "" {
-			authorizeStateSplit := strings.Split(authorizeState, "@@")
-			if len(authorizeStateSplit) > 1 {
-				code = authorizeStateSplit[0]
+			// One owner for this positional format — see internal/codestate.
+			as := codestate.DecodeAuthorize(authorizeState)
+			if codestate.HasCode(authorizeState) {
+				code = as.Code
 				// Not required as /oauth/token cannot be resumed from other tab
-				// codeChallenge = authorizeStateSplit[1]
+				// codeChallenge = as.Challenge
 			} else {
-				nonce = authorizeState
+				nonce = as.Nonce
 			}
-			asyncutil.Go(p.Log, func() { _ = p.MemoryStoreProvider.RemoveState(refs.StringValue(params.State)) })
+			asyncutil.Go(p.Log, func() {
+				_ = p.MemoryStoreProvider.RemoveState(codestate.AuthorizeStateKey(refs.StringValue(params.State)))
+			})
 		}
 	}
 	if nonce == "" {

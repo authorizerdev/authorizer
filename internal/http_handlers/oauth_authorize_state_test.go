@@ -7,6 +7,7 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 
+	"github.com/authorizerdev/authorizer/internal/codestate"
 	"github.com/authorizerdev/authorizer/internal/config"
 	inmemorystore "github.com/authorizerdev/authorizer/internal/memory_store/in_memory"
 )
@@ -26,17 +27,17 @@ func TestConsumeAuthorizeState_Nonce(t *testing.T) {
 	}
 
 	stateValue := "state-1"
-	require.NoError(t, ms.SetState(stateValue, "nonce-123"))
+	require.NoError(t, ms.SetState(codestate.AuthorizeStateKey(stateValue), "nonce-123"))
 
-	code, codeChallenge, nonce, redirectURI, _, err := h.consumeAuthorizeState(stateValue)
+	as, err := h.consumeAuthorizeState(stateValue)
 	require.NoError(t, err)
-	require.Empty(t, code)
-	require.Empty(t, codeChallenge)
-	require.Equal(t, "nonce-123", nonce)
-	require.Empty(t, redirectURI)
+	require.Empty(t, as.Code)
+	require.Empty(t, as.Challenge)
+	require.Equal(t, "nonce-123", as.Nonce)
+	require.Empty(t, as.RedirectURI)
 
 	// Consumed
-	after, err := ms.GetState(stateValue)
+	after, err := ms.GetState(codestate.AuthorizeStateKey(stateValue))
 	require.NoError(t, err)
 	require.Empty(t, after)
 }
@@ -56,17 +57,17 @@ func TestConsumeAuthorizeState_CodeAndPKCE(t *testing.T) {
 	}
 
 	stateValue := "state-2"
-	require.NoError(t, ms.SetState(stateValue, "code-abc@@challenge-xyz"))
+	require.NoError(t, ms.SetState(codestate.AuthorizeStateKey(stateValue), "code-abc@@challenge-xyz"))
 
-	code, codeChallenge, nonce, redirectURI, _, err := h.consumeAuthorizeState(stateValue)
+	as, err := h.consumeAuthorizeState(stateValue)
 	require.NoError(t, err)
-	require.Equal(t, "code-abc", code)
-	require.Equal(t, "challenge-xyz", codeChallenge)
-	require.Empty(t, nonce)
-	require.Empty(t, redirectURI)
+	require.Equal(t, "code-abc", as.Code)
+	require.Equal(t, "challenge-xyz", as.Challenge)
+	require.Empty(t, as.Nonce)
+	require.Empty(t, as.RedirectURI)
 
 	// Consumed
-	after, err := ms.GetState(stateValue)
+	after, err := ms.GetState(codestate.AuthorizeStateKey(stateValue))
 	require.NoError(t, err)
 	require.Empty(t, after)
 }
@@ -86,17 +87,17 @@ func TestConsumeAuthorizeState_CodePKCEAndNonce(t *testing.T) {
 	}
 
 	stateValue := "state-3"
-	require.NoError(t, ms.SetState(stateValue, "code-abc@@challenge-xyz@@oidc-nonce-123"))
+	require.NoError(t, ms.SetState(codestate.AuthorizeStateKey(stateValue), "code-abc@@challenge-xyz@@oidc-nonce-123"))
 
-	code, codeChallenge, nonce, redirectURI, _, err := h.consumeAuthorizeState(stateValue)
+	as, err := h.consumeAuthorizeState(stateValue)
 	require.NoError(t, err)
-	require.Equal(t, "code-abc", code)
-	require.Equal(t, "challenge-xyz", codeChallenge)
-	require.Equal(t, "oidc-nonce-123", nonce)
-	require.Empty(t, redirectURI)
+	require.Equal(t, "code-abc", as.Code)
+	require.Equal(t, "challenge-xyz", as.Challenge)
+	require.Equal(t, "oidc-nonce-123", as.Nonce)
+	require.Empty(t, as.RedirectURI)
 
 	// Consumed
-	after, err := ms.GetState(stateValue)
+	after, err := ms.GetState(codestate.AuthorizeStateKey(stateValue))
 	require.NoError(t, err)
 	require.Empty(t, after)
 }
@@ -117,18 +118,18 @@ func TestConsumeAuthorizeState_CodePKCENonceAndRedirectURI(t *testing.T) {
 
 	// redirect_uri is URL-encoded in the state (as written by authorize.go)
 	stateValue := "state-4"
-	require.NoError(t, ms.SetState(stateValue, "code-abc@@challenge-xyz@@oidc-nonce-123@@https%3A%2F%2Fexample.com%2Fcallback"))
+	require.NoError(t, ms.SetState(codestate.AuthorizeStateKey(stateValue), "code-abc@@challenge-xyz@@oidc-nonce-123@@https%3A%2F%2Fexample.com%2Fcallback"))
 
-	code, codeChallenge, nonce, redirectURI, _, err := h.consumeAuthorizeState(stateValue)
+	as, err := h.consumeAuthorizeState(stateValue)
 	require.NoError(t, err)
-	require.Equal(t, "code-abc", code)
-	require.Equal(t, "challenge-xyz", codeChallenge)
-	require.Equal(t, "oidc-nonce-123", nonce)
+	require.Equal(t, "code-abc", as.Code)
+	require.Equal(t, "challenge-xyz", as.Challenge)
+	require.Equal(t, "oidc-nonce-123", as.Nonce)
 	// Returned decoded
-	require.Equal(t, "https://example.com/callback", redirectURI)
+	require.Equal(t, "https://example.com/callback", as.RedirectURI)
 
 	// Consumed
-	after, err := ms.GetState(stateValue)
+	after, err := ms.GetState(codestate.AuthorizeStateKey(stateValue))
 	require.NoError(t, err)
 	require.Empty(t, after)
 }
@@ -150,14 +151,14 @@ func TestConsumeAuthorizeState_RedirectURIWithDelimiter(t *testing.T) {
 	// A redirect_uri containing @@ must not corrupt field parsing.
 	// When properly URL-encoded, the @@ becomes %40%40.
 	stateValue := "state-5"
-	require.NoError(t, ms.SetState(stateValue, "code-abc@@challenge-xyz@@nonce-123@@https%3A%2F%2Fevil.com%2F%40%40injected"))
+	require.NoError(t, ms.SetState(codestate.AuthorizeStateKey(stateValue), "code-abc@@challenge-xyz@@nonce-123@@https%3A%2F%2Fevil.com%2F%40%40injected"))
 
-	code, codeChallenge, nonce, redirectURI, _, err := h.consumeAuthorizeState(stateValue)
+	as, err := h.consumeAuthorizeState(stateValue)
 	require.NoError(t, err)
-	require.Equal(t, "code-abc", code)
-	require.Equal(t, "challenge-xyz", codeChallenge)
-	require.Equal(t, "nonce-123", nonce)
-	require.Equal(t, "https://evil.com/@@injected", redirectURI)
+	require.Equal(t, "code-abc", as.Code)
+	require.Equal(t, "challenge-xyz", as.Challenge)
+	require.Equal(t, "nonce-123", as.Nonce)
+	require.Equal(t, "https://evil.com/@@injected", as.RedirectURI)
 }
 
 func TestConsumeAuthorizeState_MissingKey_ReturnsEmpty(t *testing.T) {
@@ -174,14 +175,14 @@ func TestConsumeAuthorizeState_MissingKey_ReturnsEmpty(t *testing.T) {
 		},
 	}
 
-	code, codeChallenge, nonce, redirectURI, _, err := h.consumeAuthorizeState("does-not-exist")
+	as, err := h.consumeAuthorizeState("does-not-exist")
 	// GetAndRemoveState returns an error for missing keys; consumeAuthorizeState propagates it.
 	// The caller (oauth_callback) handles this gracefully.
 	require.Error(t, err)
-	require.Empty(t, code)
-	require.Empty(t, codeChallenge)
-	require.Empty(t, nonce)
-	require.Empty(t, redirectURI)
+	require.Empty(t, as.Code)
+	require.Empty(t, as.Challenge)
+	require.Empty(t, as.Nonce)
+	require.Empty(t, as.RedirectURI)
 }
 
 // This models Redis behaviour where missing keys return redis.Nil.
@@ -199,7 +200,7 @@ func TestConsumeAuthorizeState_RedisNil_Propagates(t *testing.T) {
 		},
 	}
 
-	_, _, _, _, _, err := h.consumeAuthorizeState("missing")
+	_, err := h.consumeAuthorizeState("missing")
 	require.ErrorIs(t, err, goredis.Nil)
 }
 

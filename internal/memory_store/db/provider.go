@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -172,10 +173,23 @@ func (p *provider) DeleteUserSession(userId, key string) error {
 	return nil
 }
 
-// DeleteAllUserSessions deletes all the sessions from the session store
+// DeleteAllUserSessions deletes all of a user's sessions and pending MFA
+// sessions from the session store. A failure on one row or table does not stop
+// the rest; every failure is reported.
 func (p *provider) DeleteAllUserSessions(userId string) error {
 	ctx := context.Background()
-	return p.deleteAllSessionTokensByUserID(ctx, userId)
+	errs := []error{p.deleteAllSessionTokensByUserID(ctx, userId)}
+	sessions, err := p.getAllMFASessionsByUserID(ctx, userId)
+	if err != nil {
+		errs = append(errs, err)
+	}
+	for _, session := range sessions {
+		// A row that is already gone (spent or swept meanwhile) is the goal.
+		if err := p.deleteMFASession(ctx, session.ID); err != nil && !storage.IsNotFound(err) {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // DeleteSessionForNamespace deletes the session for a given namespace

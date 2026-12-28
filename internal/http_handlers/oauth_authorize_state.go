@@ -4,28 +4,24 @@ import (
 	"github.com/authorizerdev/authorizer/internal/codestate"
 )
 
-// consumeAuthorizeState resolves the OpenID Connect `/authorize` state (stateValue) into either:
-// - (code, codeChallenge, nonce, redirectURI) for authorization-code + PKCE flows, OR
-// - (nonce) for implicit/hybrid-style flows.
+// consumeAuthorizeState resolves the OpenID Connect `/authorize` state
+// (stateValue) into everything /authorize recorded for the request. For
+// implicit-style requests, which have no code, only Nonce is set.
 //
 // It is a best-effort bridge used by the social OAuth callback:
-// - For standalone social login (`/oauth_login/:provider`) there is no `/authorize` entry, so it returns empty values.
+// - For standalone social login (`/oauth_login/:provider`) there is no `/authorize` entry, so it returns an empty value.
 // - For OIDC authorize flows, it consumes the entry to keep it single-use.
-func (h *httpProvider) consumeAuthorizeState(stateValue string) (code, codeChallenge, nonce, redirectURI, clientID string, err error) {
+func (h *httpProvider) consumeAuthorizeState(stateValue string) (codestate.Authorize, error) {
 	if stateValue == "" {
-		return "", "", "", "", "", nil
+		return codestate.Authorize{}, nil
 	}
 
-	authorizeState, err := h.MemoryStoreProvider.GetAndRemoveState(stateValue)
+	authorizeState, err := h.MemoryStoreProvider.GetAndRemoveState(codestate.AuthorizeStateKey(stateValue))
 	if err != nil || authorizeState == "" {
-		return "", "", "", "", "", err
+		return codestate.Authorize{}, err
 	}
 
 	// One owner for this positional format — see internal/codestate. A blob
 	// written by an older build simply decodes with the trailing fields empty.
-	if !codestate.HasCode(authorizeState) {
-		return "", "", authorizeState, "", "", nil
-	}
-	as := codestate.DecodeAuthorize(authorizeState)
-	return as.Code, as.Challenge, as.Nonce, as.RedirectURI, as.ClientID, nil
+	return codestate.DecodeAuthorize(authorizeState), nil
 }

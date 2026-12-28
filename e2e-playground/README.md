@@ -62,7 +62,7 @@ docker compose -f e2e-playground/docker-compose.yml run --rm playwright npx play
 docker compose -f e2e-playground/docker-compose.yml down -v
 ```
 
-(The `playwright` service's own `depends_on` brings up the remaining instances — `authorizer-webauthn`, `authorizer-magic-link`, `authorizer-mfa-enforced`, `authorizer-mfa-magic-link`, `webhook-sink` — automatically; they don't need to be named in the `up` step.)
+(The `playwright` service's own `depends_on` brings up the remaining instances — `authorizer-webauthn`, `authorizer-magic-link`, `authorizer-mfa-enforced`, `authorizer-mfa-magic-link`, `authorizer-contact-verify`, `webhook-sink` — automatically; they don't need to be named in the `up` step.)
 
 ## Run a subset
 

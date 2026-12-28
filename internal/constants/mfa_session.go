@@ -10,9 +10,11 @@ const (
 	// factor (password/passkey/social login) for this exact user, or this is
 	// the user's own just-created account.
 	MFASessionPurposeVerified = "verified"
-	// MFASessionPurposeChallenge means the caller only proved they can trigger
-	// a login/signup/MFA OTP send to this email/phone. NOT sufficient to skip
-	// MFA setup or lock the account. Consumed exclusively by VerifyOTP.
+	// MFASessionPurposeChallenge means the caller completed the password step
+	// (or signed up) for an account whose email/phone is still unverified, and a
+	// code was sent there. NOT sufficient to skip MFA setup or lock the account.
+	// Consumed by VerifyOTP, and continued by ResendOTP. Never arm one for a
+	// caller who only named an account: its code completes a login.
 	MFASessionPurposeChallenge = "challenge"
 	// MFASessionPurposePasswordReset means the caller only proved they can
 	// trigger a password-reset OTP send to this phone number (ForgotPassword's
@@ -23,4 +25,10 @@ const (
 	// the MFA-downgrade path where a password-reset OTP was redeemable for a
 	// full token instead of only a password change.
 	MFASessionPurposePasswordReset = "password_reset"
+	// MFASessionPurposeFactorSetup, followed by ":" and the authenticator
+	// method being set up, means an already signed-in user started enrolling
+	// that factor from account settings. VerifyOTP accepts it to confirm that
+	// one factor even while other factors are verified; no other endpoint
+	// treats it as a completed first factor.
+	MFASessionPurposeFactorSetup = "factor_setup"
 )

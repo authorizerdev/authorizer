@@ -41,6 +41,10 @@ func (p *provider) UpsertOTP(ctx context.Context, otpParam *schemas.OTP) (*schem
 			UpdatedAt:   time.Now().Unix(),
 		}
 	} else {
+		// The row now belongs to the account this code is issued to, so it must
+		// not keep the email or phone number of an earlier issue.
+		otp.Email = otpParam.Email
+		otp.PhoneNumber = otpParam.PhoneNumber
 		otp.Otp = otpParam.Otp
 		otp.ExpiresAt = otpParam.ExpiresAt
 	}
@@ -58,9 +62,9 @@ func (p *provider) UpsertOTP(ctx context.Context, otpParam *schemas.OTP) (*schem
 			return nil, err
 		}
 	} else {
-		query := fmt.Sprintf(`UPDATE %s.%s SET otp=$1, expires_at=$2, updated_at=$3 WHERE _id=$4`, p.scopeName, schemas.Collections.OTP)
+		query := fmt.Sprintf(`UPDATE %s.%s SET email=$1, phone_number=$2, otp=$3, expires_at=$4, updated_at=$5 WHERE _id=$6`, p.scopeName, schemas.Collections.OTP)
 		_, err := p.db.Query(query, &gocb.QueryOptions{
-			PositionalParameters: []interface{}{otp.Otp, otp.ExpiresAt, otp.UpdatedAt, otp.ID},
+			PositionalParameters: []interface{}{otp.Email, otp.PhoneNumber, otp.Otp, otp.ExpiresAt, otp.UpdatedAt, otp.ID},
 		})
 		if err != nil {
 			return nil, err

@@ -656,6 +656,7 @@ func (h *httpProvider) issueSAMLSession(c *gin.Context, slug, appRedirect, appSt
 // just a metric — successes are already audited in issueSAMLSession.
 func (h *httpProvider) samlFail(c *gin.Context, log *zerolog.Logger, slug, code, desc string) {
 	metrics.RecordAuthEvent(metrics.EventOAuthCallback, metrics.StatusFailure)
+	slug = auditableSlug(slug)
 	log.Debug().Str("error", code).Str("org", slug).Msg("saml acs failed")
 	h.AuditProvider.LogEvent(audit.Event{
 		Action:       constants.AuditSAMLACSFailedEvent,

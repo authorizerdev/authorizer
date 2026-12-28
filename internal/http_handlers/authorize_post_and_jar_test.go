@@ -32,7 +32,7 @@ func TestAuthorize_POSTFormBody_ParamsAreRead(t *testing.T) {
 	logger := zerolog.Nop()
 	h := &httpProvider{
 		Config:       &config.Config{},
-		Dependencies: Dependencies{Log: &logger},
+		Dependencies: Dependencies{Log: &logger, StorageProvider: &redirectURIClientStore{}},
 	}
 
 	form := url.Values{

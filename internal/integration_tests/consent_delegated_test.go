@@ -173,47 +173,20 @@ func TestConsentDelegatedTokenBoundsAndBypass(t *testing.T) {
 	// delivered to the client's redirect_uri". /authorize reads its session from
 	// the cookie only (authorize.go:564) with no bearer fallback, so the
 	// redirect cannot be redeemed by the caller that produced it.
-	t.Run("the login-handoff code is not redeemable without authentication", func(t *testing.T) {
+	t.Run("no code without authentication", func(t *testing.T) {
 		w := authorizeGET("")
 		loc := w.Header().Get("Location")
 		t.Logf("authorize without cookie -> %d %q", w.Code, loc)
 
 		// The caller is sent to the authorizer's OWN login UI, not to the
-		// client. Asserting on the absence of "code=" would be wrong: the login
-		// handoff legitimately carries a pre-generated code so the UI can finish
-		// the flow after the user authenticates (authorize.go:500).
+		// client, and without a code: a self-registered client's code is minted
+		// only once the user is signed in and has approved the request.
 		parsed, pErr := url.Parse(loc)
 		require.NoError(t, pErr)
 		assert.False(t, strings.HasPrefix(loc, redirectURI),
 			"must not redirect to the third party without a session: %q", loc)
 		assert.Equal(t, "/app", parsed.Path, "the caller is sent to the login UI")
-
-		// THE decisive check. That handoff code is visible to the cookie-less
-		// caller. If it were redeemable the advisory's impact claim would hold,
-		// so exchanging it is the experiment, not a formality: the code is not
-		// yet bound to an authenticated user (the session component of the
-		// stored challenge is appended only after login), so the token endpoint
-		// must refuse it.
-		handoffCode := parsed.Query().Get("code")
-		require.NotEmpty(t, handoffCode, "precondition: the login handoff carries a code")
-
-		f := url.Values{}
-		f.Set("grant_type", "authorization_code")
-		f.Set("code", handoffCode)
-		f.Set("redirect_uri", redirectURI)
-		f.Set("client_id", thirdParty.ClientID)
-		f.Set("code_verifier", "a-verifier-long-enough-to-be-valid-00000000000")
-		tw := httptest.NewRecorder()
-		treq := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(f.Encode()))
-		treq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		treq.Header.Set("X-Authorizer-URL", testAuthorizerHost(ts))
-		router.ServeHTTP(tw, treq)
-		t.Logf("token exchange of the handoff code -> %d body=%.240s", tw.Code, tw.Body.String())
-
-		assert.NotEqual(t, http.StatusOK, tw.Code,
-			"the login-handoff code must NOT be redeemable without authentication")
-		assert.NotContains(t, tw.Body.String(), "access_token",
-			"no access token may be issued from the handoff code")
+		assert.Empty(t, parsed.Query().Get("code"), "the login handoff must carry no code")
 	})
 
 }

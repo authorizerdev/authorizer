@@ -476,13 +476,16 @@ func TestVerifyOTPDoesNotAutoEnroll(t *testing.T) {
 	// request: login.go's (non-MFA) "email not verified -> send OTP" branch
 	// fires for this, entirely independent of any MFA enrollment.
 	email := "plain_otp_" + uuid.NewString() + "@authorizer.dev"
+	passwordHash, err := crypto.EncryptPassword("Password@123")
+	require.NoError(t, err)
 	user, err := ts.StorageProvider.AddUser(ctx, &schemas.User{
 		Email:         refs.NewStringRef(email),
+		Password:      refs.NewStringRef(passwordHash),
 		SignupMethods: constants.AuthRecipeMethodBasicAuth,
 	})
 	require.NoError(t, err)
 
-	loginRes, err := ts.GraphQLProvider.Login(ctx, &model.LoginRequest{Email: &email, Password: "irrelevant"})
+	loginRes, err := ts.GraphQLProvider.Login(ctx, &model.LoginRequest{Email: &email, Password: "Password@123"})
 	require.NoError(t, err)
 	require.Nil(t, loginRes.AccessToken)
 	require.True(t, refs.BoolValue(loginRes.ShouldShowEmailOtpScreen))

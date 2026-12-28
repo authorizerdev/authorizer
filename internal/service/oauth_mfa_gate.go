@@ -76,7 +76,11 @@ func (p *provider) evaluateExternalLoginMFAGate(ctx context.Context, meta Reques
 	// The factors password login challenges (usableMFAFactors): an email or SMS
 	// factor counts only while its channel can deliver a code. Counting one
 	// whose channel is off would hold the login for a code that never arrives.
-	factors := p.usableMFAFactors(ctx, user)
+	// A failed lookup withholds the login rather than counting as "no factor".
+	factors, err := p.lookupMFAFactors(ctx, user)
+	if err != nil {
+		return false, "", err
+	}
 
 	gate := resolveMFAGate(effectiveMFAEnabled(p.Config, user), p.Config.EnforceMFA, factors.any(), user.HasSkippedMFASetupAt != nil)
 	switch gate {

@@ -19,8 +19,8 @@ import (
 )
 
 // pkceVerifierKeyPrefix namespaces the PKCE code_verifier entry in the state
-// store so it does not collide with the provider state entry keyed by the raw
-// oauth state string. Used only by providers that require PKCE (Twitter/X).
+// store so it does not collide with the provider state entry
+// (oauthStateKeyPrefix). Used only by providers that require PKCE (Twitter/X).
 const pkceVerifierKeyPrefix = "pkce_verifier:"
 
 // OAuthLoginHandler set host in the oauth state that is useful for redirecting to oauth_callback
@@ -116,7 +116,7 @@ func (h *httpProvider) OAuthLoginHandler() gin.HandlerFunc {
 		// may the callback issue that code (GHSA-pfmh-jvpm-mfww). Peek only —
 		// the callback consumes the entry.
 		authorizeBound := false
-		if raw, _ := h.MemoryStoreProvider.GetState(state); codestate.HasCode(raw) {
+		if raw, _ := h.MemoryStoreProvider.GetState(codestate.AuthorizeStateKey(state)); codestate.HasCode(raw) {
 			authorizeBound = authorizeStateBoundToBrowser(c, codestate.DecodeAuthorize(raw))
 		}
 		statePayload, err := marshalOAuthState(oauthStatePayload{
@@ -138,7 +138,7 @@ func (h *httpProvider) OAuthLoginHandler() gin.HandlerFunc {
 		// before the state is stored so a store failure cannot leave a usable
 		// cookie behind.
 		cookie.SetOAuthState(c, oauthStateString, h.Config.AppCookieSecure)
-		if err := h.MemoryStoreProvider.SetState(oauthStateString, statePayload); err != nil {
+		if err := h.MemoryStoreProvider.SetState(oauthStateKeyPrefix+oauthStateString, statePayload); err != nil {
 			log.Debug().Err(err).Msg("Error setting state")
 			c.JSON(500, gin.H{
 				"error": "internal server error",

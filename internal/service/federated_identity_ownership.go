@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/authorizerdev/authorizer/internal/audit"
@@ -55,33 +56,36 @@ func EmailDomainVerifiedOrg(ctx context.Context, store storage.Provider, email s
 // account owner, freshly signed in with their own credential in that browser,
 // explicitly confirms re-linking it (http_handlers offerSSOLink).
 //
-// Best-effort: a failure is logged and never fails the caller's flow, so a
-// storage fault cannot block a user from resetting their password.
-func (p *provider) pruneUnvouchedFederatedIdentities(ctx context.Context, meta RequestMetadata, user *schemas.User) {
+// Every failure is logged and returned. Callers acting for an address that was
+// already verified ignore it, so a storage fault cannot block a user from
+// resetting their password; dropUnvouchedCredentials does not.
+func (p *provider) pruneUnvouchedFederatedIdentities(ctx context.Context, meta RequestMetadata, user *schemas.User) error {
 	email := refs.StringValue(user.Email)
 	if user.ID == "" || email == "" {
-		return
+		return nil
 	}
 	log := p.Log.With().Str("func", "pruneUnvouchedFederatedIdentities").Str("user_id", user.ID).Logger()
 	identities, err := p.StorageProvider.ListFederatedIdentitiesByUserID(ctx, user.ID)
 	if err != nil {
 		log.Error().Err(err).Msg("failed to list federated identities after email ownership proof")
-		return
+		return err
 	}
 	if len(identities) == 0 {
-		return
+		return nil
 	}
 	domainOrg, err := EmailDomainVerifiedOrg(ctx, p.StorageProvider, email)
 	if err != nil {
 		log.Error().Err(err).Msg("failed to look up email domain owner after email ownership proof")
-		return
+		return err
 	}
+	var errs []error
 	for _, identity := range identities {
 		if domainOrg != "" && identity.OrgID == domainOrg {
 			continue
 		}
 		if err := p.StorageProvider.DeleteFederatedIdentity(ctx, identity); err != nil {
 			log.Error().Err(err).Str("org_id", identity.OrgID).Msg("failed to remove federated identity")
+			errs = append(errs, err)
 			continue
 		}
 		log.Info().Str("org_id", identity.OrgID).Msg("removed federated identity from an org that has not verified the account's email domain")
@@ -98,4 +102,5 @@ func (p *provider) pruneUnvouchedFederatedIdentities(ctx context.Context, meta R
 			Metadata:     fmt.Sprintf(`{"org_id":%q}`, identity.OrgID),
 		})
 	}
+	return errors.Join(errs...)
 }

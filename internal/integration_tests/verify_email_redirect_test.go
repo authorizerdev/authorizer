@@ -218,7 +218,7 @@ func TestVerifyEmailStillDeliversCodeForAuthorizeFlow(t *testing.T) {
 	const binding = "browser-binding-value"
 	state := uuid.New().String()
 	expectedCode := uuid.New().String()
-	require.NoError(t, ts.MemoryStoreProvider.SetState(state, codestate.EncodeAuthorize(codestate.Authorize{
+	require.NoError(t, ts.MemoryStoreProvider.SetState(codestate.AuthorizeStateKey(state), codestate.EncodeAuthorize(codestate.Authorize{
 		Code:           expectedCode,
 		Nonce:          uuid.New().String(),
 		RedirectURI:    "http://localhost:3000/callback",
@@ -268,7 +268,7 @@ func TestVerifyEmailLegacyAuthorizeStateIssuesNoCode(t *testing.T) {
 	require.NoError(t, err)
 
 	state := uuid.New().String()
-	require.NoError(t, ts.MemoryStoreProvider.SetState(state, codestate.EncodeAuthorize(codestate.Authorize{
+	require.NoError(t, ts.MemoryStoreProvider.SetState(codestate.AuthorizeStateKey(state), codestate.EncodeAuthorize(codestate.Authorize{
 		Code:        uuid.New().String(),
 		Nonce:       uuid.New().String(),
 		RedirectURI: "http://localhost:3000/callback",

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -67,7 +68,7 @@ func (h *httpProvider) OAuthCallbackHandler() gin.HandlerFunc {
 	return func(ctx *gin.Context) {
 		provider := ctx.Param("oauth_provider")
 		state := ctx.Request.FormValue("state")
-		sessionState, err := h.MemoryStoreProvider.GetState(state)
+		sessionState, err := h.MemoryStoreProvider.GetState(oauthStateKeyPrefix + state)
 		if sessionState == "" || err != nil {
 			log.Debug().Err(err).Msg("Failed to get state from store")
 			ctx.JSON(400, gin.H{"error": "invalid oauth state"})
@@ -113,7 +114,7 @@ func (h *httpProvider) OAuthCallbackHandler() gin.HandlerFunc {
 		cookie.DeleteOAuthState(ctx, h.Config.AppCookieSecure)
 
 		// remove state from store
-		_ = h.MemoryStoreProvider.RemoveState(state)
+		_ = h.MemoryStoreProvider.RemoveState(oauthStateKeyPrefix + state)
 		stateValue := statePayload.State
 		redirectURL := statePayload.RedirectURI
 		hostname := parsers.GetHost(ctx)
@@ -455,7 +456,7 @@ func (h *httpProvider) OAuthCallbackHandler() gin.HandlerFunc {
 		//
 		// In the standalone social login flow (`/oauth_login/:provider`), this entry will not exist and we
 		// simply generate a nonce and continue.
-		code, codeChallenge, nonce, authorizeRedirectURI, authorizeClientID, err := h.consumeAuthorizeState(stateValue)
+		as, err := h.consumeAuthorizeState(stateValue)
 		if err != nil && !errors.Is(err, goredis.Nil) {
 			log.Debug().Err(err).Str("state", stateValue).Msg("Failed to get authorize state from store")
 		}
@@ -466,24 +467,30 @@ func (h *httpProvider) OAuthCallbackHandler() gin.HandlerFunc {
 			// one here as well would issue a second, consent-free code for
 			// the same request. The pending entry is still consumed above so
 			// it cannot be redeemed later.
-			code, codeChallenge = "", ""
-		case code != "" && !statePayload.AuthorizeBound:
+			as.Code = ""
+		case as.Code != "" && !statePayload.AuthorizeBound:
 			// The /authorize request was made in another browser, and its
 			// initiator already holds this code and its PKCE verifier. Sign
 			// this user in, but issue no code (GHSA-pfmh-jvpm-mfww). The entry
 			// was consumed above, so the code can never be activated.
-			log.Debug().Str("client_id", authorizeClientID).Msg("authorize request was not started in this browser; not issuing a code")
-			code, codeChallenge, nonce, authorizeRedirectURI, authorizeClientID = "", "", "", "", ""
-		case code != "":
+			log.Debug().Str("client_id", as.ClientID).Msg("authorize request was not started in this browser; not issuing a code")
+			as = codestate.Authorize{}
+		case as.Code != "" && as.RedirectURI != redirectURL:
+			// RFC 6749 §4.1.2: the code goes to the redirect_uri of the
+			// authorization request and nowhere else, as in VerifyEmailHandler.
+			log.Debug().Str("client_id", as.ClientID).Msg("redirect_uri differs from the authorize request; not issuing a code")
+			as = codestate.Authorize{}
+		case as.Code != "":
 			// Deprecated: an /authorize request completed by social login
 			// without returning through /authorize. Consent is not applied on
 			// this path, which is why redirect_uri is held to --allowed-origins
 			// here. A login page built on an @authorizerdev/authorizer-react
 			// that sends the client's callback instead of the /app URL still
 			// takes it; a future release refuses it.
-			log.Warn().Str("client_id", authorizeClientID).Str("provider", provider).
+			log.Warn().Str("client_id", as.ClientID).Str("provider", provider).
 				Msg("social login completed an /authorize request without resuming through /authorize; upgrade @authorizerdev/authorizer-react — this path will be refused in a future release")
 		}
+		code, nonce := as.Code, as.Nonce
 		if nonce == "" {
 			nonce = uuid.New().String()
 		}
@@ -506,7 +513,7 @@ func (h *httpProvider) OAuthCallbackHandler() gin.HandlerFunc {
 		// if expiresIn <= 0 { expiresIn = 1 }
 		// params := "access_token=" + authToken.AccessToken.Token + "&token_type=bearer&expires_in=" + strconv.FormatInt(expiresIn, 10) + "&state=" + stateValue + "&id_token=" + authToken.IDToken.Token + "&nonce=" + nonce
 		// Note: If OIDC breaks in the future, use the above params
-		params := "state=" + stateValue + "&nonce=" + nonce
+		params := "state=" + url.QueryEscape(stateValue) + "&nonce=" + url.QueryEscape(nonce)
 		if code != "" {
 			params += "&code=" + code
 		}
@@ -548,11 +555,12 @@ func (h *httpProvider) OAuthCallbackHandler() gin.HandlerFunc {
 		// login actually proceeds.
 		if code != "" {
 			if err := h.MemoryStoreProvider.SetState(code, codestate.EncodeCode(codestate.Code{
-				Challenge:   codeChallenge,
+				Challenge:   as.Challenge,
 				Session:     authToken.FingerPrintHash,
 				Nonce:       nonce,
-				RedirectURI: authorizeRedirectURI,
-				ClientID:    authorizeClientID,
+				RedirectURI: as.RedirectURI,
+				Resource:    as.Resource,
+				ClientID:    as.ClientID,
 			})); err != nil {
 				log.Debug().Err(err).Msg("Failed to set state")
 				ctx.JSON(500, gin.H{"error": "failed to process OAuth login"})
@@ -601,7 +609,7 @@ func (h *httpProvider) OAuthCallbackHandler() gin.HandlerFunc {
 			}
 		}
 		// remove state from store
-		_ = h.MemoryStoreProvider.RemoveState(state)
+		_ = h.MemoryStoreProvider.RemoveState(oauthStateKeyPrefix + state)
 		metrics.RecordAuthEvent(metrics.EventOAuthCallback, metrics.StatusSuccess)
 		metrics.ActiveSessions.Inc()
 		h.AuditProvider.LogEvent(audit.Event{

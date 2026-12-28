@@ -233,6 +233,8 @@ func (p *provider) UpdateUser(ctx context.Context, meta RequestMetadata, params 
 		}
 	}
 
+	// A changed email, phone number or role ends every session, once written.
+	revokeSessions := false
 	// Compared normalised: resubmitting a user's own address in another letter
 	// case is not a change, and must not be refused as "already exists".
 	if params.Email != nil && schemas.NormalizeEmail(refs.StringValue(user.Email)) != schemas.NormalizeEmail(*params.Email) {
@@ -250,7 +252,7 @@ func (p *provider) UpdateUser(ctx context.Context, meta RequestMetadata, params 
 			return nil, nil, AlreadyExists("user with this email address already exists")
 		}
 
-		asyncutil.Go(p.Log, func() { _ = p.MemoryStoreProvider.DeleteAllUserSessions(user.ID) })
+		revokeSessions = true
 
 		// gin-shim: parsers.GetHost / GetAppURL still take a *gin.Context.
 		gc := &gin.Context{Request: meta.Request}
@@ -312,7 +314,7 @@ func (p *provider) UpdateUser(ctx context.Context, meta RequestMetadata, params 
 			log.Debug().Str("phone", phone).Msg("User with phone number already exists")
 			return nil, nil, AlreadyExists("user with this phone number already exists")
 		}
-		asyncutil.Go(p.Log, func() { _ = p.MemoryStoreProvider.DeleteAllUserSessions(user.ID) })
+		revokeSessions = true
 		user.PhoneNumber = &phone
 		user.PhoneNumberVerifiedAt = nil
 	}
@@ -337,7 +339,7 @@ func (p *provider) UpdateUser(ctx context.Context, meta RequestMetadata, params 
 			rolesToSave = strings.Join(inputRoles, ",")
 		}
 
-		asyncutil.Go(p.Log, func() { _ = p.MemoryStoreProvider.DeleteAllUserSessions(user.ID) })
+		revokeSessions = true
 	}
 
 	if rolesToSave != "" {
@@ -376,6 +378,13 @@ func (p *provider) UpdateUser(ctx context.Context, meta RequestMetadata, params 
 			return nil, nil, AlreadyExists("user with this phone number already exists")
 		}
 		return nil, nil, err
+	}
+	// After the write, so that no sign-in with the old values can start in
+	// between, and before the admin is told it is done.
+	if revokeSessions {
+		if err := p.MemoryStoreProvider.DeleteAllUserSessions(user.ID); err != nil {
+			log.Debug().Err(err).Msg("Failed to revoke sessions after user update")
+		}
 	}
 	p.AuditProvider.LogEvent(audit.Event{
 		Action:   constants.AuditAdminUserUpdatedEvent,

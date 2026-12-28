@@ -39,6 +39,10 @@ func (p *provider) UpsertOTP(ctx context.Context, otpParam *schemas.OTP) (*schem
 		}
 		return otp, nil
 	}
+	// The row now belongs to the account this code is issued to, so it must
+	// not keep the email or phone number of an earlier issue.
+	otp.Email = otpParam.Email
+	otp.PhoneNumber = otpParam.PhoneNumber
 	otp.Otp = otpParam.Otp
 	otp.ExpiresAt = otpParam.ExpiresAt
 	otp.UpdatedAt = time.Now().Unix()

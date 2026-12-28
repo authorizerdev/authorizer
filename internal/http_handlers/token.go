@@ -381,7 +381,11 @@ func (h *httpProvider) TokenHandler() gin.HandlerFunc {
 			// RFC 6749 §4.1.2: Authorization codes MUST be single-use.
 			// GetAndRemoveState atomically retrieves and deletes the code
 			// to prevent replay via TOCTOU race.
-			sessionData, err := h.MemoryStoreProvider.GetAndRemoveState(code)
+			var sessionData string
+			var err error
+			if codestate.IsCode(code) {
+				sessionData, err = h.MemoryStoreProvider.GetAndRemoveState(code)
+			}
 			if sessionData == "" || err != nil {
 				log.Debug().Err(err).Msg("Error getting session data")
 				gc.JSON(http.StatusBadRequest, gin.H{
@@ -395,7 +399,6 @@ func (h *httpProvider) TokenHandler() gin.HandlerFunc {
 			// Blobs written by an older build decode with the trailing fields
 			// empty, so codes issued before a deploy stay redeemable across it.
 			storedCode := codestate.DecodeCode(sessionData)
-			sessionDataSplit := strings.Split(sessionData, "@@")
 
 			// RFC 6749 §4.1.3: "ensure that the authorization code was issued to
 			// the authenticated confidential client". Without this the code is
@@ -439,17 +442,15 @@ func (h *httpProvider) TokenHandler() gin.HandlerFunc {
 				}
 			}
 
-			// RFC 8707 resource binding: sessionDataSplit[4] holds the resource
-			// (url-escaped) the client bound at /authorize, empty when none was
+			// RFC 8707 resource binding: storedCode.Resource holds the resource
+			// the client bound at /authorize, empty when none was
 			// supplied. When bound, the token request MUST echo exactly one
 			// matching resource (same enforcement shape as the PKCE
 			// code_verifier and redirect_uri checks). When present it becomes
 			// the access token's `aud` (see CreateAuthToken / AuthTokenConfig).
 			// When unbound the request `resource` is ignored — clients that
 			// don't use resource indicators are unaffected.
-			if len(sessionDataSplit) > 4 {
-				resource, _ = url.QueryUnescape(sessionDataSplit[4])
-			}
+			resource = storedCode.Resource
 			if resource != "" {
 				requestResources := gc.PostFormArray("resource")
 				if len(requestResources) != 1 || strings.TrimSpace(requestResources[0]) != resource {
@@ -469,7 +470,7 @@ func (h *httpProvider) TokenHandler() gin.HandlerFunc {
 			// Parse code_challenge and method from stored state.
 			// Format: "challenge::method" or just "challenge" (legacy, defaults to plain per RFC 7636 §4.2)
 			// or empty string (no PKCE — confidential client).
-			storedChallenge := sessionDataSplit[0]
+			storedChallenge := storedCode.Challenge
 			storedMethod := "plain"
 			if idx := strings.LastIndex(storedChallenge, "::"); idx >= 0 {
 				storedMethod = storedChallenge[idx+2:]
@@ -559,7 +560,7 @@ func (h *httpProvider) TokenHandler() gin.HandlerFunc {
 			}
 
 			// validate session
-			claims, err := h.TokenProvider.ValidateBrowserSession(gc, sessionDataSplit[1])
+			claims, err := h.TokenProvider.ValidateBrowserSession(gc, storedCode.Session)
 			if err != nil {
 				log.Debug().Err(err).Msg("Error validating session")
 				gc.JSON(http.StatusUnauthorized, gin.H{
@@ -575,10 +576,7 @@ func (h *httpProvider) TokenHandler() gin.HandlerFunc {
 			loginMethod = claims.LoginMethod
 			authTime = claims.EffectiveAuthTime()
 
-			// Extract OIDC nonce from stored code data (third @@-separated part).
-			if len(sessionDataSplit) > 2 {
-				oidcNonce = sessionDataSplit[2]
-			}
+			oidcNonce = storedCode.Nonce
 
 			sessionKey = userID
 			if loginMethod != "" {
@@ -945,9 +943,12 @@ func (h *httpProvider) TokenHandler() gin.HandlerFunc {
 		// (the cookie goes to the RP, not the user's browser) and deleting /
 		// replacing the existing one would invalidate the user's cookie.
 		//
-		// For refresh_token grant the caller IS the user's browser (or an app
-		// holding the refresh token), so we do a full session rollover.
-		if isRefreshTokenGrant {
+		// A refresh by the server's own client (the hosted UI and the browser
+		// SDK) comes from the user's browser, so its session rolls over with the
+		// tokens. Any other client is an application the user granted some
+		// scopes to, and a resource-bound grant is for that resource only: a
+		// session cookie would give either one the user's whole account.
+		if isRefreshTokenGrant && resolvedClient.ClientID == h.Config.ClientID && resource == "" {
 			if err := h.MemoryStoreProvider.SetUserSession(sessionKey, constants.TokenTypeSessionToken+"_"+authToken.FingerPrint, crypto.HashSessionValue(authToken.FingerPrintHash), authToken.SessionTokenExpiresAt); err != nil {
 				log.Debug().Err(err).Msg("Error persisting session token")
 				gc.JSON(http.StatusServiceUnavailable, gin.H{
@@ -1011,6 +1012,11 @@ func (h *httpProvider) TokenHandler() gin.HandlerFunc {
 		} else {
 			metrics.RecordAuthEvent(metrics.EventTokenIssued, metrics.StatusSuccess)
 		}
+		issuedMetadata, _ := json.Marshal(map[string]string{
+			"grant_type": grantType,
+			"client_id":  resolvedClient.ClientID,
+			"scope":      strings.Join(scope, " "),
+		})
 		auditAction := constants.AuditTokenIssuedEvent
 		if isRefreshTokenGrant {
 			auditAction = constants.AuditTokenRefreshedEvent
@@ -1022,7 +1028,7 @@ func (h *httpProvider) TokenHandler() gin.HandlerFunc {
 			ActorEmail:   refs.StringValue(user.Email),
 			ResourceType: constants.AuditResourceTypeToken,
 			ResourceID:   user.ID,
-			Metadata:     grantType,
+			Metadata:     string(issuedMetadata),
 			IPAddress:    utils.GetIP(gc.Request),
 			UserAgent:    utils.GetUserAgent(gc.Request),
 		})

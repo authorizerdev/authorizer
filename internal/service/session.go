@@ -84,7 +84,7 @@ func (p *provider) Session(ctx context.Context, meta RequestMetadata, params *mo
 	authorizeResource := ""
 	authorizeClientID := ""
 	if params != nil && params.State != nil {
-		authorizeState, _ := p.MemoryStoreProvider.GetState(refs.StringValue(params.State))
+		authorizeState, _ := p.MemoryStoreProvider.GetState(codestate.AuthorizeStateKey(refs.StringValue(params.State)))
 		if authorizeState != "" {
 			// One owner for this positional format — see internal/codestate.
 			if codestate.HasCode(authorizeState) {
@@ -100,7 +100,7 @@ func (p *provider) Session(ctx context.Context, meta RequestMetadata, params *mo
 					authorizeClientID = as.ClientID
 				}
 			}
-			_ = p.MemoryStoreProvider.RemoveState(refs.StringValue(params.State))
+			_ = p.MemoryStoreProvider.RemoveState(codestate.AuthorizeStateKey(refs.StringValue(params.State)))
 		}
 	}
 

@@ -340,8 +340,9 @@ func (p *provider) SignUp(ctx context.Context, meta RequestMetadata, params *mod
 		// Store the HMAC digest of the OTP; smsCode (plaintext) is sent
 		// over SMS by the existing smsBody above.
 		_, err = p.StorageProvider.UpsertOTP(ctx, &schemas.OTP{
+			Email:       refs.StringValue(user.Email),
 			PhoneNumber: phoneNumber,
-			Otp:         crypto.HashOTP(smsCode, p.Config.EncryptionKey),
+			Otp:         crypto.HashOTPFor(constants.EnvKeySMSOTPAuthenticator, smsCode, p.Config.EncryptionKey),
 			ExpiresAt:   expiresAt,
 		})
 		if err != nil {
@@ -382,7 +383,7 @@ func (p *provider) SignUp(ctx context.Context, meta RequestMetadata, params *mod
 	authorizeClientID := ""
 	if params.State != nil {
 		// Get state from store
-		authorizeState, _ := p.MemoryStoreProvider.GetState(refs.StringValue(params.State))
+		authorizeState, _ := p.MemoryStoreProvider.GetState(codestate.AuthorizeStateKey(refs.StringValue(params.State)))
 		if authorizeState != "" {
 			// One owner for this positional format — see internal/codestate.
 			if codestate.HasCode(authorizeState) {
@@ -398,9 +399,9 @@ func (p *provider) SignUp(ctx context.Context, meta RequestMetadata, params *mod
 					authorizeClientID = as.ClientID
 				}
 			} else {
-				nonce = authorizeState
+				nonce = codestate.DecodeAuthorize(authorizeState).Nonce
 			}
-			_ = p.MemoryStoreProvider.RemoveState(refs.StringValue(params.State))
+			_ = p.MemoryStoreProvider.RemoveState(codestate.AuthorizeStateKey(refs.StringValue(params.State)))
 		}
 	}
 

@@ -9,6 +9,7 @@ import (
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/rs/zerolog"
 
+	"github.com/authorizerdev/authorizer/internal/audit"
 	"github.com/authorizerdev/authorizer/internal/config"
 	"github.com/authorizerdev/authorizer/internal/constants"
 	"github.com/authorizerdev/authorizer/internal/crypto"
@@ -26,6 +27,8 @@ type Dependencies struct {
 	// request-serving access even if the session-store delete that normally
 	// invalidates the token was missed or failed on this instance.
 	StorageProvider storage.Provider
+	// AuditProvider records refused delegated tokens. May be nil.
+	AuditProvider audit.Provider
 }
 
 type provider struct {

@@ -31,7 +31,7 @@ func (p *provider) carryMFAGrantedRoles(mfaSession string, granted []string, exp
 	if mfaSession == "" || len(granted) == 0 {
 		return nil
 	}
-	ttl := expiresAt - time.Now().Unix()
+	ttl := mfaSessionExpiry(expiresAt) - time.Now().Unix()
 	if ttl <= 0 {
 		return nil
 	}
@@ -151,7 +151,7 @@ func (p *provider) carryMFASSOLogin(mfaSession string, login *mfaSSOLogin, expir
 	if mfaSession == "" || login == nil {
 		return nil
 	}
-	ttl := expiresAt - time.Now().Unix()
+	ttl := mfaSessionExpiry(expiresAt) - time.Now().Unix()
 	if ttl <= 0 {
 		return nil
 	}

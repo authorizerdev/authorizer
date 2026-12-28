@@ -232,7 +232,7 @@ func (h *httpProvider) SSOCallbackHandler() gin.HandlerFunc {
 		slug := strings.TrimSpace(c.Param("org_slug"))
 		state := strings.TrimSpace(c.Query("state"))
 		if state == "" || h.MemoryStoreProvider == nil {
-			ssoFail(c, &log, "invalid_state", "missing or invalid state")
+			h.ssoFail(c, &log, slug, "invalid_state", "missing or invalid state")
 			return
 		}
 		// Prove the browser finishing this flow is the one that started it (login
@@ -241,8 +241,10 @@ func (h *httpProvider) SSOCallbackHandler() gin.HandlerFunc {
 		// a legitimate pending login; and a mismatch leaves this browser's own
 		// binding cookie in place for the same reason.
 		if subtle.ConstantTimeCompare([]byte(cookie.GetSSOState(c, state)), []byte(state)) != 1 {
-			metrics.RecordSecurityEvent("sso_state_not_bound", slug)
-			ssoFail(c, &log, "invalid_state", "login was not started in this browser")
+			// Not the slug: nothing has matched it to an organization yet, so as a
+			// metric label it would let anyone create series without limit.
+			metrics.RecordSecurityEvent("sso_state_not_bound", "oidc")
+			h.ssoFail(c, &log, slug, "invalid_state", "login was not started in this browser")
 			return
 		}
 		cookie.DeleteSSOState(c, state, h.Config.AppCookieSecure)
@@ -252,40 +254,40 @@ func (h *httpProvider) SSOCallbackHandler() gin.HandlerFunc {
 			log.Debug().Err(err).Msg("failed to read sso flow state")
 		}
 		if strings.TrimSpace(raw) == "" {
-			ssoFail(c, &log, "invalid_state", "unknown or expired state")
+			h.ssoFail(c, &log, slug, "invalid_state", "unknown or expired state")
 			return
 		}
 		var flow ssoFlowState
 		if err := json.Unmarshal([]byte(raw), &flow); err != nil {
-			ssoFail(c, &log, "invalid_state", "corrupt state")
+			h.ssoFail(c, &log, slug, "invalid_state", "corrupt state")
 			return
 		}
 		// Bind the callback route to the flow that dispatched it.
 		if flow.OrgSlug != slug {
-			ssoFail(c, &log, "invalid_state", "state/route mismatch")
+			h.ssoFail(c, &log, slug, "invalid_state", "state/route mismatch")
 			return
 		}
 		// Mix-up defense (RFC 9207): if the IdP echoed an `iss`, it MUST match the
 		// issuer the dispatching connection discovered.
 		if issParam := strings.TrimSpace(c.Query("iss")); issParam != "" && issParam != flow.ExpectedIssuer {
 			metrics.RecordSecurityEvent("sso_mixup_iss_mismatch", slug)
-			ssoFail(c, &log, "invalid_issuer", "issuer mismatch")
+			h.ssoFail(c, &log, slug, "invalid_issuer", "issuer mismatch")
 			return
 		}
 		if upstreamErr := strings.TrimSpace(c.Query("error")); upstreamErr != "" {
 			log.Debug().Str("upstream_error", upstreamErr).Msg("upstream idp returned an error")
-			ssoFail(c, &log, "sso_upstream_error", "identity provider returned an error")
+			h.ssoFail(c, &log, slug, "sso_upstream_error", "identity provider returned an error")
 			return
 		}
 		code := strings.TrimSpace(c.Query("code"))
 		if code == "" {
-			ssoFail(c, &log, "invalid_request", "missing code")
+			h.ssoFail(c, &log, slug, "invalid_request", "missing code")
 			return
 		}
 
 		conn, err := h.StorageProvider.GetTrustedIssuerByID(ctx, flow.ConnID)
 		if err != nil || conn == nil || conn.EffectiveKind() != constants.TrustKindSSOOIDC || !conn.IsActive {
-			ssoFail(c, &log, "sso_not_configured", "connection unavailable")
+			h.ssoFail(c, &log, slug, "sso_not_configured", "connection unavailable")
 			return
 		}
 		// SSOLoginHandler checked org.Enabled at dispatch time (resolveActiveOIDCConnection),
@@ -295,27 +297,27 @@ func (h *httpProvider) SSOCallbackHandler() gin.HandlerFunc {
 		org, err := h.StorageProvider.GetOrganizationByID(ctx, conn.OrgID)
 		if err != nil || org == nil || !org.Enabled {
 			log.Debug().Err(err).Str("org", slug).Msg("organization disabled or missing since login was initiated")
-			ssoFail(c, &log, "sso_not_configured", "organization disabled")
+			h.ssoFail(c, &log, slug, "sso_not_configured", "organization disabled")
 			return
 		}
 		secret, err := crypto.DecryptAES(h.Config.ClientSecret, conn.SSOClientSecretEnc)
 		if err != nil {
 			log.Debug().Err(err).Msg("failed to decrypt upstream client secret")
-			ssoFail(c, &log, "sso_config_error", "connection misconfigured")
+			h.ssoFail(c, &log, slug, "sso_config_error", "connection misconfigured")
 			return
 		}
 
 		idToken, err := h.exchangeSSOCode(ctx, flow, conn.SSOClientID, secret, code)
 		if err != nil {
 			log.Debug().Err(err).Msg("upstream code exchange failed")
-			ssoFail(c, &log, "sso_exchange_failed", "code exchange failed")
+			h.ssoFail(c, &log, slug, "sso_exchange_failed", "code exchange failed")
 			return
 		}
 		claims, err := h.verifySSOIDToken(ctx, &flow, conn, idToken)
 		if err != nil {
 			log.Debug().Err(err).Msg("upstream id_token verification failed")
 			metrics.RecordSecurityEvent("sso_id_token_invalid", slug)
-			ssoFail(c, &log, "sso_id_token_invalid", "id token verification failed")
+			h.ssoFail(c, &log, slug, "sso_id_token_invalid", "id token verification failed")
 			return
 		}
 
@@ -336,7 +338,7 @@ func (h *httpProvider) SSOCallbackHandler() gin.HandlerFunc {
 				return
 			}
 			log.Debug().Err(err).Msg("sso JIT provisioning rejected")
-			ssoFail(c, &log, "sso_provisioning_failed", publicErrorMessage(&log, err))
+			h.ssoFail(c, &log, slug, "sso_provisioning_failed", publicErrorMessage(&log, err))
 			return
 		}
 
@@ -349,7 +351,7 @@ func (h *httpProvider) SSOCallbackHandler() gin.HandlerFunc {
 		})
 		if err != nil {
 			log.Debug().Err(err).Msg("MFA gate rejected sso login")
-			ssoFail(c, &log, "sso_mfa_failed", publicErrorMessage(&log, err))
+			h.ssoFail(c, &log, slug, "sso_mfa_failed", publicErrorMessage(&log, err))
 			return
 		}
 		if withheld {
@@ -358,7 +360,7 @@ func (h *httpProvider) SSOCallbackHandler() gin.HandlerFunc {
 
 		if err := h.issueSSOSession(c, &flow, user, roles, isSignUp); err != nil {
 			log.Debug().Err(err).Msg("failed to issue session")
-			ssoFail(c, &log, "sso_session_failed", "could not establish session")
+			h.ssoFail(c, &log, slug, "sso_session_failed", "could not establish session")
 			return
 		}
 	}
@@ -911,11 +913,32 @@ func (h *httpProvider) issueSSOSession(c *gin.Context, flow *ssoFlowState, user 
 	return nil
 }
 
-// ssoFail writes a uniform OAuth-style error response and records the failure.
-func ssoFail(c *gin.Context, log *zerolog.Logger, code, desc string) {
+// ssoFail writes a uniform OAuth-style error response and records the failure as
+// a metric and an audit event, as samlFail does for SAML.
+func (h *httpProvider) ssoFail(c *gin.Context, log *zerolog.Logger, slug, code, desc string) {
 	metrics.RecordAuthEvent(metrics.EventOAuthCallback, metrics.StatusFailure)
-	log.Debug().Str("error", code).Msg("sso callback failed")
+	slug = auditableSlug(slug)
+	log.Debug().Str("error", code).Str("org", slug).Msg("sso callback failed")
+	h.AuditProvider.LogEvent(audit.Event{
+		Action:       constants.AuditSSOCallbackFailedEvent,
+		ActorType:    constants.AuditActorTypeUser,
+		ResourceType: constants.AuditResourceTypeSession,
+		Metadata:     slug + ":" + code,
+		IPAddress:    utils.GetIP(c.Request),
+		UserAgent:    utils.GetUserAgent(c.Request),
+	})
 	c.JSON(http.StatusBadRequest, gin.H{"error": code, "error_description": desc})
+}
+
+// auditableSlug makes an org slug taken from the URL, before any organization
+// was matched, safe to store: Postgres refuses NUL and invalid UTF-8, so an
+// anonymous caller could otherwise make the audit write fail.
+func auditableSlug(slug string) string {
+	slug = strings.ReplaceAll(strings.ToValidUTF8(slug, "?"), "\x00", "?")
+	if r := []rune(slug); len(r) > 100 {
+		return string(r[:100])
+	}
+	return slug
 }
 
 // ssoHTTPClient builds the SSRF-hardened *http.Client for an SSO-broker

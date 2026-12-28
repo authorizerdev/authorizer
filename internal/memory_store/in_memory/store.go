@@ -20,9 +20,11 @@ func (c *provider) GetUserSession(userId, key string) (string, error) {
 	return val, nil
 }
 
-// DeleteAllUserSessions deletes all the user sessions from in-memory store.
+// DeleteAllUserSessions deletes all the user sessions, pending MFA sessions
+// included, from in-memory store.
 func (c *provider) DeleteAllUserSessions(userId string) error {
 	c.sessionStore.RemoveAll(userId)
+	c.mfasessionStore.RemoveAll(userId)
 	return nil
 }
 

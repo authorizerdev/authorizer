@@ -70,3 +70,16 @@ func TestHashOTP_NeverEqualsPlain(t *testing.T) {
 		assert.NotEqual(t, plain, HashOTP(plain, "k"))
 	}
 }
+
+func TestHashOTPFor(t *testing.T) {
+	const key = "k"
+	stored := HashOTPFor("sms_otp", "123456", key)
+
+	assert.Equal(t, "sms_otp", OTPMethod(stored))
+	assert.True(t, VerifyOTPHash("123456", stored, key))
+	assert.False(t, VerifyOTPHash("123457", stored, key))
+	assert.False(t, VerifyOTPHash(stored, stored, key), "the stored value must not be a usable code")
+
+	// A digest stored without a method still verifies and names none.
+	assert.Empty(t, OTPMethod(HashOTP("123456", key)))
+}

@@ -399,6 +399,9 @@ func smokeUnverifiedLoginMFASession(t *testing.T, bin string) {
 		// login returns the MFA session Cookie header value, the access token
 		// (must be empty) and the message.
 		login func(t *testing.T, email, pw string) (cookie, token, msg string)
+		// loginRefused logs in and reports whether it was refused as
+		// unauthenticated, plus any MFA session cookie it set regardless.
+		loginRefused func(t *testing.T, email, pw string) (refused bool, cookie string)
 		// ops are the endpoints that act on a VERIFIED session. Each returns
 		// rejected=true when the call failed, plus any token/secret it issued.
 		ops       map[string]func(t *testing.T, email, cookie string) (rejected bool, issued string)
@@ -450,6 +453,10 @@ func smokeUnverifiedLoginMFASession(t *testing.T, bin string) {
 				require.Empty(t, res.Errors, res.Raw)
 				return mfaSessionCookie(res.Cookies), res.field("login", "access_token"), res.field("login", "message")
 			},
+			loginRefused: func(t *testing.T, email, pw string) (bool, string) {
+				res := gqlRaw(t, baseURL, `mutation { login(params:{email:"`+email+`", password:"`+pw+`"}) { message access_token } }`, "")
+				return len(res.Errors) == 1 && res.Errors[0].Extensions["code"] == "UNAUTHENTICATED", mfaSessionCookie(res.Cookies)
+			},
 			ops: map[string]func(*testing.T, string, string) (bool, string){
 				"skip_mfa_setup":                 gqlOp("skip_mfa_setup", `mutation { skip_mfa_setup(params:{email:"EMAIL"}) { access_token } }`, "access_token"),
 				"skip_mfa_setup (no identifier)": gqlOp("skip_mfa_setup", `mutation { skip_mfa_setup(params:{}) { access_token } }`, "access_token"),
@@ -472,6 +479,10 @@ func smokeUnverifiedLoginMFASession(t *testing.T, bin string) {
 				res := restRaw(t, baseURL, "/v1/login", `{"email":"`+email+`","password":"`+pw+`"}`, "")
 				require.Equal(t, http.StatusOK, res.Status, res.Raw)
 				return mfaSessionCookie(res.Cookies), res.str("access_token"), res.str("message")
+			},
+			loginRefused: func(t *testing.T, email, pw string) (bool, string) {
+				res := restRaw(t, baseURL, "/v1/login", `{"email":"`+email+`","password":"`+pw+`"}`, "")
+				return res.Status == http.StatusUnauthorized, mfaSessionCookie(res.Cookies)
 			},
 			ops: map[string]func(*testing.T, string, string) (bool, string){
 				"skip_mfa_setup":                restOp("/v1/skip_mfa_setup", "access_token"),
@@ -498,6 +509,11 @@ func smokeUnverifiedLoginMFASession(t *testing.T, bin string) {
 				res, err := client.Login(grpcCtx(t), &authorizerv1.LoginRequest{Email: email, Password: pw}, grpc.Header(&md))
 				require.NoError(t, err)
 				return mfaSessionFromGRPC(t, md), res.GetAccessToken(), res.GetMessage()
+			},
+			loginRefused: func(t *testing.T, email, pw string) (bool, string) {
+				var md metadata.MD
+				_, err := client.Login(grpcCtx(t), &authorizerv1.LoginRequest{Email: email, Password: pw}, grpc.Header(&md))
+				return status.Code(err) == codes.Unauthenticated, mfaSessionFromGRPC(t, md)
 			},
 			ops: map[string]func(*testing.T, string, string) (bool, string){
 				"skip_mfa_setup": func(t *testing.T, email, cookie string) (bool, string) {
@@ -570,12 +586,18 @@ func smokeUnverifiedLoginMFASession(t *testing.T, bin string) {
 				if name == "lock_mfa" {
 					lockedEmail = email
 				}
-				t.Run("wrong password then "+name+" is rejected", func(t *testing.T) {
+				t.Run("unverified login then "+name+" is rejected", func(t *testing.T) {
 					newUnverifiedUser(t, email)
-					cookie := login(t, email, wrongPassword)
+					n := sink.count(email)
+					refused, session := s.loginRefused(t, email, wrongPassword)
+					assert.True(t, refused, "a wrong password must be refused")
+					assert.Empty(t, session, "a wrong password must arm no MFA session")
+					assert.Equal(t, n, sink.count(email), "a wrong password must send no code")
+
+					cookie := login(t, email, password)
 					rejected, issued := op(t, email, cookie)
-					assert.True(t, rejected, "%s accepted an MFA session armed by a WRONG password", name)
-					assert.Empty(t, issued, "%s issued a credential to a caller with the wrong password", name)
+					assert.True(t, rejected, "%s accepted the MFA session of an unverified account", name)
+					assert.Empty(t, issued, "%s issued a credential before the address was verified", name)
 				})
 			}
 

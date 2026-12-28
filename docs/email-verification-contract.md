@@ -220,7 +220,7 @@ The link is valid for 30 minutes. If it expires or never arrives:
 | **`resend_verify_email`** | the user | The primary recovery. Mints a fresh link for the same address. |
 | **Password login** | the user | An unverified account's password login emails an OTP instead; verifying that OTP marks the address verified (`verify_otp.go`). |
 | **`_update_user { email_verified: true }`** | an admin | The operator escape hatch when the user genuinely cannot receive mail. |
-| Forgot password | the user | Completing a token reset also verifies the address — a side effect of proving mailbox control, not the route to reach for. |
+| Forgot password | the user | Completing a token reset also verifies the address — a side effect of proving mailbox control, not the route to reach for. With `--enable-email-verification`, a first proof this way also drops the phone number, factors, passkeys and sessions the account collected before it; a first magic link does the same and drops the password too (`unvouched_credentials.go`). |
 
 Two fixes make the table above actually hold:
 

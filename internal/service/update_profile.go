@@ -292,6 +292,19 @@ func (p *provider) UpdateProfile(ctx context.Context, meta RequestMetadata, para
 		}
 	}
 
+	_, err = p.StorageProvider.UpdateUser(ctx, user)
+	if err != nil {
+		log.Debug().Err(err).Msg("Failed to update user")
+		// The pre-checks above race with concurrent writers and do not see
+		// an address held only in another letter case; storage refuses both.
+		if emailTaken, phoneTaken := identifierConflict(err); emailTaken {
+			return nil, nil, InvalidArgument("user with this email address already exists")
+		} else if phoneTaken {
+			return nil, nil, InvalidArgument("user with given phone number already exists")
+		}
+		return nil, nil, err
+	}
+
 	// Synchronous, and mirroring reset_password.go: a credential change exists
 	// to lock out whoever held the old credential, so every pre-existing session
 	// and refresh token must be gone BEFORE the caller is told it succeeded.
@@ -303,6 +316,10 @@ func (p *provider) UpdateProfile(ctx context.Context, meta RequestMetadata, para
 	// compromised user takes — revoked nothing. Every stolen refresh token
 	// stayed live for its full TTL (30 days by default) while the victim was
 	// told the change succeeded (GHSA-qx8r-9p3g-vcp4).
+	//
+	// Only after the new credential is stored: revoking first left a gap in
+	// which the old password still signed in, and that sign-in (or its pending
+	// MFA session) survived the change.
 	//
 	// Gated on its own flags rather than hasEmailChanged: that one is set only
 	// when email verification is enabled, while revocation must happen on every
@@ -316,18 +333,6 @@ func (p *provider) UpdateProfile(ctx context.Context, meta RequestMetadata, para
 		}
 	}
 
-	_, err = p.StorageProvider.UpdateUser(ctx, user)
-	if err != nil {
-		log.Debug().Err(err).Msg("Failed to update user")
-		// The pre-checks above race with concurrent writers and do not see
-		// an address held only in another letter case; storage refuses both.
-		if emailTaken, phoneTaken := identifierConflict(err); emailTaken {
-			return nil, nil, InvalidArgument("user with this email address already exists")
-		} else if phoneTaken {
-			return nil, nil, InvalidArgument("user with given phone number already exists")
-		}
-		return nil, nil, err
-	}
 	p.AuditProvider.LogEvent(applyDelegationActor(tokenData, audit.Event{
 		Action:   constants.AuditProfileUpdatedEvent,
 		Protocol: meta.Protocol, ActorID: user.ID,

@@ -42,11 +42,24 @@ func (p *provider) UpsertOTP(ctx context.Context, otpParam *schemas.OTP) (*schem
 		}
 		shouldCreate = true
 	} else {
+		// The row now belongs to the account this code is issued to, so it must
+		// not keep the email or phone number of an earlier issue.
+		otp.Email = otpParam.Email
+		otp.PhoneNumber = otpParam.PhoneNumber
 		otp.Otp = otpParam.Otp
 		otp.ExpiresAt = otpParam.ExpiresAt
 	}
 	otp.UpdatedAt = time.Now().Unix()
 	otpCollection := p.db.Collection(schemas.Collections.OTP, options.Collection())
+
+	// phone_number is unique among non-empty values. Another row holding this
+	// number was left behind by an account that no longer has it (a number
+	// belongs to one user), and would make the write below fail.
+	if otp.PhoneNumber != "" {
+		if _, err := otpCollection.DeleteMany(ctx, bson.M{"phone_number": otp.PhoneNumber, "_id": bson.M{"$ne": otp.ID}}); err != nil {
+			return nil, err
+		}
+	}
 
 	var err error
 	if shouldCreate {

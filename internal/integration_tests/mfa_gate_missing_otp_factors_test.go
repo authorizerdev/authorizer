@@ -51,7 +51,10 @@ func TestVerifyEmailChallengesEmailOTPFactor(t *testing.T) {
 	// The user previously skipped MFA setup, then later enrolled Email-OTP
 	// via settings — both fields set, exactly the reachable combination that
 	// triggered mfaGateSkippedSetup under the pre-fix authenticatorVerified.
+	// Settings need a signed-in user, so the address is verified: a factor on a
+	// never-verified account is dropped (TestMailboxProofDropsPlantedCredentials).
 	now := time.Now().Unix()
+	user.EmailVerifiedAt = &now
 	user.HasSkippedMFASetupAt = &now
 	user, err = ts.StorageProvider.UpdateUser(ctx, user)
 	require.NoError(t, err)

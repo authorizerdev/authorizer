@@ -6,6 +6,7 @@ import (
 
 	"context"
 	"encoding/json"
+	"errors"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -20,6 +21,7 @@ import (
 	"github.com/authorizerdev/authorizer/internal/graph/model"
 	"github.com/authorizerdev/authorizer/internal/metrics"
 	"github.com/authorizerdev/authorizer/internal/refs"
+	"github.com/authorizerdev/authorizer/internal/storage"
 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
 	"github.com/authorizerdev/authorizer/internal/token"
 	"github.com/authorizerdev/authorizer/internal/utils"
@@ -32,6 +34,10 @@ import (
 // prevent user enumeration. The real reason is recorded in the debug log for
 // ops visibility.
 const loginGenericErrMsg = "invalid credentials"
+
+// mfaLockedErrMsg is returned when the user locked their own account's MFA
+// (lock_mfa). The login UI matches on this text.
+const mfaLockedErrMsg = "your account's multi-factor authentication is locked; contact your administrator to regain access"
 
 const (
 	// loginMaxFailedAttempts / loginLockoutWindowSeconds bound how many wrong
@@ -214,18 +220,29 @@ func (p *provider) setMFASession(meta RequestMetadata, side *ResponseSideEffects
 }
 
 // setMFASessionWithPurpose is setMFASession with an explicit purpose. Login's
-// email/phone verification branches run before the password is checked, so
-// they arm a Challenge session: redeemable only by verify_otp with the OTP
-// that was just sent, never by an endpoint that requires a verified first
+// email/phone verification branches arm a Challenge session, since the account
+// has not proved its contact yet: redeemable only by verify_otp with the OTP
+// that was just sent, never by an endpoint that requires a completed first
 // factor (skip_mfa_setup, lock_mfa, *_mfa_setup, webauthn registration).
 func (p *provider) setMFASessionWithPurpose(meta RequestMetadata, side *ResponseSideEffects, userID, purpose string, expiresAt int64, roles []string, scope ...string) error {
 	_, err := p.armMFASession(meta, side, userID, purpose, expiresAt, roles, scope...)
 	return err
 }
 
+// mfaSessionMinTTL is the shortest life of a session waiting for a code.
+const mfaSessionMinTTL = 5 * time.Minute
+
+// mfaSessionExpiry is when an MFA session, and everything carried with it,
+// expires. The session outlives the code it was armed for, which has its own
+// expiry, so that resend_otp can continue it once that code has expired.
+func mfaSessionExpiry(codeExpiresAt int64) int64 {
+	return max(codeExpiresAt, time.Now().Add(mfaSessionMinTTL).Unix())
+}
+
 // armMFASession is setMFASessionWithPurpose returning the new session id, for
 // callers that carry more state keyed by it (see carryMFAGrantedRoles).
 func (p *provider) armMFASession(meta RequestMetadata, side *ResponseSideEffects, userID, purpose string, expiresAt int64, roles []string, scope ...string) (string, error) {
+	expiresAt = mfaSessionExpiry(expiresAt)
 	mfaSession := uuid.NewString()
 	if err := p.MemoryStoreProvider.SetMfaSession(userID, mfaSession, purpose, expiresAt); err != nil {
 		return "", err
@@ -397,97 +414,11 @@ func (p *provider) Login(ctx context.Context, meta RequestMetadata, params *mode
 			loginPerformDummyPasswordCheck(params.Password)
 			return nil, nil, Unauthenticated(loginGenericErrMsg)
 		}
-
-		if user.EmailVerifiedAt == nil {
-			// Check if email service is enabled
-			// Send email verification via otp
-			if !isEmailServiceEnabled {
-				log.Debug().Str("reason", "email_not_verified_no_email_service").Msg("login failed")
-				loginPerformDummyPasswordCheck(params.Password)
-				return nil, nil, Unauthenticated(loginGenericErrMsg)
-			} else {
-				if vreq, err := p.StorageProvider.GetVerificationRequestByEmail(ctx, email, constants.VerificationTypeBasicAuthSignup); err == nil && vreq != nil {
-					// if verification request exists and not expired then return
-					// if verification request exists and expired then delete it and proceed
-					if vreq.ExpiresAt > time.Now().Unix() {
-						log.Debug().Str("reason", "email_verification_pending").Msg("login failed")
-						loginPerformDummyPasswordCheck(params.Password)
-						return nil, nil, Unauthenticated(loginGenericErrMsg)
-					} else {
-						if err := p.StorageProvider.DeleteVerificationRequest(ctx, vreq); err != nil {
-							log.Debug().Msg("Failed to delete verification request")
-							return nil, nil, err
-						} else {
-							log.Debug().Msg("Verification request deleted")
-						}
-					}
-				}
-				expiresAt := time.Now().Add(1 * time.Minute).Unix()
-				otpData, err := p.generateAndStoreOTP(ctx, user, expiresAt)
-				if err != nil {
-					log.Debug().Msg("Failed to generate otp")
-					return nil, nil, err
-				}
-				if err := p.setMFASessionWithPurpose(meta, side, user.ID, constants.MFASessionPurposeChallenge, expiresAt, rolesRequest, params.Scope...); err != nil {
-					log.Debug().Msg("Failed to set mfa session")
-					return nil, nil, err
-				}
-				asyncutil.Go(p.Log, func() {
-					ctx := context.WithoutCancel(ctx)
-					// exec it as go routine so that we can reduce the api latency
-					if err := p.EmailProvider.SendEmail([]string{email}, constants.VerificationTypeOTP, map[string]any{
-						"user":         user.ToMap(),
-						"organization": utils.GetOrganization(p.Config),
-						"otp":          otpData.Otp,
-					}); err != nil {
-						log.Debug().Msg("Failed to send otp email")
-					}
-					_ = p.EventsProvider.RegisterEvent(ctx, constants.UserLoginWebhookEvent, constants.AuthRecipeMethodBasicAuth, user)
-				})
-				return &model.AuthResponse{
-					Message:                  "Please check email inbox for the OTP",
-					ShouldShowEmailOtpScreen: refs.NewBoolRef(isEmailLogin),
-				}, side, nil
-			}
-		}
 	} else {
 		if !strings.Contains(user.SignupMethods, constants.AuthRecipeMethodMobileBasicAuth) {
 			log.Debug().Str("reason", "wrong_signup_method_phone").Msg("login failed")
 			loginPerformDummyPasswordCheck(params.Password)
 			return nil, nil, Unauthenticated(loginGenericErrMsg)
-		}
-
-		if user.PhoneNumberVerifiedAt == nil {
-			if !isSMSServiceEnabled {
-				log.Debug().Str("reason", "phone_not_verified_no_sms_service").Msg("login failed")
-				loginPerformDummyPasswordCheck(params.Password)
-				return nil, nil, Unauthenticated(loginGenericErrMsg)
-			} else {
-				expiresAt := time.Now().Add(1 * time.Minute).Unix()
-				otpData, err := p.generateAndStoreOTP(ctx, user, expiresAt)
-				if err != nil {
-					log.Debug().Msg("Failed to generate otp")
-					return nil, nil, err
-				}
-				if err := p.setMFASessionWithPurpose(meta, side, user.ID, constants.MFASessionPurposeChallenge, expiresAt, rolesRequest, params.Scope...); err != nil {
-					log.Debug().Msg("Failed to set mfa session")
-					return nil, nil, err
-				}
-				asyncutil.Go(p.Log, func() {
-					ctx := context.WithoutCancel(ctx)
-					smsBody := strings.Builder{}
-					smsBody.WriteString("Your verification code is: ")
-					smsBody.WriteString(otpData.Otp)
-					_ = p.EventsProvider.RegisterEvent(ctx, constants.UserLoginWebhookEvent, constants.AuthRecipeMethodMobileBasicAuth, user)
-					if err := p.SMSProvider.SendSMS(phoneNumber, smsBody.String()); err != nil {
-						log.Debug().Msg("Failed to send sms")
-					}
-				})
-				return &model.AuthResponse{
-					Message:                   "Please check text message for the OTP",
-					ShouldShowMobileOtpScreen: refs.NewBoolRef(isMobileLogin),
-				}, side, nil
-			}
 		}
 	}
 	// Per-account lockout: atomically reserve this attempt's slot BEFORE the
@@ -534,6 +465,94 @@ func (p *provider) Login(ctx context.Context, meta RequestMetadata, params *mode
 	if cErr := p.MemoryStoreProvider.DeleteCacheByPrefix(loginLockKey); cErr != nil {
 		log.Debug().Err(cErr).Msg("Failed to reset login failed-attempt counter")
 	}
+	// The contact must be proved before the login goes on. Only now, with the
+	// password checked: a code sent for a wrong password would let whoever
+	// receives it sign in, and verify the contact, on an account whose password
+	// somebody else chose.
+	if isEmailLogin {
+		if user.EmailVerifiedAt == nil {
+			// Check if email service is enabled
+			// Send email verification via otp
+			if !isEmailServiceEnabled {
+				log.Debug().Str("reason", "email_not_verified_no_email_service").Msg("login failed")
+				return nil, nil, Unauthenticated(loginGenericErrMsg)
+			} else {
+				if vreq, err := p.StorageProvider.GetVerificationRequestByEmail(ctx, email, constants.VerificationTypeBasicAuthSignup); err == nil && vreq != nil {
+					// if verification request exists and not expired then return
+					// if verification request exists and expired then delete it and proceed
+					if vreq.ExpiresAt > time.Now().Unix() {
+						log.Debug().Str("reason", "email_verification_pending").Msg("login failed")
+						return nil, nil, Unauthenticated(loginGenericErrMsg)
+					} else {
+						if err := p.StorageProvider.DeleteVerificationRequest(ctx, vreq); err != nil {
+							log.Debug().Msg("Failed to delete verification request")
+							return nil, nil, err
+						} else {
+							log.Debug().Msg("Verification request deleted")
+						}
+					}
+				}
+				expiresAt := time.Now().Add(1 * time.Minute).Unix()
+				otpData, err := p.generateAndStoreOTP(ctx, user, constants.EnvKeyEmailOTPAuthenticator, expiresAt)
+				if err != nil {
+					log.Debug().Msg("Failed to generate otp")
+					return nil, nil, err
+				}
+				if err := p.setMFASessionWithPurpose(meta, side, user.ID, constants.MFASessionPurposeChallenge, expiresAt, rolesRequest, params.Scope...); err != nil {
+					log.Debug().Msg("Failed to set mfa session")
+					return nil, nil, err
+				}
+				asyncutil.Go(p.Log, func() {
+					ctx := context.WithoutCancel(ctx)
+					// exec it as go routine so that we can reduce the api latency
+					if err := p.EmailProvider.SendEmail([]string{email}, constants.VerificationTypeOTP, map[string]any{
+						"user":         user.ToMap(),
+						"organization": utils.GetOrganization(p.Config),
+						"otp":          otpData.Otp,
+					}); err != nil {
+						log.Debug().Msg("Failed to send otp email")
+					}
+					_ = p.EventsProvider.RegisterEvent(ctx, constants.UserLoginWebhookEvent, constants.AuthRecipeMethodBasicAuth, user)
+				})
+				return &model.AuthResponse{
+					Message:                  "Please check email inbox for the OTP",
+					ShouldShowEmailOtpScreen: refs.NewBoolRef(isEmailLogin),
+				}, side, nil
+			}
+		}
+	} else {
+		if user.PhoneNumberVerifiedAt == nil {
+			if !isSMSServiceEnabled {
+				log.Debug().Str("reason", "phone_not_verified_no_sms_service").Msg("login failed")
+				return nil, nil, Unauthenticated(loginGenericErrMsg)
+			} else {
+				expiresAt := time.Now().Add(1 * time.Minute).Unix()
+				otpData, err := p.generateAndStoreOTP(ctx, user, constants.EnvKeySMSOTPAuthenticator, expiresAt)
+				if err != nil {
+					log.Debug().Msg("Failed to generate otp")
+					return nil, nil, err
+				}
+				if err := p.setMFASessionWithPurpose(meta, side, user.ID, constants.MFASessionPurposeChallenge, expiresAt, rolesRequest, params.Scope...); err != nil {
+					log.Debug().Msg("Failed to set mfa session")
+					return nil, nil, err
+				}
+				asyncutil.Go(p.Log, func() {
+					ctx := context.WithoutCancel(ctx)
+					smsBody := strings.Builder{}
+					smsBody.WriteString("Your verification code is: ")
+					smsBody.WriteString(otpData.Otp)
+					_ = p.EventsProvider.RegisterEvent(ctx, constants.UserLoginWebhookEvent, constants.AuthRecipeMethodMobileBasicAuth, user)
+					if err := p.SMSProvider.SendSMS(phoneNumber, smsBody.String()); err != nil {
+						log.Debug().Msg("Failed to send sms")
+					}
+				})
+				return &model.AuthResponse{
+					Message:                   "Please check text message for the OTP",
+					ShouldShowMobileOtpScreen: refs.NewBoolRef(isMobileLogin),
+				}, side, nil
+			}
+		}
+	}
 	roles, rolesOK := p.resolveLoginRoles(user, params.Roles)
 	if !rolesOK {
 		log.Debug().Msg("Invalid roles")
@@ -553,7 +572,7 @@ func (p *provider) Login(ctx context.Context, meta RequestMetadata, params *mode
 	if user.MFALockedAt != nil {
 		log.Debug().Msg("User's MFA is locked, refusing login")
 		p.auditLoginFailed(meta, user, passwordLoginMethod(isEmailLogin), auditReasonMFALocked)
-		return nil, nil, FailedPrecondition("your account's multi-factor authentication is locked; contact your administrator to regain access")
+		return nil, nil, FailedPrecondition(mfaLockedErrMsg)
 	}
 
 	// Computed up-front (not just inside the TOTP/resolveMFAGate branch below)
@@ -561,13 +580,17 @@ func (p *provider) Login(ctx context.Context, meta RequestMetadata, params *mode
 	// passkey satisfies MFA on its own (see webauthn.go's WebauthnLoginVerify),
 	// so it must be offered as an alternative alongside whichever OTP method
 	// gets challenged first — the same way it's already offered alongside
-	// TOTP. Ignore a list error the same way the TOTP/resolveMFAGate branch
-	// does: treat "couldn't check" as "found none" rather than failing login.
+	// TOTP. A failed lookup fails the login: treating "couldn't check" as
+	// "found none" would sign the caller in without their second factor.
 	//
-	// Every factor decision below comes from usableMFAFactors, the same helper
+	// Every factor decision below comes from lookupMFAFactors, the same helper
 	// mfaSessionMayEnrollFactor uses, so "which factor does this login have to
 	// pass" and "may this MFA session enrol a new factor" cannot disagree.
-	factors := p.usableMFAFactors(ctx, user)
+	factors, err := p.lookupMFAFactors(ctx, user)
+	if err != nil {
+		log.Debug().Err(err).Msg("Failed to look up mfa factors")
+		return nil, nil, err
+	}
 	hasWebauthnCredential := factors.webauthn
 
 	// A verified Email-OTP second factor is challenged on enrollment alone,
@@ -579,7 +602,7 @@ func (p *provider) Login(ctx context.Context, meta RequestMetadata, params *mode
 	// non-matching identifier.
 	if factors.emailOTP {
 		expiresAt := time.Now().Add(1 * time.Minute).Unix()
-		otpData, err := p.generateAndStoreOTP(ctx, user, expiresAt)
+		otpData, err := p.generateAndStoreOTP(ctx, user, constants.EnvKeyEmailOTPAuthenticator, expiresAt)
 		if err != nil {
 			log.Debug().Msg("Failed to generate otp")
 			return nil, nil, err
@@ -615,7 +638,7 @@ func (p *provider) Login(ctx context.Context, meta RequestMetadata, params *mode
 	// first).
 	if factors.smsOTP {
 		expiresAt := time.Now().Add(1 * time.Minute).Unix()
-		otpData, err := p.generateAndStoreOTP(ctx, user, expiresAt)
+		otpData, err := p.generateAndStoreOTP(ctx, user, constants.EnvKeySMSOTPAuthenticator, expiresAt)
 		if err != nil {
 			log.Debug().Msg("Failed to generate otp")
 			return nil, nil, err
@@ -743,7 +766,7 @@ func (p *provider) Login(ctx context.Context, meta RequestMetadata, params *mode
 	authorizeClientID := ""
 	if params.State != nil {
 		// Get state from store
-		authorizeState, _ := p.MemoryStoreProvider.GetState(refs.StringValue(params.State))
+		authorizeState, _ := p.MemoryStoreProvider.GetState(codestate.AuthorizeStateKey(refs.StringValue(params.State)))
 		if authorizeState != "" {
 			// One owner for this positional format — see internal/codestate.
 			if codestate.HasCode(authorizeState) {
@@ -759,9 +782,9 @@ func (p *provider) Login(ctx context.Context, meta RequestMetadata, params *mode
 					authorizeClientID = as.ClientID
 				}
 			} else {
-				nonce = authorizeState
+				nonce = codestate.DecodeAuthorize(authorizeState).Nonce
 			}
-			_ = p.MemoryStoreProvider.RemoveState(refs.StringValue(params.State))
+			_ = p.MemoryStoreProvider.RemoveState(codestate.AuthorizeStateKey(refs.StringValue(params.State)))
 		}
 	}
 
@@ -896,28 +919,40 @@ func (f mfaFactorSet) any() bool {
 // An OTP factor whose channel has since been switched off cannot be
 // challenged, so Login treats the user as having no factor and offers setup;
 // the setup endpoints must then agree, or the user is stuck. Lookup errors
-// count as "no factor", as they always have on the login path.
+// count as "no factor" here, so a caller that decides on a login by the answer
+// must use lookupMFAFactors instead.
 func (p *provider) usableMFAFactors(ctx context.Context, user *schemas.User) mfaFactorSet {
+	f, _ := p.lookupMFAFactors(ctx, user)
+	return f
+}
+
+// lookupMFAFactors is usableMFAFactors that also reports a failed lookup, so
+// a storage fault is never mistaken for "this user has no second factor".
+func (p *provider) lookupMFAFactors(ctx context.Context, user *schemas.User) (mfaFactorSet, error) {
 	var f mfaFactorSet
-	if a, err := p.StorageProvider.GetAuthenticatorDetailsByUserId(ctx, user.ID, constants.EnvKeyTOTPAuthenticator); err == nil && a != nil && a.VerifiedAt != nil {
-		f.totp = true
+	var errs []error
+	verified := func(method string) bool {
+		a, err := p.StorageProvider.GetAuthenticatorDetailsByUserId(ctx, user.ID, method)
+		if err != nil && !storage.IsNotFound(err) {
+			errs = append(errs, err)
+		}
+		return err == nil && a != nil && a.VerifiedAt != nil
 	}
-	if creds, _ := p.StorageProvider.ListWebauthnCredentialsByUserID(ctx, user.ID); len(creds) > 0 {
-		f.webauthn = true
+	f.totp = verified(constants.EnvKeyTOTPAuthenticator)
+	creds, err := p.StorageProvider.ListWebauthnCredentialsByUserID(ctx, user.ID)
+	if err != nil {
+		errs = append(errs, err)
 	}
+	f.webauthn = len(creds) > 0
 	// --enforce-mfa overrides the user's own opt-out (resolveMFAGate), so an
 	// enforced login must still challenge the OTP factor they already have:
 	// treating it as absent would offer enrolment of a new factor instead.
 	otpApplies := (effectiveMFAEnabled(p.Config, user) || p.Config.EnforceMFA) && p.Config.EnableMFA
 	if otpApplies && p.Config.EnableEmailOTP && p.Config.IsEmailServiceEnabled {
-		if a, _ := p.StorageProvider.GetAuthenticatorDetailsByUserId(ctx, user.ID, constants.EnvKeyEmailOTPAuthenticator); a != nil && a.VerifiedAt != nil {
-			f.emailOTP = true
-		}
+		f.emailOTP = verified(constants.EnvKeyEmailOTPAuthenticator)
 	}
 	if otpApplies && p.Config.EnableSMSOTP && p.Config.IsSMSServiceEnabled {
-		if a, _ := p.StorageProvider.GetAuthenticatorDetailsByUserId(ctx, user.ID, constants.EnvKeySMSOTPAuthenticator); a != nil && a.VerifiedAt != nil {
-			f.smsOTP = true
-		}
+		f.smsOTP = verified(constants.EnvKeySMSOTPAuthenticator)
 	}
-	return f
+	return f, errors.Join(errs...)
 }

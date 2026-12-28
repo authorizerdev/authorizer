@@ -206,8 +206,8 @@ func TestResendVerifyEmailForCaseVariantLegacyAccount(t *testing.T) {
 func TestResendOTPForCaseVariantLegacyAccount(t *testing.T) {
 	cfg := emailFlowConfig()
 	ts := initTestSetup(t, cfg)
-	_, ctx := createContext(ts)
 	_, stored := seedCaseVariantLegacyPair(t, ts, cfg)
+	req, ctx := createContext(ts)
 
 	for id, form := range stored {
 		u, err := ts.StorageProvider.GetUserByID(ctx, id)
@@ -223,6 +223,7 @@ func TestResendOTPForCaseVariantLegacyAccount(t *testing.T) {
 		})
 		require.NoError(t, err)
 
+		armMFASessionFor(t, ts, req, id, constants.MFASessionPurposeVerified)
 		res, err := ts.GraphQLProvider.ResendOTP(ctx, &model.ResendOTPRequest{Email: refs.NewStringRef(form)})
 		require.NoError(t, err, "resend for %q", form)
 		require.NotNil(t, res)

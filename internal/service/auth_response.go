@@ -53,7 +53,7 @@ func (p *provider) issueAuthResponse(ctx context.Context, meta RequestMetadata, 
 	authorizeResource := ""
 	authorizeClientID := ""
 	if state != nil {
-		authorizeState, _ := p.MemoryStoreProvider.GetState(refs.StringValue(state))
+		authorizeState, _ := p.MemoryStoreProvider.GetState(codestate.AuthorizeStateKey(refs.StringValue(state)))
 		if authorizeState != "" {
 			// One owner for this positional format — see internal/codestate.
 			if codestate.HasCode(authorizeState) {
@@ -69,9 +69,9 @@ func (p *provider) issueAuthResponse(ctx context.Context, meta RequestMetadata, 
 					authorizeClientID = as.ClientID
 				}
 			} else {
-				nonce = authorizeState
+				nonce = codestate.DecodeAuthorize(authorizeState).Nonce
 			}
-			_ = p.MemoryStoreProvider.RemoveState(refs.StringValue(state))
+			_ = p.MemoryStoreProvider.RemoveState(codestate.AuthorizeStateKey(refs.StringValue(state)))
 		}
 	}
 	if nonce == "" {

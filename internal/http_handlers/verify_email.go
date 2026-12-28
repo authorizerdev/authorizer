@@ -65,7 +65,7 @@ func (h *httpProvider) VerifyEmailHandler() gin.HandlerFunc {
 		if state != "" {
 			// Peek only: the state is consumed further down, after the token
 			// and the MFA gate have both passed.
-			if raw, _ := h.MemoryStoreProvider.GetState(state); codestate.HasCode(raw) {
+			if raw, _ := h.MemoryStoreProvider.GetState(codestate.AuthorizeStateKey(state)); codestate.HasCode(raw) {
 				if as := codestate.DecodeAuthorize(raw); as.ClientID != "" && authorizeStateBoundToBrowser(c, as) {
 					redirectClientID = as.ClientID
 				}
@@ -216,7 +216,7 @@ func (h *httpProvider) VerifyEmailHandler() gin.HandlerFunc {
 		if state != "" {
 			// Atomic read-and-delete: the authorize state is single-use, so two
 			// clicks racing on the same link cannot both bind it.
-			authorizeState, _ := h.MemoryStoreProvider.GetAndRemoveState(state)
+			authorizeState, _ := h.MemoryStoreProvider.GetAndRemoveState(codestate.AuthorizeStateKey(state))
 			if authorizeState != "" {
 				// One owner for this positional format — see internal/codestate.
 				if codestate.HasCode(authorizeState) {
@@ -243,7 +243,7 @@ func (h *httpProvider) VerifyEmailHandler() gin.HandlerFunc {
 						cookie.DeleteAuthorizeBinding(c, h.Config.AppCookieSecure)
 					}
 				} else {
-					nonce = authorizeState
+					nonce = codestate.DecodeAuthorize(authorizeState).Nonce
 				}
 			}
 		}

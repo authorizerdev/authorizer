@@ -1,6 +1,7 @@
 package redis
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -79,23 +80,31 @@ func (p *provider) DeleteUserSession(userId, key string) error {
 // so held access tokens and renewable refresh tokens are actually dropped. The
 // legacy "<userID>:*" form is also scanned in case any caller stores a session
 // keyed directly by user id.
+//
+// Pending MFA sessions are keyed "<mfaSessionPrefix><userID>:<key>"; neither
+// glob above matches those, so they have their own.
+//
+// A failed scan or delete does not stop the rest; every failure is reported.
 func (p *provider) DeleteAllUserSessions(userID string) error {
 	patterns := []string{
-		fmt.Sprintf("*:%s:*", userID), // "<loginMethod>:<userID>:<type>_<nonce>"
-		fmt.Sprintf("%s:*", userID),   // legacy: keyed directly by user id
+		fmt.Sprintf("*:%s:*", userID),                   // "<loginMethod>:<userID>:<type>_<nonce>"
+		fmt.Sprintf("%s:*", userID),                     // legacy: keyed directly by user id
+		fmt.Sprintf("%s%s:*", mfaSessionPrefix, userID), // pending MFA sessions
 	}
+	var errs []error
 	for _, pattern := range patterns {
 		var cursor uint64
 		for {
 			keys, nextCursor, err := p.store.Scan(p.ctx, cursor, pattern, 100).Result()
 			if err != nil {
 				p.dependencies.Log.Debug().Err(err).Msg("Error scanning user sessions from redis")
-				return err
+				errs = append(errs, err)
+				break
 			}
 			for _, key := range keys {
 				if err := p.store.Del(p.ctx, key).Err(); err != nil {
 					p.dependencies.Log.Debug().Err(err).Msg("Error deleting user session from redis")
-					continue
+					errs = append(errs, err)
 				}
 			}
 			cursor = nextCursor
@@ -104,7 +113,7 @@ func (p *provider) DeleteAllUserSessions(userID string) error {
 			}
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // DeleteSessionForNamespace to delete session for a given namespace example google,github

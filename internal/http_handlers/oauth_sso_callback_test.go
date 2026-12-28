@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/authorizerdev/authorizer/internal/audit"
 	"github.com/authorizerdev/authorizer/internal/config"
 	"github.com/authorizerdev/authorizer/internal/constants"
 	"github.com/authorizerdev/authorizer/internal/cookie"
@@ -42,11 +43,17 @@ func (s *ssoFakeStore) GetAndRemoveState(key string) (string, error) {
 	return v, nil
 }
 
+// discardAudit is an audit.Provider for handler tests that do not check it.
+type discardAudit struct{}
+
+func (discardAudit) LogEvent(audit.Event)                            {}
+func (discardAudit) LogEventSync(context.Context, audit.Event) error { return nil }
+
 func newSSOCallbackProvider(store *ssoFakeStore) *httpProvider {
 	logger := zerolog.Nop()
 	return &httpProvider{
 		Config:       &config.Config{},
-		Dependencies: Dependencies{Log: &logger, MemoryStoreProvider: store},
+		Dependencies: Dependencies{AuditProvider: discardAudit{}, Log: &logger, MemoryStoreProvider: store},
 	}
 }
 

@@ -67,7 +67,13 @@ type Provider interface {
 	// answer must come from one atomic operation and must concern only the
 	// refresh entry. Returns (false, nil) when the entry is already gone.
 	ClaimRefreshToken(userId, nonce string) (bool, error)
-	// DeleteAllSessions deletes all the sessions from the session store
+	// DeleteAllUserSessions ends everything the user has in progress: every
+	// session, access and refresh token, and every pending MFA session. The
+	// last matters for a credential change: a caller who passed the password
+	// step with the OLD password holds an MFA session, and could otherwise
+	// finish that sign-in after the change. So a flow that arms an MFA session
+	// for the same user must do it after this call. Both halves are always
+	// attempted; an error means something may still be live.
 	DeleteAllUserSessions(userId string) error
 	// DeleteSessionForNamespace deletes the session for a given namespace
 	DeleteSessionForNamespace(namespace string) error

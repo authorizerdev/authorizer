@@ -47,6 +47,11 @@ import (
 // inside every provider limit found, including X/Twitter's 100.
 const oauthStateHandleBytes = 32
 
+// oauthStateKeyPrefix namespaces the handle's entry in the state store. The
+// callback looks up a `state` the caller sends, so without its own namespace the
+// caller could name an entry of another kind.
+const oauthStateKeyPrefix = "oauth_state:"
+
 // errMalformedOAuthState means the store held something this server did not
 // write. Callers must refuse rather than guess: a lenient parse is exactly how
 // caller input became roles in the first place.

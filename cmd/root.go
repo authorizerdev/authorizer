@@ -732,11 +732,17 @@ func runRoot(c *cobra.Command, args []string) {
 		log.Fatal().Err(err).Msg("failed to create sms provider")
 	}
 
+	auditProvider := audit.New(&audit.Dependencies{
+		Log:             &log,
+		StorageProvider: storageProvider,
+	})
+
 	// Token provider
 	tokenProvider, err := token.New(&rootArgs.config, &token.Dependencies{
 		Log:                 &log,
 		MemoryStoreProvider: memoryStoreProvider,
 		StorageProvider:     storageProvider,
+		AuditProvider:       auditProvider,
 	})
 	if err != nil {
 		log.Fatal().Err(err).Msg("failed to create token provider")
@@ -757,11 +763,6 @@ func runRoot(c *cobra.Command, args []string) {
 	if strings.TrimSpace(rootArgs.config.ClientSecret) == "" {
 		log.Fatal().Msg("client secret missing in rootArgs")
 	}
-
-	auditProvider := audit.New(&audit.Dependencies{
-		Log:             &log,
-		StorageProvider: storageProvider,
-	})
 
 	// Transport-agnostic service layer that hosts public-API operations.
 	// GraphQL, gRPC, and REST surfaces all delegate to this.

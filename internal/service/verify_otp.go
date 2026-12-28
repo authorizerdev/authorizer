@@ -10,6 +10,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/authorizerdev/authorizer/internal/asyncutil"
 	"github.com/authorizerdev/authorizer/internal/audit"
 	"github.com/authorizerdev/authorizer/internal/constants"
 	"github.com/authorizerdev/authorizer/internal/cookie"
@@ -17,8 +18,8 @@ import (
 	"github.com/authorizerdev/authorizer/internal/graph/model"
 	"github.com/authorizerdev/authorizer/internal/metrics"
 	"github.com/authorizerdev/authorizer/internal/refs"
-	"github.com/authorizerdev/authorizer/internal/storage"
 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
+	"github.com/authorizerdev/authorizer/internal/utils"
 )
 
 const (
@@ -77,13 +78,18 @@ func (p *provider) VerifyOTP(ctx context.Context, meta RequestMetadata, params *
 	// Session ownership is then already proven by GetMfaSessionOwner, so the
 	// later GetMfaSession re-check is skipped for this path.
 	sessionResolved := false
+	// purpose is what the MFA session proves about the caller.
+	purpose := ""
 	if email == "" && phoneNumber == "" {
-		// No identifier supplied (OAuth-return MFA continuation): only a
-		// Verified session may resolve an account this way — every legitimate
-		// no-identifier caller (oauth_mfa_gate.go, resend_otp.go's session-only
-		// fallback) already upgrades to Verified before reaching here.
-		ownerID, purpose, oErr := p.MemoryStoreProvider.GetMfaSessionOwner(mfaSession)
-		if oErr != nil || purpose != constants.MFASessionPurposeVerified {
+		// No identifier supplied: only a Verified session (OAuth-return MFA
+		// continuation) or a factor-setup one (the settings page) may resolve
+		// an account this way — every legitimate no-identifier caller
+		// (oauth_mfa_gate.go, resend_otp.go's session-only fallback, bearer-mode
+		// *_mfa_setup) already holds one of them before reaching here.
+		var ownerID string
+		var oErr error
+		ownerID, purpose, oErr = p.MemoryStoreProvider.GetMfaSessionOwner(mfaSession)
+		if oErr != nil || (purpose != constants.MFASessionPurposeVerified && factorSetupMethod(purpose) == "") {
 			log.Debug().Err(oErr).Msg("Failed to resolve mfa session owner")
 			return nil, nil, Unauthenticated(`invalid session`)
 		}
@@ -101,11 +107,6 @@ func (p *provider) VerifyOTP(ctx context.Context, meta RequestMetadata, params *
 		user, err = p.StorageProvider.GetUserByEmail(ctx, refs.StringValue(params.Email))
 		if err != nil {
 			log.Debug().Err(err).Msg("Failed to get user by email")
-		} else if user != nil {
-			// The OTP is stored under the address the account stores, which
-			// may differ in letter case from the one typed (an account an
-			// older release stored in mixed case keeps that form).
-			email = strings.TrimSpace(refs.StringValue(user.Email))
 		}
 	} else {
 		user, err = p.StorageProvider.GetUserByPhoneNumber(ctx, refs.StringValue(params.PhoneNumber))
@@ -143,16 +144,57 @@ func (p *provider) VerifyOTP(ctx context.Context, meta RequestMetadata, params *
 	// rejected before they can touch (and so exhaust) the victim's lockout
 	// counter, closing an unauthenticated account-lockout DoS.
 	if !sessionResolved {
-		// Verified (real login/signup/OAuth MFA challenge) and Challenge
-		// (ResendOTP's identifier-supplied hand-off) are both legitimate here.
+		// Verified (real login/signup/OAuth MFA challenge), Challenge
+		// (ResendOTP's identifier-supplied hand-off) and factor-setup (a
+		// signed-in user confirming a new factor) are legitimate here.
 		// PasswordReset is deliberately excluded: a forgot-password OTP session
 		// must only ever be redeemable through ResetPassword, never through
 		// VerifyOTP for a token — see constants.MFASessionPurposePasswordReset.
-		purpose, err := p.MemoryStoreProvider.GetMfaSession(user.ID, mfaSession)
-		if err != nil || (purpose != constants.MFASessionPurposeVerified && purpose != constants.MFASessionPurposeChallenge) {
+		purpose, err = p.MemoryStoreProvider.GetMfaSession(user.ID, mfaSession)
+		if err != nil || (purpose != constants.MFASessionPurposeVerified && purpose != constants.MFASessionPurposeChallenge && factorSetupMethod(purpose) == "") {
 			log.Debug().Err(err).Msg("Failed to get mfa session")
 			return nil, nil, Unauthenticated(`invalid session`)
 		}
+	}
+
+	// A TOTP or recovery code is a second factor, so it needs a session that
+	// proves a first one. A Challenge session proves only that a code was sent
+	// to the account.
+	if refs.BoolValue(params.IsTotp) && purpose == constants.MFASessionPurposeChallenge {
+		log.Debug().Msg("TOTP submitted with a challenge session")
+		return nil, nil, Unauthenticated(`invalid session`)
+	}
+
+	// There is no TOTP provider while the server has TOTP switched off.
+	if refs.BoolValue(params.IsTotp) && p.AuthenticatorProvider == nil {
+		log.Debug().Msg("TOTP submitted while TOTP login is disabled")
+		return nil, nil, InvalidArgument(`invalid otp`)
+	}
+
+	// A locked account completes no login. A Challenge caller has proved
+	// nothing yet and is told only once the code matches (below), as login
+	// tells only a caller who knows the password.
+	if user.MFALockedAt != nil && purpose != constants.MFASessionPurposeChallenge {
+		log.Debug().Msg("User's MFA is locked, refusing verification")
+		p.auditLoginFailed(meta, user, "", auditReasonMFALocked)
+		return nil, nil, FailedPrecondition(mfaLockedErrMsg)
+	}
+
+	// Which second factors the user has decides what this code may complete.
+	// Unlike login, a failed lookup must not read as "none": that would issue
+	// the token.
+	factors, err := p.lookupMFAFactors(ctx, user)
+	if err != nil {
+		log.Debug().Err(err).Msg("Failed to look up mfa factors")
+		return nil, nil, err
+	}
+	setupMethod := factorSetupMethod(purpose)
+	if refs.BoolValue(params.IsTotp) && !factors.totp && factors.any() && setupMethod != constants.EnvKeyTOTPAuthenticator {
+		// The authenticator app was never confirmed, and the account has
+		// another factor that was. Whoever staged it knew at most the password,
+		// so it must not stand in for the confirmed one.
+		log.Debug().Msg("TOTP authenticator is not confirmed and another factor is")
+		return nil, nil, InvalidArgument(`invalid otp`)
 	}
 
 	// Load the roles request carried from login (issue #301) BEFORE spending
@@ -165,13 +207,11 @@ func (p *provider) VerifyOTP(ctx context.Context, meta RequestMetadata, params *
 		return nil, nil, err
 	}
 
+	// codeMethod is the contact an email/SMS code was sent to; "" for TOTP.
+	codeMethod := ""
+
 	// factor names what the user is verifying with, for the audit log.
-	factor := auditFactorEmailOTP
-	if refs.BoolValue(params.IsTotp) {
-		factor = auditFactorTOTP
-	} else if isMobileVerification {
-		factor = auditFactorSMSOTP
-	}
+	factor := auditFactorTOTP
 	failed := func(reason string) {
 		metrics.RecordAuthEvent(metrics.EventVerifyOTP, metrics.StatusFailure)
 		p.auditUser(meta, user, constants.AuditOTPFailedEvent, constants.AuditResourceTypeUser,
@@ -213,7 +253,8 @@ func (p *provider) VerifyOTP(ctx context.Context, meta RequestMetadata, params *
 			return nil, nil, errors.New("error while validating passcode")
 		}
 		usedRecoveryCode := false
-		if !verified {
+		// Recovery codes stand in for a confirmed app only.
+		if !verified && factors.totp {
 			log.Info().Msg("TOTP passcode invalid, checking if it is a recovery code")
 			// ValidateRecoveryCode returns (false, nil) for an invalid or
 			// already-used code; a non-nil error is a storage fault and must
@@ -271,6 +312,30 @@ func (p *provider) VerifyOTP(ctx context.Context, meta RequestMetadata, params *
 			p.logRecoveryCodeUsed(meta, user, reenrollment)
 		}
 	} else {
+		otp, err := p.pendingOTP(ctx, user)
+		if err != nil {
+			log.Debug().Err(err).Msg("Failed to get otp request")
+			return nil, nil, err
+		}
+		// The code proves the contact it was sent to, which is not always the
+		// identifier the caller named the account by: a row holds both, and an
+		// email+password login may be challenged by SMS. A row without the
+		// method (phone signup, or an older release) has only the identifier to
+		// go by.
+		if otp != nil {
+			codeMethod = crypto.OTPMethod(otp.Otp)
+		}
+		if codeMethod == "" {
+			codeMethod = constants.EnvKeyEmailOTPAuthenticator
+			if isMobileVerification {
+				codeMethod = constants.EnvKeySMSOTPAuthenticator
+			}
+		}
+		factor = auditFactorEmailOTP
+		if codeMethod == constants.EnvKeySMSOTPAuthenticator {
+			factor = auditFactorSMSOTP
+		}
+
 		// Per-user lockout for email/SMS OTP, identical in shape to the TOTP
 		// branch above: atomically reserve this attempt's slot BEFORE
 		// validating, then check whether it exceeded the budget. Increment-
@@ -293,24 +358,9 @@ func (p *provider) VerifyOTP(ctx context.Context, meta RequestMetadata, params *
 			return nil, nil, TooManyRequests(`too many failed attempts, please try again later`)
 		}
 
-		var otp *schemas.OTP
-		if isEmailVerification {
-			otp, err = p.StorageProvider.GetOTPByEmail(ctx, email)
-			if err != nil {
-				log.Debug().Err(err).Msg("Failed to get otp request for email")
-			}
-		} else {
-			otp, err = p.StorageProvider.GetOTPByPhoneNumber(ctx, phoneNumber)
-			if err != nil {
-				log.Debug().Err(err).Msg("Failed to get otp request for phone number")
-			}
-		}
 		if otp == nil {
 			log.Debug().Msg("OTP not found")
-			// err is a storage fault here, not a wrong code, unless it says so.
-			if err == nil || storage.IsNotFound(err) {
-				failed(auditReasonCodeNotFound)
-			}
+			failed(auditReasonCodeNotFound)
 			return nil, nil, NotFound(`OTP not found`)
 		}
 		// OTPs are stored as HMAC-SHA256 digests so an offline DB dump no
@@ -328,12 +378,36 @@ func (p *provider) VerifyOTP(ctx context.Context, meta RequestMetadata, params *
 			failed(auditReasonCodeExpired)
 			return nil, nil, InvalidArgument("otp expired")
 		}
+		if user.MFALockedAt != nil {
+			log.Debug().Msg("User's MFA is locked, refusing verification")
+			p.auditLoginFailed(meta, user, "", auditReasonMFALocked)
+			return nil, nil, FailedPrecondition(mfaLockedErrMsg)
+		}
 		// Successful verification clears the failed-attempt counter for this user.
 		if cErr := p.MemoryStoreProvider.DeleteCacheByPrefix(otpLockKey); cErr != nil {
 			log.Debug().Err(cErr).Msg("Failed to reset otp failed-attempt counter")
 		}
 		if err := p.StorageProvider.DeleteOTP(ctx, otp); err != nil {
 			log.Debug().Err(err).Msg("Failed to delete otp")
+		}
+
+		// The user has a verified factor and this code is not it, so the code
+		// proves the contact but completes nothing: hand the login on to the
+		// factor it still owes instead of issuing a token.
+		if codeMethod != setupMethod && p.owesAnotherFactor(user, factors, codeMethod) {
+			var verified bool
+			user, verified, err = p.markContactVerified(ctx, user, codeMethod)
+			if err != nil {
+				log.Debug().Err(err).Msg("Failed to update user")
+				return nil, nil, err
+			}
+			p.recordOTPVerified(meta, user, codeMethod, verified)
+			res, err := p.challengeOwedFactor(ctx, meta, side, user, factors, mfaSession)
+			if err != nil {
+				log.Debug().Err(err).Msg("Failed to challenge the owed factor")
+				return nil, nil, err
+			}
+			return res, side, nil
 		}
 
 		// Mark the corresponding email/SMS-OTP MFA enrollment verified, but
@@ -344,11 +418,7 @@ func (p *provider) VerifyOTP(ctx context.Context, meta RequestMetadata, params *
 		// email/phone verification) never created that row, so this is a
 		// no-op for those: routine login-time OTP must not silently
 		// "enroll" anyone as MFA.
-		method := constants.EnvKeyEmailOTPAuthenticator
-		if isMobileVerification {
-			method = constants.EnvKeySMSOTPAuthenticator
-		}
-		if authenticator, aErr := p.StorageProvider.GetAuthenticatorDetailsByUserId(ctx, user.ID, method); aErr == nil && authenticator != nil && authenticator.VerifiedAt == nil {
+		if authenticator, aErr := p.StorageProvider.GetAuthenticatorDetailsByUserId(ctx, user.ID, codeMethod); aErr == nil && authenticator != nil && authenticator.VerifiedAt == nil {
 			now := time.Now().Unix()
 			authenticator.VerifiedAt = &now
 			// Narrow write, matching totp.Validate: marking a factor verified
@@ -393,39 +463,21 @@ func (p *provider) VerifyOTP(ctx context.Context, meta RequestMetadata, params *
 	// code proves nothing about it, so it never marks one verified (an SSO
 	// account provisioned with an unverified address stays unverified).
 	contactVerified := false
-	if !refs.BoolValue(params.IsTotp) {
-		if user.EmailVerifiedAt == nil && isEmailVerification {
-			contactVerified = true
-			now := time.Now().Unix()
-			user.EmailVerifiedAt = &now
-		}
-		if user.PhoneNumberVerifiedAt == nil && isMobileVerification {
-			contactVerified = true
-			now := time.Now().Unix()
-			user.PhoneNumberVerifiedAt = &now
-		}
-	}
-	if contactVerified {
-		user, err = p.StorageProvider.UpdateUser(ctx, user)
+	if codeMethod != "" {
+		user, contactVerified, err = p.markContactVerified(ctx, user, codeMethod)
 		if err != nil {
 			log.Debug().Err(err).Msg("Failed to update user")
 			return nil, nil, err
 		}
 	}
-	// A first-time verification is the account's signup, except for an SSO
-	// login, whose signup is the JIT provisioning the gate interrupted.
-	isSignUp := contactVerified
+	// A first-time verification is the account's signup, except for a signed-in
+	// user setting up a factor, and for an SSO login, whose signup is the JIT
+	// provisioning the gate interrupted.
+	isSignUp := contactVerified && setupMethod == ""
 	if ssoLogin != nil {
 		isSignUp = ssoLogin.IsSignUp
 	}
-	metrics.RecordAuthEvent(metrics.EventVerifyOTP, metrics.StatusSuccess)
-	if contactVerified {
-		action := constants.AuditEmailVerifiedEvent
-		if !isEmailVerification {
-			action = constants.AuditPhoneVerifiedEvent
-		}
-		p.auditUser(meta, user, action, constants.AuditResourceTypeUser, nil)
-	}
+	p.recordOTPVerified(meta, user, codeMethod, contactVerified)
 
 	// Single-use: the OTP is verified, so drop the session to prevent replay of
 	// a captured cookie within its remaining TTL.
@@ -439,6 +491,118 @@ func (p *provider) VerifyOTP(ctx context.Context, meta RequestMetadata, params *
 	p.auditMFALogin(meta, user, ssoLogin, factor)
 	p.auditSSOCompletion(meta, user, ssoLogin)
 	return res, side, nil
+}
+
+// owesAnotherFactor reports whether a login by user still has to pass a second
+// factor that an email/SMS code sent by codeMethod is not. It holds exactly
+// when Login's gate would challenge a verified factor (mfaGateBlockVerify) and
+// codeMethod is not one of them.
+func (p *provider) owesAnotherFactor(user *schemas.User, factors mfaFactorSet, codeMethod string) bool {
+	if codeMethod == constants.EnvKeyEmailOTPAuthenticator && factors.emailOTP ||
+		codeMethod == constants.EnvKeySMSOTPAuthenticator && factors.smsOTP {
+		return false
+	}
+	return p.Config.EnableMFA && resolveMFAGate(
+		effectiveMFAEnabled(p.Config, user),
+		p.Config.EnforceMFA,
+		factors.any(),
+		user.HasSkippedMFASetupAt != nil,
+	) == mfaGateBlockVerify
+}
+
+// challengeOwedFactor answers a code that proved a contact but not the second
+// factor the user owes. It replaces mfaSession with a Verified one carrying the
+// same login, and asks for the factor the way Login does: a verified OTP factor
+// first (sending its code), else TOTP and/or a passkey.
+//
+// Verified is no more than a login with a password would hold: every endpoint
+// that enrols or skips a factor refuses it while the user has a verified one
+// (mfaGateBlockVerify).
+func (p *provider) challengeOwedFactor(ctx context.Context, meta RequestMetadata, side *ResponseSideEffects, user *schemas.User, factors mfaFactorSet, mfaSession string) (*model.AuthResponse, error) {
+	log := p.Log.With().Str("func", "challengeOwedFactor").Str("user_id", user.ID).Logger()
+	res := &model.AuthResponse{}
+	expiresAt := time.Now().Add(1 * time.Minute).Unix()
+	var send func() error
+	switch {
+	case factors.emailOTP:
+		otpData, err := p.generateAndStoreOTP(ctx, user, constants.EnvKeyEmailOTPAuthenticator, expiresAt)
+		if err != nil {
+			return nil, err
+		}
+		send = func() error {
+			return p.EmailProvider.SendEmail([]string{refs.StringValue(user.Email)}, constants.VerificationTypeOTP, map[string]any{
+				"user":         user.ToMap(),
+				"organization": utils.GetOrganization(p.Config),
+				"otp":          otpData.Otp,
+			})
+		}
+		res.Message = "Please check email inbox for the OTP"
+		res.ShouldShowEmailOtpScreen = refs.NewBoolRef(true)
+	case factors.smsOTP:
+		otpData, err := p.generateAndStoreOTP(ctx, user, constants.EnvKeySMSOTPAuthenticator, expiresAt)
+		if err != nil {
+			return nil, err
+		}
+		send = func() error {
+			return p.SMSProvider.SendSMS(refs.StringValue(user.PhoneNumber), "Your verification code is: "+otpData.Otp)
+		}
+		res.Message = "Please check text message for the OTP"
+		res.ShouldShowMobileOtpScreen = refs.NewBoolRef(true)
+	default:
+		expiresAt = time.Now().Add(3 * time.Minute).Unix()
+		res.Message = `Proceed to mfa verification`
+		if factors.totp && p.Config.EnableTOTPLogin {
+			res.ShouldShowTotpScreen = refs.NewBoolRef(true)
+		}
+	}
+	if factors.webauthn {
+		res.ShouldOfferWebauthnMfaVerify = refs.NewBoolRef(true)
+	}
+	if err := p.rearmMFASession(meta, side, mfaSession, user.ID, constants.MFASessionPurposeVerified, expiresAt); err != nil {
+		return nil, err
+	}
+	// The code is spent, so the session it was redeemed on is too.
+	_ = p.MemoryStoreProvider.DeleteMfaSession(user.ID, mfaSession)
+	p.dropMFARoles(mfaSession)
+	_ = p.consumeMFAScope(mfaSession)
+	if send != nil {
+		asyncutil.Go(p.Log, func() {
+			if err := send(); err != nil {
+				log.Debug().Err(err).Msg("Failed to send otp")
+			}
+		})
+	}
+	return res, nil
+}
+
+// markContactVerified records that the code sent by codeMethod proved the
+// user's email address or phone number. verified is false when it already was.
+func (p *provider) markContactVerified(ctx context.Context, user *schemas.User, codeMethod string) (updated *schemas.User, verified bool, err error) {
+	now := time.Now().Unix()
+	switch {
+	case codeMethod == constants.EnvKeyEmailOTPAuthenticator && user.EmailVerifiedAt == nil:
+		user.EmailVerifiedAt = &now
+	case codeMethod == constants.EnvKeySMSOTPAuthenticator && user.PhoneNumberVerifiedAt == nil:
+		user.PhoneNumberVerifiedAt = &now
+	default:
+		return user, false, nil
+	}
+	updated, err = p.StorageProvider.UpdateUser(ctx, user)
+	return updated, err == nil, err
+}
+
+// recordOTPVerified records a verified code in the metrics, and in the audit
+// log when it proved a contact that was not verified before.
+func (p *provider) recordOTPVerified(meta RequestMetadata, user *schemas.User, codeMethod string, contactVerified bool) {
+	metrics.RecordAuthEvent(metrics.EventVerifyOTP, metrics.StatusSuccess)
+	if !contactVerified {
+		return
+	}
+	action := constants.AuditPhoneVerifiedEvent
+	if codeMethod == constants.EnvKeyEmailOTPAuthenticator {
+		action = constants.AuditEmailVerifiedEvent
+	}
+	p.auditUser(meta, user, action, constants.AuditResourceTypeUser, nil)
 }
 
 // hasUnusedRecoveryCode reports whether the user's live TOTP authenticator

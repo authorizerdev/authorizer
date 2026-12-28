@@ -27,6 +27,24 @@ import (
 
 const delimiter = "@@"
 
+// escaper escapes only what the format needs: '@', so that a value cannot
+// contain the delimiter, and '%', so that the escaping is reversible. Every
+// other value is stored unchanged, which keeps ordinary nonces and challenges
+// readable by replicas of an older build during a rolling deploy.
+var escaper = strings.NewReplacer("%", "%25", "@", "%40")
+
+func escape(s string) string { return escaper.Replace(s) }
+
+// unescape reverses escape. PathUnescape, not QueryUnescape, which would turn
+// a '+' into a space. A value that does not unescape was written raw by an
+// older build and is returned as it is.
+func unescape(s string) string {
+	if u, err := url.PathUnescape(s); err == nil {
+		return u
+	}
+	return s
+}
+
 // Code is the state persisted under an authorization code and consumed by the
 // token endpoint.
 type Code struct {
@@ -47,13 +65,13 @@ type Code struct {
 	ClientID string
 }
 
-// EncodeCode serialises the code state. Every free-text field is escaped so a
-// value containing the delimiter cannot shift the fields after it.
+// EncodeCode serialises the code state. Every field is escaped so a value
+// containing the delimiter cannot shift the fields after it.
 func EncodeCode(c Code) string {
 	return strings.Join([]string{
-		c.Challenge,
-		c.Session,
-		c.Nonce,
+		escape(c.Challenge),
+		escape(c.Session),
+		escape(c.Nonce),
 		url.QueryEscape(c.RedirectURI),
 		url.QueryEscape(c.Resource),
 		url.QueryEscape(c.ClientID),
@@ -66,13 +84,13 @@ func DecodeCode(raw string) Code {
 	parts := strings.Split(raw, delimiter)
 	c := Code{}
 	if len(parts) > 0 {
-		c.Challenge = parts[0]
+		c.Challenge = unescape(parts[0])
 	}
 	if len(parts) > 1 {
-		c.Session = parts[1]
+		c.Session = unescape(parts[1])
 	}
 	if len(parts) > 2 {
-		c.Nonce = parts[2]
+		c.Nonce = unescape(parts[2])
 	}
 	if len(parts) > 3 {
 		c.RedirectURI, _ = url.QueryUnescape(parts[3])
@@ -84,6 +102,25 @@ func DecodeCode(raw string) Code {
 		c.ClientID, _ = url.QueryUnescape(parts[5])
 	}
 	return c
+}
+
+// AuthorizeStateKey returns the state-store key of the entry /authorize writes
+// for the caller's `state` parameter. Every writer, reader and remover of that
+// entry must go through it.
+//
+// The store is shared with entries only this server may write (consent grants,
+// pending SSO flows, authorization codes), so `state` must never be a key by
+// itself: a caller would then name any of them. It is hashed so that the key has
+// a fixed length, whatever the length of `state` (state_key is a varchar(255)).
+func AuthorizeStateKey(state string) string {
+	return "authorize_state:" + crypto.HashSessionValue(state)
+}
+
+// IsCode reports whether a caller-supplied `code` can be an authorization code.
+// Codes are the only entries of the state store without a "<kind>:" prefix, so a
+// value with a ':' names an entry of another kind and must not be looked up.
+func IsCode(code string) bool {
+	return code != "" && !strings.Contains(code, ":")
 }
 
 // Authorize is the state persisted under the `state` parameter while an
@@ -105,12 +142,13 @@ type Authorize struct {
 	BrowserBinding string
 }
 
-// EncodeAuthorize serialises the authorize-detour state.
+// EncodeAuthorize serialises the authorize-detour state of a request that has a
+// code. Every field is escaped, as in EncodeCode.
 func EncodeAuthorize(a Authorize) string {
 	return strings.Join([]string{
-		a.Code,
-		a.Challenge,
-		a.Nonce,
+		escape(a.Code),
+		escape(a.Challenge),
+		escape(a.Nonce),
 		url.QueryEscape(a.RedirectURI),
 		url.QueryEscape(a.Resource),
 		url.QueryEscape(a.ClientID),
@@ -118,21 +156,29 @@ func EncodeAuthorize(a Authorize) string {
 	}, delimiter)
 }
 
+// EncodeNonce serialises the authorize-detour state of a request without a code
+// flow: the nonce alone. It is escaped so that a nonce containing the delimiter
+// is not read back as a whole Authorize blob whose code, client and browser
+// binding the caller chose.
+func EncodeNonce(nonce string) string {
+	return escape(nonce)
+}
+
 // DecodeAuthorize parses the authorize-detour state.
 //
-// A blob with no delimiter at all is the legacy "nonce only" form written when
-// the request had no code flow; callers detect that via HasCode.
+// A blob with no delimiter at all is the "nonce only" form (EncodeNonce)
+// written when the request had no code flow; callers detect that via HasCode.
 func DecodeAuthorize(raw string) Authorize {
 	parts := strings.Split(raw, delimiter)
 	a := Authorize{}
 	if len(parts) < 2 {
-		a.Nonce = raw
+		a.Nonce = unescape(raw)
 		return a
 	}
-	a.Code = parts[0]
-	a.Challenge = parts[1]
+	a.Code = unescape(parts[0])
+	a.Challenge = unescape(parts[1])
 	if len(parts) > 2 {
-		a.Nonce = parts[2]
+		a.Nonce = unescape(parts[2])
 	}
 	if len(parts) > 3 {
 		a.RedirectURI, _ = url.QueryUnescape(parts[3])

@@ -1,6 +1,7 @@
 package http_handlers
 
 import (
+	"encoding/json"
 	"net/http"
 	"strings"
 
@@ -179,12 +180,14 @@ func (h *httpProvider) RevokeRefreshTokenHandler() gin.HandlerFunc {
 			return
 		}
 		metrics.RecordAuthEvent(metrics.EventTokenRevoke, metrics.StatusSuccess)
+		metadata, _ := json.Marshal(map[string]string{"client_id": resolvedClient.ClientID})
 		h.AuditProvider.LogEvent(audit.Event{
 			Action:       constants.AuditTokenRevokedEvent,
 			ActorID:      userID,
 			ActorType:    constants.AuditActorTypeUser,
 			ResourceType: constants.AuditResourceTypeToken,
 			ResourceID:   userID,
+			Metadata:     string(metadata),
 			IPAddress:    utils.GetIP(gc.Request),
 			UserAgent:    utils.GetUserAgent(gc.Request),
 		})

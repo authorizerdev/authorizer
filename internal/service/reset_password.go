@@ -19,6 +19,10 @@ import (
 	"github.com/authorizerdev/authorizer/internal/validators"
 )
 
+// resetOTPAttemptsCachePrefix namespaces the failed-code counter of one password
+// reset session. The threshold and window are VerifyOTP's.
+const resetOTPAttemptsCachePrefix = "reset_otp_failed_attempts:"
+
 // ResetPassword resets a user's password using either an email verification
 // token or a mobile OTP. Transport-agnostic port of
 // graphqlProvider.ResetPassword.
@@ -120,9 +124,36 @@ func (p *provider) ResetPassword(ctx context.Context, meta RequestMetadata, para
 			log.Debug().Err(err).Msg("Failed to get mfa session")
 			return nil, nil, Unauthenticated(`invalid session`)
 		}
-		otpRequest, err = p.StorageProvider.GetOTPByPhoneNumber(ctx, phoneNumber)
+		failed := func(reason string) {
+			metrics.RecordAuthEvent(metrics.EventResetPwd, metrics.StatusFailure)
+			p.auditUser(meta, user, constants.AuditOTPFailedEvent, constants.AuditResourceTypeUser,
+				map[string]string{"factor": auditFactorSMSOTP, "reason": reason, "purpose": "password_reset"})
+		}
+		// Reserve this attempt before checking the code (increment-then-check;
+		// see VerifyOTP for why). Keyed by the session, not by the user as in
+		// VerifyOTP: ForgotPassword hands out these sessions without any
+		// credential, so a per-user lockout would let anyone who knows a phone
+		// number stop its owner from resetting the password. Guessing stays
+		// bounded because every new session also replaces the code.
+		lockKey := resetOTPAttemptsCachePrefix + mfaSession
+		attempts, incErr := p.MemoryStoreProvider.IncrementCache(lockKey, totpLockoutWindowSeconds)
+		if incErr != nil {
+			// Fail open on a store fault, like VerifyOTP.
+			log.Debug().Err(incErr).Msg("Failed to increment reset otp failed-attempt counter")
+		} else if attempts > totpMaxFailedAttempts {
+			metrics.RecordSecurityEvent("otp_verification_locked", "reset_password")
+			log.Warn().Str("user_id", user.ID).Int64("attempts", attempts).Str("ip", meta.IPAddress).Msg("Password reset code locked: too many failed attempts")
+			p.auditLockout(meta, user, constants.AuditOTPLockedEvent, auditFactorSMSOTP, attempts, totpMaxFailedAttempts)
+			return nil, nil, TooManyRequests(`too many failed attempts, please try again later`)
+		}
+		otpRequest, err = p.pendingOTP(ctx, user)
 		if err != nil {
-			log.Debug().Err(err).Msg("Failed to get otp request by phone number")
+			log.Debug().Err(err).Msg("Failed to get otp request")
+			return nil, nil, err
+		}
+		if otpRequest == nil {
+			log.Debug().Msg("No pending otp request for user")
+			failed(auditReasonCodeNotFound)
 			return nil, nil, InvalidArgument(`invalid otp`)
 		}
 		// OTPs are stored as HMAC-SHA256 digests; we deliberately do NOT
@@ -130,11 +161,24 @@ func (p *provider) ResetPassword(ctx context.Context, meta RequestMetadata, para
 		// replayed as a credential by anyone with DB read access.
 		if !crypto.VerifyOTPHash(otp, otpRequest.Otp, p.Config.EncryptionKey) {
 			log.Debug().Msg("Failed to verify otp request: Incorrect value")
+			failed(auditReasonInvalidCode)
+			return nil, nil, InvalidArgument(`invalid otp`)
+		}
+		// The reset proves the phone number, so only a code texted to it will
+		// do. "" is a row from a release that did not record the method.
+		if method := crypto.OTPMethod(otpRequest.Otp); method != "" && method != constants.EnvKeySMSOTPAuthenticator {
+			log.Debug().Msg("Pending otp was not sent by SMS")
+			failed(auditReasonInvalidCode)
 			return nil, nil, InvalidArgument(`invalid otp`)
 		}
 		if otpRequest.ExpiresAt < time.Now().Unix() {
 			log.Debug().Msg("OTP has expired")
+			failed(auditReasonCodeExpired)
 			return nil, nil, InvalidArgument("otp expired")
+		}
+		// The code is right: a password rejected below must not use up attempts.
+		if cErr := p.MemoryStoreProvider.DeleteCacheByPrefix(lockKey); cErr != nil {
+			log.Debug().Err(cErr).Msg("Failed to reset reset-otp failed-attempt counter")
 		}
 	}
 	if params.Password != params.ConfirmPassword {
@@ -146,11 +190,36 @@ func (p *provider) ResetPassword(ctx context.Context, meta RequestMetadata, para
 		return nil, nil, InvalidArgument(err.Error())
 	}
 	log = log.With().Str("email", email).Str("phone_number", phoneNumber).Logger()
+	// This reset is the first proof of the mailbox: replacing the password is
+	// not enough, since whoever registered the address may also have left a
+	// phone number that resets it again, a passkey or a session. Only where
+	// addresses are verified at all: with email verification off an unverified
+	// one is no sign of a stranger, and the owner would lose real credentials.
+	if isTokenVerification && user.EmailVerifiedAt == nil && p.Config.EnableEmailVerification {
+		user, err = p.dropUnvouchedCredentials(ctx, meta, user, verificationRequest)
+		if err != nil {
+			log.Debug().Err(err).Msg("Failed to drop unvouched credentials")
+			return nil, nil, err
+		}
+	}
+	// The mirror case: the texted code proves the phone number, and whoever
+	// signed up with it may have left their own email address on the account.
+	unconfirmedEmail := ""
+	if isOtpVerification {
+		unconfirmedEmail, err = p.unconfirmedEmail(ctx, user)
+		if err != nil {
+			log.Debug().Err(err).Msg("Failed to look up the email factor")
+			return nil, nil, err
+		}
+		if unconfirmedEmail != "" {
+			user.Email = nil
+		}
+	}
 	password, _ := crypto.EncryptPassword(params.Password)
 	user.Password = &password
 	signupMethod := user.SignupMethods
 	if !strings.Contains(signupMethod, constants.AuthRecipeMethodBasicAuth) && isTokenVerification {
-		signupMethod = signupMethod + "," + constants.AuthRecipeMethodBasicAuth
+		signupMethod = strings.TrimPrefix(signupMethod+","+constants.AuthRecipeMethodBasicAuth, ",")
 	}
 	// Completing a token reset proves control of the mailbox: the token was
 	// emailed to this address, is single-use, and is nonce-bound. So it verifies
@@ -184,10 +253,13 @@ func (p *provider) ResetPassword(ctx context.Context, meta RequestMetadata, para
 		log.Debug().Err(err).Msg("Failed to update user")
 		return nil, nil, err
 	}
+	if unconfirmedEmail != "" {
+		p.auditUnvouchedRemoval(meta, user.ID, unconfirmedEmail, []string{"email"})
+	}
 	if isTokenVerification {
 		// The emailed token proved control of the mailbox: an org IdP that
 		// does not own the address loses its way into the account.
-		p.pruneUnvouchedFederatedIdentities(ctx, meta, user)
+		_ = p.pruneUnvouchedFederatedIdentities(ctx, meta, user)
 		// delete from verification table
 		err = p.StorageProvider.DeleteVerificationRequest(ctx, verificationRequest)
 		if err != nil {

@@ -240,6 +240,20 @@ func withTokenStorage(t *testing.T, wrap func(storage.Provider) storage.Provider
 	return setup()
 }
 
+// testServiceDeps, when set, may replace any dependency handed to the service
+// layer, so a test can make one of its calls fail or act in the middle of one
+// while its own ts.* providers stay untouched. Set it only through
+// withServiceDeps.
+var testServiceDeps func(*service.Dependencies)
+
+// withServiceDeps runs setup with the service layer's dependencies edited.
+func withServiceDeps(t *testing.T, edit func(*service.Dependencies), setup func() *testSetup) *testSetup {
+	t.Helper()
+	testServiceDeps = edit
+	defer func() { testServiceDeps = nil }()
+	return setup()
+}
+
 // getTestConfig returns config for integration tests using SQLite.
 // Integration tests validate business logic, not storage compatibility.
 func getTestConfig() *config.Config {
@@ -383,6 +397,12 @@ func initTestSetup(t *testing.T, cfg *config.Config) *testSetup {
 	})
 	require.NoError(t, err)
 
+	// Initialize audit provider
+	auditProvider := audit.New(&audit.Dependencies{
+		Log:             &logger,
+		StorageProvider: storageProvider,
+	})
+
 	tokenStorage := storage.Provider(storageProvider)
 	if testTokenStorage != nil {
 		tokenStorage = testTokenStorage(storageProvider)
@@ -391,6 +411,7 @@ func initTestSetup(t *testing.T, cfg *config.Config) *testSetup {
 		Log:                 &logger,
 		MemoryStoreProvider: memoryStoreProvider,
 		StorageProvider:     tokenStorage,
+		AuditProvider:       auditProvider,
 	})
 	require.NoError(t, err)
 
@@ -404,17 +425,11 @@ func initTestSetup(t *testing.T, cfg *config.Config) *testSetup {
 	})
 	require.NoError(t, err)
 
-	// Initialize audit provider
-	auditProvider := audit.New(&audit.Dependencies{
-		Log:             &logger,
-		StorageProvider: storageProvider,
-	})
-
 	// Programmable DNS stub for domain-verification tests — never hits real DNS.
 	dnsResolver := newMockDNSResolver()
 
 	// Transport-agnostic service layer for migrated public ops.
-	serviceProvider, err := service.New(cfg, &service.Dependencies{
+	serviceDeps := &service.Dependencies{
 		Log:                   &logger,
 		AuditProvider:         auditProvider,
 		AuthenticatorProvider: authProvider,
@@ -426,7 +441,11 @@ func initTestSetup(t *testing.T, cfg *config.Config) *testSetup {
 		TokenProvider:         tokenProvider,
 		WebAuthnProvider:      webAuthnProvider,
 		DNSResolver:           dnsResolver,
-	})
+	}
+	if testServiceDeps != nil {
+		testServiceDeps(serviceDeps)
+	}
+	serviceProvider, err := service.New(cfg, serviceDeps)
 	require.NoError(t, err)
 
 	// Create dependencies struct

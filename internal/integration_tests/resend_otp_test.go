@@ -95,9 +95,11 @@ func TestResendOTP(t *testing.T) {
 		smsCfg.SMTPLocalName = "Test"
 		smsCfg.SMTPSkipTLSVerification = true
 		smsTs := initTestSetup(t, smsCfg)
-		_, smsCtx := createContext(smsTs)
+		smsReq, smsCtx := createContext(smsTs)
+		u := newOTPPolicyUser(t, smsTs, smsCtx, nil)
+		armMFASessionFor(t, smsTs, smsReq, u.ID, constants.MFASessionPurposeChallenge)
 		resendReq := &model.ResendOTPRequest{
-			PhoneNumber: refs.NewStringRef("+11234567890"),
+			PhoneNumber: &u.phone,
 		}
 		resendRes, err := smsTs.GraphQLProvider.ResendOTP(smsCtx, resendReq)
 		assert.Error(t, err)
@@ -117,7 +119,7 @@ func TestResendOTP(t *testing.T) {
 		emailCfg.SMTPLocalName = "Test"
 		emailCfg.SMTPSkipTLSVerification = true
 		emailTs := initTestSetup(t, emailCfg)
-		_, emailCtx := createContext(emailTs)
+		emailReq, emailCtx := createContext(emailTs)
 		// Sign up with a clean email
 		cleanEmail := fmt.Sprintf("resendtest%d@authorizer.dev", time.Now().UnixNano())
 		password := "Password@123"
@@ -135,6 +137,9 @@ func TestResendOTP(t *testing.T) {
 			ExpiresAt: time.Now().Add(5 * time.Minute).Unix(),
 		})
 		require.NoError(t, err)
+		emailUser, err := emailTs.StorageProvider.GetUserByEmail(emailCtx, cleanEmail)
+		require.NoError(t, err)
+		armMFASessionFor(t, emailTs, emailReq, emailUser.ID, constants.MFASessionPurposeChallenge)
 		// Resend with unsanitized email (spaces + mixed case)
 		unsanitizedEmail := "  " + strings.ToUpper(cleanEmail) + "  "
 		resendReq := &model.ResendOTPRequest{
@@ -145,16 +150,18 @@ func TestResendOTP(t *testing.T) {
 		assert.NotNil(t, resendRes)
 		assert.Equal(t, "OTP has been sent. Please check your inbox", resendRes.Message)
 	})
-	t.Run("should return success even if phone number does not exist (enumeration prevention)", func(t *testing.T) {
+	t.Run("should answer alike whether or not the phone number exists (enumeration prevention)", func(t *testing.T) {
 		resendReq := &model.ResendOTPRequest{
 			PhoneNumber: refs.NewStringRef("2131231212"),
 		}
-		resendRes, err := ts.GraphQLProvider.ResendOTP(ctx, resendReq)
-		assert.NoError(t, err)
-		assert.NotNil(t, resendRes)
-		assert.Equal(t, "If an account exists, an OTP has been sent", resendRes.Message)
+		_, unknownErr := ts.GraphQLProvider.ResendOTP(ctx, resendReq)
+		require.Error(t, unknownErr)
+		_, knownErr := ts.GraphQLProvider.ResendOTP(ctx, &model.ResendOTPRequest{PhoneNumber: &mobile})
+		require.Error(t, knownErr)
+		assert.Equal(t, unknownErr, knownErr)
 	})
 	t.Run("should send resend request{mobile}", func(t *testing.T) {
+		req.Header.Set("Cookie", mfaSessionCookieHeader(latestMfaSessionCookie(ts))) // from the sign-up
 		resendReq := &model.ResendOTPRequest{
 			PhoneNumber: refs.NewStringRef(mobile),
 		}

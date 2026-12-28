@@ -5,7 +5,9 @@ All notable changes to Authorizer will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.5.4] - 2026-12-28
+
+A security release. It fixes ways around the second factor, account recovery and the binding of OAuth codes and tokens to their client, and adds audit logging for agents, clients and attacks on accounts. **Upgrade every deployment running 2.5.3 or earlier**, and read the upgrade notes below before you deploy.
 
 > **Audit logs older than one year are deleted from the first start after upgrading.** To keep them longer, set `--audit-log-retention-period` **before** you upgrade, or set it to `0` to keep them forever. Deleted entries can only come back from a backup. See the upgrade notes below.
 
@@ -24,10 +26,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `token.refresh_reuse_detected` when a rotated refresh token is replayed and its session is revoked, with the `client_id` and `family_id`.
   - `user.mfa_setup_skipped` when a user declines the optional MFA setup.
   - `user.login_failed` now says why in its metadata (`bad_password`, `account_revoked` or `mfa_locked`) and also covers logins refused because the account is revoked or its MFA is locked.
+- **Token and client activity is in the audit log.** New events:
+  - `oauth.client_registered` when a client registers itself, with its name and redirect URIs. Its actor type is the new `anonymous`.
+  - `oauth.consent_granted` and `oauth.consent_denied` for a user's decision about a self-registered client, with the scopes and redirect URI.
+  - `agent.token_rejected` when a genuine delegated token is refused because its session ended, its user is inactive or it was issued for another resource. Once per token and reason.
+  - `sso.callback_failed` when an organisation's OIDC SSO login fails, as `saml.acs_failed` already did for SAML.
+  - `token.revoked` is now also written, and counted in the metrics, when a token is revoked through the GraphQL, gRPC or REST API.
+- **Requests can be traced through the logs.** HTTP and gRPC log lines carry a `request_id`, which is returned in the `X-Request-Id` response header. An ID sent by a proxy or client is kept. gRPC log lines also name the caller (`user_id`, `agent_id` or `super_admin`).
 - New metric `authorizer_audit_write_failures_total`. An audit entry that cannot be stored is now logged as an error instead of at debug level.
 
 ### Fixed
 
+- **A login waiting for an SMS code can ask for a new one** when it was started with an email address, also on a server without an email service.
+- **Confirming an SMS or email factor in the account settings no longer sends a `user.signup` webhook.**
+- `user.otp_failed` and `user.otp_locked` name the factor the code was sent to, not the identifier used to sign in.
 - **Invite CSV files with blank lines or a final newline import correctly** ([#1003](https://github.com/authorizerdev/authorizer/pull/1003)). The dashboard counted each blank as an invite, so 100 addresses could exceed the batch limit.
 - **Deleting a user's sessions on DynamoDB no longer scans the whole session token table** ([#1002](https://github.com/authorizerdev/authorizer/pull/1002)). It uses a new index, which the server adds to existing tables at startup.
 
@@ -35,12 +47,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **A TOTP recovery code now starts a new authenticator setup** ([#999](https://github.com/authorizerdev/authorizer/pull/999)). After a recovery code is accepted, `verify_otp` returns `should_show_totp_screen` with a new secret, QR code and recovery codes instead of tokens, and the login completes once a code from the new authenticator is confirmed. The user's last unused recovery code still logs them in directly. Each recovery code used is recorded as `user.mfa_recovery_code_used`.
 - **Audit metadata of agent actions is JSON.** The `user.profile_updated`, `user.deactivated` and `user.logout` entries written for an agent used to hold `delegated_user_id=... delegated_user_email=...` as text. They now have the JSON keys `on_behalf_of`, `on_behalf_of_email` and `token_id`. Update log queries that match the old text; existing entries are not rewritten.
+- **Metadata of `token.issued` and `token.refreshed` is JSON.** It used to be the bare grant type. It now has the keys `grant_type`, `client_id` and `scope`. Update any log query that matches the old text.
 - **`user.email_verified` and `user.phone_verified` are written only when an address is verified.** Every login completed with an MFA code or a magic link used to write one, and no login event. Those logins now write `user.login_success`. Update reports that counted verifications as logins.
+
+### Security
+
+Upgrade every deployment. The advisories are listed on the [security page](https://github.com/authorizerdev/authorizer/security/advisories).
+
+- **`verify_otp` completes only the second factor a login still owes.** A code that was merely sent to an account no longer stands in for its password, authenticator app or passkey, an unconfirmed authenticator app no longer replaces a confirmed factor, and an account with locked MFA completes no login.
+- **No verification code is sent before the password is checked.** `login` on an account with an unverified email address or phone number used to send one for any password, and the code then signed in and verified the contact while the password somebody else had chosen stayed valid. Wrong passwords there now count towards the login lockout too.
+- **`resend_otp` needs the login, sign-up or factor setup that is waiting for the code.** Naming an account used to be enough to get a code that signed in without its password.
+- **A one-time code is accepted only for the account and the contact it was sent to.** A code issued to a phone number's previous holder cannot reset the password of its next one, and a mailed code cannot complete a reset by phone.
+- **Password and email changes end sign-ins that are waiting for a second factor**, not only finished sessions.
+- **Proving a never-verified email address removes what was set up before.** The first magic link or emailed password reset on such an account drops its earlier password, phone number, factors, passkeys and sessions, so whoever registered the address first keeps no way in. In the same way, a password reset by SMS removes an email address that was never confirmed.
+- **Authorization codes stay bound to their client.** The nonce, code challenge and `state` of an `/authorize` request can no longer alter other stored values or stand in for a consent.
+- **`resource` is honoured by every `/authorize` response type** (RFC 8707). `token`, `id_token token` and the hybrid types used to ignore it for the access token, and `code id_token` and `code id_token token` for the code.
+- **Refreshing a token gives applications no browser session.** Only the server's own client gets the session cookie, and not for a token bound to a `resource`.
+- **A self-registered client gets no authorization code without the consent page.** Signing in with a magic link or a social provider during its request used to skip it.
+- **A social login delivers an authorization code only to the `redirect_uri` of the `/authorize` request.**
+- **Self-registered clients may use only `response_type=code`** and must send a `redirect_uri`. `state` is escaped in every redirect to the client.
+- **Changing a user's email, phone number or roles with `_update_user` ends their sessions before it answers.** It used to happen in the background, before the change was saved.
+- **A failed lookup of a user's second factors refuses the login** instead of treating the user as having none.
+- `webauthn_login_options` needs the password step before it lists an account's passkeys, and `is_totp` on a server with TOTP disabled is refused instead of crashing the request.
+- **SMS password reset codes can no longer be guessed without limit.** After five wrong codes, `reset_password` refuses the reset session and the user has to request a new code. Codes for login already had such a limit. Wrong codes and lockouts are recorded as `user.otp_failed` and `user.otp_locked`.
+- **The organisation SSO callback no longer puts text from the URL into a metric label.** In 2.5.3, an anonymous caller could add a new `sso_state_not_bound` series to memory with every made-up organisation name. The label is now the constant `oidc`; the organisation is in the `sso.callback_failed` audit entry.
 
 ### Upgrade notes
 
+- **`verify_otp` can answer without an access token** and ask for another factor (`should_show_totp_screen`, `should_offer_webauthn_mfa_verify`, `should_show_email_otp_screen` or `should_show_mobile_otp_screen`), as `login` does. Handle it in custom login pages. Someone who lost their second factor can no longer sign in with a mailed code; use a recovery code or an admin MFA reset. The hosted login page does, and so does `@authorizerdev/authorizer-react` 2.2.3; upgrade your own apps to it before the server.
+- **Implicit and hybrid clients that send `resource`** get an access token for that resource, which `/userinfo` and Authorizer's own API refuse. Hybrid clients must repeat `resource` at `/oauth/token`.
+- **Clients other than the server's own** no longer get a session cookie from `grant_type=refresh_token`, nor does the server's own client for a token bound to a `resource`.
+- **`resend_otp` answers `401` without the MFA session cookie** set by `login`, `signup` or the factor setup. Send the cookie, and ask the user to sign in again once it has expired. It now lives five minutes instead of one; the code still expires after one.
+- **`login` with a wrong password on an unverified account** answers `invalid credentials` instead of asking for a code. Users who forgot the password use the password reset.
+- **Self-registered clients whose users sign in by magic link** get no code from the link. The user is signed in, and starting the authorization again shows the consent page.
+- **Custom login pages that start a social login** during an `/authorize` request must pass its `redirect_uri` unchanged.
+- **`state` is percent-encoded in redirects.** Decode the query or fragment before comparing it.
+- **A password reset by SMS removes the account's email address if it was never confirmed.** The user adds it again in their profile. An address with a confirmed email code factor stays, and so does every address on a server without email verification, which marks them all as confirmed at sign-up.
+- **Users with a password who first verify their address by magic link** must set the password and phone number again. This includes a changed address that was not confirmed with its own link.
+- Changing an email address or phone number cancels the account's pending one-time code.
+- **Logins and one-time codes in progress during the upgrade may have to be restarted.** Replicas on the old version stay vulnerable until they are replaced.
 - **Audit log retention:** decide on a period before you upgrade. The default deletes entries older than one year at the first start. Some rules ask for longer, and a period under 12 months does not meet PCI DSS unless you archive the logs elsewhere.
-- **Custom login UIs:** handle the TOTP setup screen after a recovery code. A UI that expects tokens there will not complete the login. The hosted login page and `@authorizerdev/authorizer-react` 2.2.2 already handle it.
+- **Custom login UIs:** handle the TOTP setup screen after a recovery code. A UI that expects tokens there will not complete the login. The hosted login page and `@authorizerdev/authorizer-react` 2.2.2 or later already handle it.
+- **PostgreSQL 14 is no longer supported** by the updated database driver (pgx 5.14.0). Upgrade the database to 15 or later. With `sslmode=verify-ca` and no root certificate configured, the driver now also checks the host name.
 - **DynamoDB:** grant the server `dynamodb:UpdateTable`, or add the `user_key` index on the session token table yourself. Without it sessions are still deleted correctly, but with the full scan, and startup logs a warning.
 
 ## [2.5.3] - 2026-12-17

@@ -27,6 +27,7 @@ export default defineConfig({
         /forgot-password-resume\.spec\.ts/,
         /login-flash\.spec\.ts/,
         /dashboard-users\.spec\.ts/,
+        /contact-proof-login\.spec\.ts/,
         // Drives authorizer-replica-a/-b directly by absolute URL rather than
         // this project's baseURL; see the `replica` project below.
         /replica-shared-state\.spec\.ts/,
@@ -114,6 +115,16 @@ export default defineConfig({
       use: {
         ...devices['Desktop Chrome'],
         baseURL: process.env.AUTHORIZER_EMAIL_VERIFY_BASE_URL || 'http://localhost:8086',
+      },
+    },
+    {
+      // Runs against authorizer-contact-verify (docker-compose.yml), the only
+      // instance verifying both contacts with MFA on; see that service's comment.
+      name: 'contact-verify',
+      testMatch: /contact-proof-login\.spec\.ts/,
+      use: {
+        ...devices['Desktop Chrome'],
+        baseURL: process.env.AUTHORIZER_CONTACT_VERIFY_BASE_URL || 'http://localhost:8087',
       },
     },
     {

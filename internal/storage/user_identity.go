@@ -556,6 +556,7 @@ func (g *identityGuard) UpdateUser(ctx context.Context, user *schemas.User) (*sc
 		g.releaseAll(ctx, claimed, user.ID)
 		return updated, g.writeError(ctx, err, added, user.ID)
 	}
+	g.dropPendingOTPs(ctx, cur, user)
 	g.releaseAll(ctx, removed, user.ID)
 	return updated, nil
 }
@@ -636,6 +637,7 @@ func (g *identityGuard) UpdateUsers(ctx context.Context, data map[string]interfa
 		g.releaseAll(ctx, claimed, cur.ID)
 		return g.writeError(ctx, err, added, cur.ID)
 	}
+	g.dropPendingOTPs(ctx, cur, &want)
 	g.releaseAll(ctx, removed, cur.ID)
 	return nil
 }
@@ -747,6 +749,54 @@ func (g *identityGuard) GetVerificationRequestByEmail(ctx context.Context, email
 	})
 }
 
+// maxStaleOTPs bounds how many OTP rows dropOTPs removes in one call. Rows
+// accumulate on a number only when several accounts held it one after the other.
+const maxStaleOTPs = 100
+
+// dropOTPs deletes the rows next returns, one at a time, until it finds none or
+// one that stale rejects. Best effort: a row that survives is not accepted as
+// another account's code (service.pendingOTP compares both identifiers), so a
+// failure is logged and must not fail the caller's write.
+func (g *identityGuard) dropOTPs(ctx context.Context, next func() (*schemas.OTP, error), stale func(*schemas.OTP) bool) {
+	for i := 0; i < maxStaleOTPs; i++ {
+		otp, err := next()
+		if err != nil {
+			if !IsNotFound(err) {
+				g.log.Warn().Err(err).Msg("identity guard: failed to look up stale OTPs")
+			}
+			return
+		}
+		if !stale(otp) {
+			return
+		}
+		if err := g.Provider.DeleteOTP(ctx, otp); err != nil {
+			g.log.Warn().Err(err).Msg("identity guard: failed to delete a stale OTP")
+			return
+		}
+	}
+}
+
+// dropPendingOTPs deletes the OTPs issued to an account before its email or
+// phone number changed, so that no code outlives the change and waits for the
+// next holder of either. It does nothing when neither changed. Call it while
+// the account still holds its claims on the old values: until those are
+// released no other account can be issued a code there.
+func (g *identityGuard) dropPendingOTPs(ctx context.Context, before, after *schemas.User) {
+	email, phone := refs.StringValue(before.Email), trimmedPtr(before.PhoneNumber)
+	if schemas.NormalizeEmail(email) == schemas.NormalizeEmail(refs.StringValue(after.Email)) && phone == trimmedPtr(after.PhoneNumber) {
+		return
+	}
+	all := func(*schemas.OTP) bool { return true }
+	if email != "" {
+		// The exact stored form: any-case resolution could reach the row of a
+		// legacy account whose address differs only in letter case.
+		g.dropOTPs(ctx, func() (*schemas.OTP, error) { return g.Provider.GetOTPByEmail(ctx, email) }, all)
+	}
+	if phone != "" {
+		g.dropOTPs(ctx, func() (*schemas.OTP, error) { return g.Provider.GetOTPByPhoneNumber(ctx, phone) }, all)
+	}
+}
+
 // storedEmailForm is the form an OTP or verification request for email is
 // written under: normalised, unless the address as given is exactly what a
 // legacy (not normalisable) user row stores. Verification tokens carry the
@@ -765,9 +815,17 @@ func (g *identityGuard) storedEmailForm(ctx context.Context, email string) strin
 }
 
 // UpsertOTP stores the OTP under the normalised address.
+//
+// An OTP without an email is found by its phone number alone, so rows other
+// accounts left behind on that number would hide it. They are removed first: a
+// number belongs to one account, the one this OTP is issued to, so a row that
+// pairs it with an email is stale.
 func (g *identityGuard) UpsertOTP(ctx context.Context, otp *schemas.OTP) (*schemas.OTP, error) {
 	if otp.Email != "" {
 		otp.Email = g.storedEmailForm(ctx, otp.Email)
+	} else if otp.PhoneNumber != "" {
+		g.dropOTPs(ctx, func() (*schemas.OTP, error) { return g.Provider.GetOTPByPhoneNumber(ctx, otp.PhoneNumber) },
+			func(o *schemas.OTP) bool { return o.Email != "" })
 	}
 	return g.Provider.UpsertOTP(ctx, otp)
 }

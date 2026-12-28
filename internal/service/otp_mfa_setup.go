@@ -45,40 +45,56 @@ import (
 // keeps both modes uniform and refreshes a session that may be close to
 // its original expiry.
 //
+// The two modes arm different purposes. Cookie mode is mid-login and stays
+// Verified. Bearer mode arms a factor-setup session for method, so VerifyOTP
+// can tell a signed-in user confirming a new factor from a login that still
+// owes an existing one.
+//
 // Returns Unauthenticated if neither mode resolves a caller.
-func (p *provider) resolveOTPSetupCaller(ctx context.Context, meta RequestMetadata, side *ResponseSideEffects, params *model.OtpMfaSetupRequest) (*schemas.User, error) {
+func (p *provider) resolveOTPSetupCaller(ctx context.Context, meta RequestMetadata, side *ResponseSideEffects, params *model.OtpMfaSetupRequest, method string) (*schemas.User, error) {
 	user, oldSession, err := p.resolveOTPSetupCallerIdentity(ctx, meta, params)
 	if err != nil {
 		return nil, err
 	}
-	// Cookie mode is mid-login: the session in hand carries the login's scope
-	// and roles request (issue #301). Copy both onto the freshly armed
-	// session, or a verify_otp on the new cookie mints a token with every
-	// stored role and the default scope. They are copied, not moved: the
-	// original cookie stays redeemable exactly as before (clients that do not
-	// adopt the new cookie keep working), and whichever session completes
-	// first spends only its own copy. Bearer mode has no session and carries
-	// nothing.
-	var carriedRoles, carriedScope []string
-	if oldSession != "" {
-		requested, carried, lErr := p.loadMFARoles(oldSession)
-		if lErr != nil {
-			return nil, lErr
-		}
-		if carried {
-			carriedRoles = requested
-		}
-		carriedScope = p.loadMFAScope(oldSession)
+	purpose := constants.MFASessionPurposeVerified
+	if oldSession == "" {
+		purpose = constants.MFASessionPurposeFactorSetup + ":" + method
 	}
-	expiresAt := time.Now().Add(3 * time.Minute).Unix()
-	newSession, err := p.armMFASession(meta, side, user.ID, constants.MFASessionPurposeVerified, expiresAt, carriedRoles, carriedScope...)
-	if err != nil {
-		return nil, err
-	}
-	if err := p.copyMFAGrantedRoles(oldSession, newSession, expiresAt); err != nil {
+	// The original cookie stays redeemable exactly as before (clients that do
+	// not adopt the new one keep working).
+	if err := p.rearmMFASession(meta, side, oldSession, user.ID, purpose, time.Now().Add(3*time.Minute).Unix()); err != nil {
 		return nil, err
 	}
 	return user, nil
+}
+
+// rearmMFASession arms a new MFA session that continues from, the session in
+// hand ("" for none). from carries the login's scope and roles request (issue
+// #301) and what the server granted it; without them a verify_otp on the new
+// cookie would mint a token with every stored role and the default scope.
+// They are copied, not moved: whichever session completes first spends only
+// its own copy.
+func (p *provider) rearmMFASession(meta RequestMetadata, side *ResponseSideEffects, from, userID, purpose string, expiresAt int64) error {
+	// nil when nothing was carried, which armMFASession keeps that way.
+	roles, _, err := p.loadMFARoles(from)
+	if err != nil {
+		return err
+	}
+	session, err := p.armMFASession(meta, side, userID, purpose, expiresAt, roles, p.loadMFAScope(from)...)
+	if err != nil {
+		return err
+	}
+	return p.copyMFAGrantedRoles(from, session, expiresAt)
+}
+
+// factorSetupMethod returns the authenticator method a factor-setup session
+// was armed for, or "" for a session of any other purpose.
+func factorSetupMethod(purpose string) string {
+	method, ok := strings.CutPrefix(purpose, constants.MFASessionPurposeFactorSetup+":")
+	if !ok {
+		return ""
+	}
+	return method
 }
 
 // resolveOTPSetupCallerIdentity is resolveOTPSetupCaller's identity-only
@@ -96,6 +112,12 @@ func (p *provider) resolveOTPSetupCallerIdentity(ctx context.Context, meta Reque
 		// service account is meaningless in any case.
 		if tokenData.LoginMethod == constants.AuthRecipeMethodServiceAccount {
 			return nil, "", Unauthenticated(`unauthorized`)
+		}
+		// The session armed below completes at VerifyOTP as a full first-party
+		// login, so an agent's delegated token (RFC 8693) must not reach it.
+		// The transports refuse it already; this holds if one ever forgets.
+		if strings.TrimSpace(tokenData.ActorID) != "" {
+			return nil, "", PermissionDenied("a delegated token may not change multi-factor authentication")
 		}
 		// Bearer mode: no MFA session is being continued, so none is returned.
 		user, err := p.StorageProvider.GetUserByID(ctx, tokenData.UserID)
@@ -176,10 +198,15 @@ func (p *provider) resolveOTPSetupCallerIdentity(ctx context.Context, meta Reque
 // bearer-token (settings page) path never reaches it: a fully signed-in user
 // may add or re-enroll a factor.
 func (p *provider) mfaSessionMayEnrollFactor(ctx context.Context, user *schemas.User) bool {
+	factors, err := p.lookupMFAFactors(ctx, user)
+	if err != nil {
+		p.Log.Debug().Err(err).Msg("Failed to look up mfa factors")
+		return false
+	}
 	gate := resolveMFAGate(
 		effectiveMFAEnabled(p.Config, user),
 		p.Config.EnforceMFA,
-		p.usableMFAFactors(ctx, user).any(),
+		factors.any(),
 		user.HasSkippedMFASetupAt != nil,
 	)
 	return gate == mfaGateOfferAll || gate == mfaGateBlockEnroll
@@ -195,7 +222,7 @@ func (p *provider) EmailOTPMFASetup(ctx context.Context, meta RequestMetadata, p
 	log := p.Log.With().Str("func", "EmailOTPMFASetup").Logger()
 	side := &ResponseSideEffects{}
 
-	user, err := p.resolveOTPSetupCaller(ctx, meta, side, params)
+	user, err := p.resolveOTPSetupCaller(ctx, meta, side, params, constants.EnvKeyEmailOTPAuthenticator)
 	if err != nil {
 		log.Debug().Err(err).Msg("Failed to resolve caller")
 		return nil, nil, err
@@ -211,7 +238,7 @@ func (p *provider) EmailOTPMFASetup(ctx context.Context, meta RequestMetadata, p
 	}
 
 	expiresAt := time.Now().Add(1 * time.Minute).Unix()
-	otpData, err := p.generateAndStoreOTP(ctx, user, expiresAt)
+	otpData, err := p.generateAndStoreOTP(ctx, user, constants.EnvKeyEmailOTPAuthenticator, expiresAt)
 	if err != nil {
 		log.Debug().Err(err).Msg("Failed to generate otp")
 		return nil, nil, err
@@ -251,7 +278,7 @@ func (p *provider) SMSOTPMFASetup(ctx context.Context, meta RequestMetadata, par
 	log := p.Log.With().Str("func", "SMSOTPMFASetup").Logger()
 	side := &ResponseSideEffects{}
 
-	user, err := p.resolveOTPSetupCaller(ctx, meta, side, params)
+	user, err := p.resolveOTPSetupCaller(ctx, meta, side, params, constants.EnvKeySMSOTPAuthenticator)
 	if err != nil {
 		log.Debug().Err(err).Msg("Failed to resolve caller")
 		return nil, nil, err
@@ -267,7 +294,7 @@ func (p *provider) SMSOTPMFASetup(ctx context.Context, meta RequestMetadata, par
 	}
 
 	expiresAt := time.Now().Add(1 * time.Minute).Unix()
-	otpData, err := p.generateAndStoreOTP(ctx, user, expiresAt)
+	otpData, err := p.generateAndStoreOTP(ctx, user, constants.EnvKeySMSOTPAuthenticator, expiresAt)
 	if err != nil {
 		log.Debug().Err(err).Msg("Failed to generate otp")
 		return nil, nil, err
@@ -314,7 +341,7 @@ func (p *provider) TOTPMFASetup(ctx context.Context, meta RequestMetadata, param
 	log := p.Log.With().Str("func", "TOTPMFASetup").Logger()
 	side := &ResponseSideEffects{}
 
-	user, err := p.resolveOTPSetupCaller(ctx, meta, side, params)
+	user, err := p.resolveOTPSetupCaller(ctx, meta, side, params, constants.EnvKeyTOTPAuthenticator)
 	if err != nil {
 		log.Debug().Err(err).Msg("Failed to resolve caller")
 		return nil, nil, err
@@ -355,9 +382,12 @@ func (p *provider) TOTPMFASetup(ctx context.Context, meta RequestMetadata, param
 // resend_otp.go, and this file's Email/SMS-OTP-as-MFA setup: generates a
 // plaintext OTP, persists its HMAC digest via UpsertOTP (keyed by the user's
 // email/phone), and returns the plaintext on the returned struct for the
-// caller's email/SMS body. Callers log their own error context at the call
-// site rather than this method logging internally.
-func (p *provider) generateAndStoreOTP(ctx context.Context, user *schemas.User, expiresAt int64) (*schemas.OTP, error) {
+// caller's email/SMS body. method is the channel the caller sends it over
+// (email or SMS OTP); it is stored with the digest because the row is found by
+// either contact, and VerifyOTP must know which one the code proves. Callers
+// log their own error context at the call site rather than this method logging
+// internally.
+func (p *provider) generateAndStoreOTP(ctx context.Context, user *schemas.User, method string, expiresAt int64) (*schemas.OTP, error) {
 	otp, err := utils.GenerateOTP()
 	if err != nil {
 		return nil, err
@@ -365,7 +395,7 @@ func (p *provider) generateAndStoreOTP(ctx context.Context, user *schemas.User, 
 	otpData, err := p.StorageProvider.UpsertOTP(ctx, &schemas.OTP{
 		Email:       refs.StringValue(user.Email),
 		PhoneNumber: refs.StringValue(user.PhoneNumber),
-		Otp:         crypto.HashOTP(otp, p.Config.EncryptionKey),
+		Otp:         crypto.HashOTPFor(method, otp, p.Config.EncryptionKey),
 		ExpiresAt:   expiresAt,
 	})
 	if err != nil {

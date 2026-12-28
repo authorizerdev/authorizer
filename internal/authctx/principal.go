@@ -48,6 +48,9 @@ func (p *Principal) IsDelegated() bool {
 
 // WithPrincipal stores p in ctx and returns the derived context.
 func WithPrincipal(ctx context.Context, p *Principal) context.Context {
+	if c, ok := ctx.Value(callerCaptureKey{}).(*CallerCapture); ok {
+		c.Principal = p
+	}
 	return context.WithValue(ctx, principalContextKey{}, p)
 }
 

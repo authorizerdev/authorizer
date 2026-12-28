@@ -1,6 +1,7 @@
 package codestate
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -105,4 +106,87 @@ func TestDecodeAuthorizeLegacyBlob(t *testing.T) {
 	assert.Equal(t, "https://app.example.com/cb", got.RedirectURI)
 	assert.Empty(t, got.ClientID)
 	assert.Empty(t, got.BrowserBinding, "a pre-binding blob carries no binding")
+}
+
+// awkward holds values that collide with the format's own characters, plus
+// ordinary ones that must be left alone.
+var awkward = []string{
+	"", "nonce", "a@b", "@", "@@", "@@@", "n@@http%3A%2F%2Fx%2Fcb@@@@client", "100%", "%", "%40", "%2540", "%zz",
+	"a+b c", "a+b/c==", "nönçé-日本語-🔑", "\x00\xff", "&=?#",
+}
+
+// TestRoundTripEveryField pins that no field can shift another one, whichever
+// field the delimiter is in.
+func TestRoundTripEveryField(t *testing.T) {
+	t.Parallel()
+	for _, v := range awkward {
+		c := Code{Challenge: v, Session: v, Nonce: v, RedirectURI: v, Resource: v, ClientID: v}
+		assert.Equal(t, c, DecodeCode(EncodeCode(c)), "%q", v)
+		a := Authorize{Code: v, Challenge: v, Nonce: v, RedirectURI: v, Resource: v, ClientID: v, BrowserBinding: v}
+		assert.Equal(t, a, DecodeAuthorize(EncodeAuthorize(a)), "%q", v)
+		assert.True(t, HasCode(EncodeAuthorize(a)))
+	}
+}
+
+// TestEncodeNonceNeverLooksLikeACode pins that the bare-nonce form cannot be
+// read as a blob with a code, client and browser binding of the caller's choice.
+func TestEncodeNonceNeverLooksLikeACode(t *testing.T) {
+	t.Parallel()
+	for _, v := range awkward {
+		raw := EncodeNonce(v)
+		assert.False(t, HasCode(raw), "%q", v)
+		assert.Equal(t, Authorize{Nonce: v}, DecodeAuthorize(raw), "%q", v)
+	}
+}
+
+// TestOrdinaryValuesKeepTheirStoredForm pins rolling-deploy interoperability:
+// what a new replica writes for an ordinary request is byte-identical to what an
+// older one writes, and values an older one wrote raw still decode.
+func TestOrdinaryValuesKeepTheirStoredForm(t *testing.T) {
+	t.Parallel()
+	assert.Equal(t, "ch_-~.::S256@@AbC+/=@@n-1+2@@https%3A%2F%2Fa.example%2Fcb@@@@client-a", EncodeCode(Code{
+		Challenge: "ch_-~.::S256", Session: "AbC+/=", Nonce: "n-1+2", RedirectURI: "https://a.example/cb", ClientID: "client-a",
+	}))
+	assert.Equal(t, "n-1+2/=", EncodeNonce("n-1+2/="))
+
+	assert.Equal(t, "a@b 100%", DecodeCode("c@@s@@a@b 100%@@@@@@").Nonce, "a raw value from an older build")
+	assert.Equal(t, "100%", DecodeAuthorize("100%").Nonce)
+}
+
+func FuzzRoundTrip(f *testing.F) {
+	for _, v := range awkward {
+		f.Add(v, "challenge::S256", "client-a")
+		f.Add("nonce", v, v)
+	}
+	f.Fuzz(func(t *testing.T, nonce, challenge, clientID string) {
+		c := Code{Challenge: challenge, Session: "s", Nonce: nonce, RedirectURI: "r", Resource: challenge, ClientID: clientID}
+		if got := DecodeCode(EncodeCode(c)); got != c {
+			t.Fatalf("code: got %+v, want %+v", got, c)
+		}
+		a := Authorize{Code: "code", Challenge: challenge, Nonce: nonce, ClientID: clientID, BrowserBinding: "b"}
+		if got := DecodeAuthorize(EncodeAuthorize(a)); got != a {
+			t.Fatalf("authorize: got %+v, want %+v", got, a)
+		}
+		if raw := EncodeNonce(nonce); HasCode(raw) || DecodeAuthorize(raw) != (Authorize{Nonce: nonce}) {
+			t.Fatalf("bare nonce %q stored as %q", nonce, raw)
+		}
+	})
+}
+
+// TestAuthorizeStateKeyIsItsOwnNamespace pins that no caller-chosen state names
+// an entry of another kind, and that the key fits the state_key column whatever
+// the length of state.
+func TestAuthorizeStateKeyIsItsOwnNamespace(t *testing.T) {
+	t.Parallel()
+	for _, state := range []string{"", "sso_flow:x", "cimd_consent_granted:u:c:h", strings.Repeat("s", 4000)} {
+		key := AuthorizeStateKey(state)
+		assert.True(t, strings.HasPrefix(key, "authorize_state:"), key)
+		assert.LessOrEqual(t, len(key), 255)
+		assert.False(t, IsCode(key), "the token endpoint must not read authorize states")
+	}
+	assert.NotEqual(t, AuthorizeStateKey("a"), AuthorizeStateKey("b"))
+
+	assert.True(t, IsCode("0b0f7c1e-6f0e-4a55-9f3e-0b8d2f0b7a11"))
+	assert.False(t, IsCode(""))
+	assert.False(t, IsCode("cimd_consent:0b0f7c1e"))
 }

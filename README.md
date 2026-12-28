@@ -219,7 +219,7 @@ Ensure the database accepts **non-localhost** connections (e.g. `listen_addresse
 **Extending the image with env-based config (e.g. Railway):** Authorizer v2 takes CLI flags only, so a platform that injects env vars needs a shell to expand them when the container starts. Override `ENTRYPOINT` with a shell and pass the whole command as **one exec-form `CMD` string**. A shell-form `CMD` does not work here: Docker wraps it in a second `/bin/sh -c`, and the container starts an empty shell instead of Authorizer.
 
 ```dockerfile
-FROM quay.io/authorizer/authorizer:2.5.3
+FROM quay.io/authorizer/authorizer:2.5.4
 ENTRYPOINT ["/bin/sh", "-c"]
 CMD ["exec ./authorizer \
   --database-type=\"${DATABASE_TYPE:-postgres}\" \

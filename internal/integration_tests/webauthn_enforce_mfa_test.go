@@ -406,9 +406,9 @@ func TestWebauthnLoginVerifyAsSecondFactorSMSOTPEnrolled(t *testing.T) {
 // flow: a password_reset-purpose session (minted only by ForgotPassword) must
 // not be redeemable here -- the returned PublicKeyCredentialRequestOptions,
 // including the account's own credential IDs, is itself the leak this gate
-// exists to prevent (see the comment on WebauthnLoginOptions). Verified and
-// Challenge sessions -- the same two VerifyOTP accepts for the equivalent
-// TOTP-alternative flow -- must still work.
+// exists to prevent (see the comment on WebauthnLoginOptions). The same holds
+// for a Challenge session, which resend_otp hands to anybody who names the
+// account. Only a Verified session, which proves the password step, works.
 func TestWebauthnLoginOptionsRejectsPasswordResetSession(t *testing.T) {
 	cfg := getTestConfig()
 	cfg.EnableWebauthnMFA = true
@@ -436,12 +436,12 @@ func TestWebauthnLoginOptionsRejectsPasswordResetSession(t *testing.T) {
 		assert.NoError(t, err)
 	})
 
-	t.Run("a Challenge session is still accepted", func(t *testing.T) {
+	t.Run("a Challenge session is rejected", func(t *testing.T) {
 		mfaSession := uuid.NewString()
 		require.NoError(t, ts.MemoryStoreProvider.SetMfaSession(user.ID, mfaSession, constants.MFASessionPurposeChallenge, time.Now().Add(5*time.Minute).Unix()))
 		req.Header.Set("Cookie", fmt.Sprintf("%s=%s", constants.MfaCookieName+"_session", mfaSession))
 
 		_, err := ts.GraphQLProvider.WebauthnLoginOptions(ctx, &email)
-		assert.NoError(t, err)
+		assert.Error(t, err, "a Challenge session must not return this account's passkey login options")
 	})
 }
