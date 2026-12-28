@@ -60,7 +60,7 @@ type consumeFailingService struct {
 	err error
 }
 
-func (s *consumeFailingService) ConsumeEmailVerificationToken(_ context.Context, _, _ string) (*service.EmailVerification, error) {
+func (s *consumeFailingService) ConsumeEmailVerificationToken(_ context.Context, _ service.RequestMetadata, _ string) (*service.EmailVerification, error) {
 	return nil, s.err
 }
 

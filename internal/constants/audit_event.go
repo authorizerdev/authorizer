@@ -93,6 +93,9 @@ const (
 	AuditLoginSuccessEvent = "user.login_success"
 	// AuditLoginFailedEvent is logged when a user authentication attempt fails.
 	AuditLoginFailedEvent = "user.login_failed"
+	// AuditLoginLockedEvent is logged once when failed password attempts lock an
+	// account's login for the lockout window.
+	AuditLoginLockedEvent = "user.login_locked"
 	// AuditSignupEvent is logged when a new user registers.
 	AuditSignupEvent = "user.signup"
 	// AuditLogoutEvent is logged when a user logs out.
@@ -130,6 +133,16 @@ const (
 	// authenticator re-enrollment ("started") or completed the login directly
 	// ("skipped", e.g. it was the last unused code).
 	AuditMFARecoveryCodeUsedEvent = "user.mfa_recovery_code_used"
+	// AuditMFASetupSkippedEvent is logged when a user declines the optional MFA
+	// setup offered at login.
+	AuditMFASetupSkippedEvent = "user.mfa_setup_skipped"
+	// AuditOTPFailedEvent is logged when verify_otp refuses a code: TOTP,
+	// recovery, email or SMS. Metadata holds the factor and the reason.
+	AuditOTPFailedEvent = "user.otp_failed"
+	// AuditOTPLockedEvent is logged once when failed codes lock an account's
+	// code verification for the lockout window. Not to be confused with
+	// AuditMFALockedEvent, which the user triggers themselves.
+	AuditOTPLockedEvent = "user.otp_locked"
 	// AuditProfileUpdatedEvent is logged when a user updates their profile.
 	AuditProfileUpdatedEvent = "user.profile_updated"
 	// AuditUserDeactivatedEvent is logged when a user deactivates their account.
@@ -239,6 +252,11 @@ const (
 	AuditTokenRefreshedEvent = "token.refreshed"
 	// AuditTokenRevokedEvent is logged when a token is revoked.
 	AuditTokenRevokedEvent = "token.revoked"
+	// AuditRefreshTokenReuseEvent is logged when an already-rotated refresh
+	// token is replayed outside the double-submit grace window. Either the
+	// replayer or the holder of the live token may be a thief, so the live
+	// session of that token family is revoked.
+	AuditRefreshTokenReuseEvent = "token.refresh_reuse_detected"
 
 	// AuditSessionCreatedEvent: RESERVED, never emitted — session creation is covered by the login/signup events that cause it.
 	AuditSessionCreatedEvent = "session.created"

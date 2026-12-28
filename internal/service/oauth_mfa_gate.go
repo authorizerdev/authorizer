@@ -69,6 +69,7 @@ type externalLoginMFAGateOptions struct {
 
 func (p *provider) evaluateExternalLoginMFAGate(ctx context.Context, meta RequestMetadata, side *ResponseSideEffects, user *schemas.User, opts externalLoginMFAGateOptions) (bool, string, error) {
 	if user.MFALockedAt != nil {
+		p.auditLoginFailed(meta, user, "", auditReasonMFALocked)
 		return false, "", FailedPrecondition("your account's multi-factor authentication is locked; contact your administrator to regain access")
 	}
 

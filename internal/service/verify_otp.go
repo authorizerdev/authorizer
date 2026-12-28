@@ -17,6 +17,7 @@ import (
 	"github.com/authorizerdev/authorizer/internal/graph/model"
 	"github.com/authorizerdev/authorizer/internal/metrics"
 	"github.com/authorizerdev/authorizer/internal/refs"
+	"github.com/authorizerdev/authorizer/internal/storage"
 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
 )
 
@@ -125,6 +126,12 @@ func (p *provider) VerifyOTP(ctx context.Context, meta RequestMetadata, params *
 
 	if user.RevokedTimestamp != nil {
 		log.Debug().Msg("User access has been revoked")
+		metrics.RecordSecurityEvent("account_revoked", "verify_otp")
+		loginMethod := constants.AuthRecipeMethodBasicAuth
+		if isMobileVerification {
+			loginMethod = constants.AuthRecipeMethodMobileOTP
+		}
+		p.auditLoginFailed(meta, user, loginMethod, auditReasonAccountRevoked)
 		return nil, nil, FailedPrecondition("invalid verification request")
 	}
 
@@ -158,6 +165,19 @@ func (p *provider) VerifyOTP(ctx context.Context, meta RequestMetadata, params *
 		return nil, nil, err
 	}
 
+	// factor names what the user is verifying with, for the audit log.
+	factor := auditFactorEmailOTP
+	if refs.BoolValue(params.IsTotp) {
+		factor = auditFactorTOTP
+	} else if isMobileVerification {
+		factor = auditFactorSMSOTP
+	}
+	failed := func(reason string) {
+		metrics.RecordAuthEvent(metrics.EventVerifyOTP, metrics.StatusFailure)
+		p.auditUser(meta, user, constants.AuditOTPFailedEvent, constants.AuditResourceTypeUser,
+			map[string]string{"factor": factor, "reason": reason})
+	}
+
 	// Verify OTP based on TOPT or OTP
 	if refs.BoolValue(params.IsTotp) {
 		// Per-user lockout: atomically reserve this attempt's slot BEFORE
@@ -183,6 +203,7 @@ func (p *provider) VerifyOTP(ctx context.Context, meta RequestMetadata, params *
 		} else if attempts > totpMaxFailedAttempts {
 			metrics.RecordSecurityEvent("totp_verification_locked", "verify_otp")
 			log.Warn().Int64("attempts", attempts).Str("ip", meta.IPAddress).Msg("TOTP verification locked: too many failed attempts")
+			p.auditLockout(meta, user, constants.AuditOTPLockedEvent, factor, attempts, totpMaxFailedAttempts)
 			return nil, nil, TooManyRequests(`too many failed attempts, please try again later`)
 		}
 
@@ -203,9 +224,13 @@ func (p *provider) VerifyOTP(ctx context.Context, meta RequestMetadata, params *
 				return nil, nil, errors.New("error while validating recovery code")
 			}
 			usedRecoveryCode = verified
+			if usedRecoveryCode {
+				factor = auditFactorRecoveryCode
+			}
 		}
 		if !verified {
 			log.Debug().Msg("Failed to verify otp request: Incorrect value")
+			failed(auditReasonInvalidCode)
 			return nil, nil, InvalidArgument(`invalid otp`)
 		}
 		// Successful verification clears the failed-attempt counter for this user.
@@ -264,6 +289,7 @@ func (p *provider) VerifyOTP(ctx context.Context, meta RequestMetadata, params *
 		} else if attempts > totpMaxFailedAttempts {
 			metrics.RecordSecurityEvent("otp_verification_locked", "verify_otp")
 			log.Warn().Int64("attempts", attempts).Str("ip", meta.IPAddress).Msg("OTP verification locked: too many failed attempts")
+			p.auditLockout(meta, user, constants.AuditOTPLockedEvent, factor, attempts, totpMaxFailedAttempts)
 			return nil, nil, TooManyRequests(`too many failed attempts, please try again later`)
 		}
 
@@ -281,6 +307,10 @@ func (p *provider) VerifyOTP(ctx context.Context, meta RequestMetadata, params *
 		}
 		if otp == nil {
 			log.Debug().Msg("OTP not found")
+			// err is a storage fault here, not a wrong code, unless it says so.
+			if err == nil || storage.IsNotFound(err) {
+				failed(auditReasonCodeNotFound)
+			}
 			return nil, nil, NotFound(`OTP not found`)
 		}
 		// OTPs are stored as HMAC-SHA256 digests so an offline DB dump no
@@ -289,11 +319,13 @@ func (p *provider) VerifyOTP(ctx context.Context, meta RequestMetadata, params *
 		// would turn the digest itself into a usable credential.
 		if !crypto.VerifyOTPHash(params.Otp, otp.Otp, p.Config.EncryptionKey) {
 			log.Debug().Msg("Failed to verify otp request: OTP mismatch")
+			failed(auditReasonInvalidCode)
 			return nil, nil, InvalidArgument(`invalid otp`)
 		}
 		expiresIn := otp.ExpiresAt - time.Now().Unix()
 		if expiresIn < 0 {
 			log.Debug().Msg("OTP expired")
+			failed(auditReasonCodeExpired)
 			return nil, nil, InvalidArgument("otp expired")
 		}
 		// Successful verification clears the failed-attempt counter for this user.
@@ -386,32 +418,13 @@ func (p *provider) VerifyOTP(ctx context.Context, meta RequestMetadata, params *
 	if ssoLogin != nil {
 		isSignUp = ssoLogin.IsSignUp
 	}
-	if isEmailVerification {
-		// EventVerifyOTP was declared and asserted by a test, but never recorded
-		// in production — OTP verification volume and failure rate were invisible.
-		metrics.RecordAuthEvent(metrics.EventVerifyOTP, metrics.StatusSuccess)
-		p.AuditProvider.LogEvent(audit.Event{
-			Action:   constants.AuditEmailVerifiedEvent,
-			Protocol: meta.Protocol, ActorID: user.ID,
-			ActorType:    constants.AuditActorTypeUser,
-			ActorEmail:   refs.StringValue(user.Email),
-			ResourceType: constants.AuditResourceTypeUser,
-			ResourceID:   user.ID,
-			IPAddress:    meta.IPAddress,
-			UserAgent:    meta.UserAgent,
-		})
-	} else {
-		metrics.RecordAuthEvent(metrics.EventVerifyOTP, metrics.StatusSuccess)
-		p.AuditProvider.LogEvent(audit.Event{
-			Action:   constants.AuditPhoneVerifiedEvent,
-			Protocol: meta.Protocol, ActorID: user.ID,
-			ActorType:    constants.AuditActorTypeUser,
-			ActorEmail:   refs.StringValue(user.Email),
-			ResourceType: constants.AuditResourceTypeUser,
-			ResourceID:   user.ID,
-			IPAddress:    meta.IPAddress,
-			UserAgent:    meta.UserAgent,
-		})
+	metrics.RecordAuthEvent(metrics.EventVerifyOTP, metrics.StatusSuccess)
+	if contactVerified {
+		action := constants.AuditEmailVerifiedEvent
+		if !isEmailVerification {
+			action = constants.AuditPhoneVerifiedEvent
+		}
+		p.auditUser(meta, user, action, constants.AuditResourceTypeUser, nil)
 	}
 
 	// Single-use: the OTP is verified, so drop the session to prevent replay of
@@ -423,6 +436,7 @@ func (p *provider) VerifyOTP(ctx context.Context, meta RequestMetadata, params *
 	if err != nil {
 		return nil, nil, err
 	}
+	p.auditMFALogin(meta, user, ssoLogin, factor)
 	p.auditSSOCompletion(meta, user, ssoLogin)
 	return res, side, nil
 }
