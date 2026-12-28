@@ -107,6 +107,7 @@ func (p *provider) SkipMFASetup(ctx context.Context, meta RequestMetadata, param
 		log.Debug().Err(err).Msg("Failed to update user")
 		return nil, nil, err
 	}
+	p.auditUser(meta, user, constants.AuditMFASetupSkippedEvent, constants.AuditResourceTypeUser, nil)
 	// Single-use: drop the session so a captured cookie cannot be replayed.
 	_ = p.MemoryStoreProvider.DeleteMfaSession(user.ID, mfaSession)
 	p.dropMFARoles(mfaSession)
@@ -120,5 +121,7 @@ func (p *provider) SkipMFASetup(ctx context.Context, meta RequestMetadata, param
 	if err != nil {
 		return nil, nil, err
 	}
+	// No SSO login to record: SSO is never held for a skippable offer.
+	p.auditMFALogin(meta, user, nil, auditFactorSkipped)
 	return res, side, nil
 }

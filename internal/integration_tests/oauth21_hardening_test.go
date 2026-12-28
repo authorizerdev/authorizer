@@ -161,6 +161,11 @@ func TestOAuth21_RefreshTokenReuse_ScopedToFamily(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, deadA.Code,
 		"family A live token must be revoked after reuse in family A: %s", deadA.Body.String())
 
+	reused := decodeJWTPayloadUnverified(t, familyARefresh)
+	rows := userRows(t, ts, reused["sub"].(string))[constants.AuditRefreshTokenReuseEvent]
+	require.Len(t, rows, 1, "a replay must be audited")
+	assert.Equal(t, map[string]string{"client_id": "family-client", "family_id": reused["family_id"].(string)}, rows[0])
+
 	// The DoS fix: family B — an unrelated session of the SAME user — is
 	// untouched and still refreshes. Under the old whole-user revocation this
 	// would have been wiped too.
@@ -196,6 +201,8 @@ func TestOAuth21_RefreshTokenReuse_GraceWindow(t *testing.T) {
 		stillAlive := doRefresh(router, live, basic)
 		assert.Equal(t, http.StatusOK, stillAlive.Code,
 			"a benign double-submit within the grace window must not revoke the live session: %s", stillAlive.Body.String())
+		sub := decodeJWTPayloadUnverified(t, live)["sub"].(string)
+		assert.Empty(t, userRows(t, ts, sub)[constants.AuditRefreshTokenReuseEvent], "a double-submit is not a reuse")
 	})
 
 	t.Run("after window: same replay is genuine reuse and revokes", func(t *testing.T) {

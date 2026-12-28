@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/authorizerdev/authorizer/internal/constants"
+	"github.com/authorizerdev/authorizer/internal/metrics"
 	"github.com/authorizerdev/authorizer/internal/refs"
 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
 	"github.com/authorizerdev/authorizer/internal/token"
@@ -63,7 +64,7 @@ type EmailVerification struct {
 // — cannot lose the fact that the user proved control of their mailbox.
 // Clicking the link is the proof; whether MFA interrupts token issuance
 // afterwards is a separate question.
-func (p *provider) ConsumeEmailVerificationToken(ctx context.Context, hostname, rawToken string) (*EmailVerification, error) {
+func (p *provider) ConsumeEmailVerificationToken(ctx context.Context, meta RequestMetadata, rawToken string) (*EmailVerification, error) {
 	log := p.Log.With().Str("func", "ConsumeEmailVerificationToken").Logger()
 
 	verificationRequest, err := p.StorageProvider.GetVerificationRequestByToken(ctx, rawToken)
@@ -79,7 +80,7 @@ func (p *provider) ConsumeEmailVerificationToken(ctx context.Context, hostname, 
 	}
 
 	if ok, err := p.TokenProvider.ValidateJWTClaims(claim, &token.AuthTokenConfig{
-		HostName: hostname,
+		HostName: meta.HostURL,
 		Nonce:    verificationRequest.Nonce,
 		User: &schemas.User{
 			Email: &verificationRequest.Email,
@@ -127,14 +128,16 @@ func (p *provider) ConsumeEmailVerificationToken(ctx context.Context, hostname, 
 		return nil, err
 	}
 
-	if user.RevokedTimestamp != nil {
-		log.Debug().Msg("User access has been revoked")
-		return nil, FailedPrecondition("user access has been revoked")
-	}
-
 	loginMethod := constants.AuthRecipeMethodBasicAuth
 	if verificationRequest.Identifier == constants.VerificationTypeMagicLinkLogin {
 		loginMethod = constants.AuthRecipeMethodMagicLinkLogin
+	}
+
+	if user.RevokedTimestamp != nil {
+		log.Debug().Msg("User access has been revoked")
+		metrics.RecordSecurityEvent("account_revoked", "verify_email")
+		p.auditLoginFailed(meta, user, loginMethod, auditReasonAccountRevoked)
+		return nil, FailedPrecondition("user access has been revoked")
 	}
 
 	// See the ORDER IS LOAD-BEARING note above.
@@ -147,12 +150,15 @@ func (p *provider) ConsumeEmailVerificationToken(ctx context.Context, hostname, 
 			log.Debug().Err(err).Msg("failed UpdateUser")
 			return nil, err
 		}
+		// Recorded here, not where the login completes: an MFA step may still
+		// interrupt that login, and the address is verified either way.
+		p.auditUser(meta, user, constants.AuditEmailVerifiedEvent, constants.AuditResourceTypeUser, nil)
 	}
 
 	// The link proved control of the mailbox. An address change is left out:
 	// the caller already holds the account, so it is no takeover of it.
 	if verificationRequest.Identifier != constants.VerificationTypeUpdateEmail {
-		p.pruneUnvouchedFederatedIdentities(ctx, RequestMetadata{HostURL: hostname}, user)
+		p.pruneUnvouchedFederatedIdentities(ctx, meta, user)
 	}
 
 	redirectURI, _ := claim["redirect_uri"].(string)

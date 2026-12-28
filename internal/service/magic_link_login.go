@@ -138,6 +138,8 @@ func (p *provider) MagicLinkLogin(ctx context.Context, meta RequestMetadata, par
 			// same generic "magic link sent" response a successful path would
 			// return; the real reason is recorded at debug level.
 			log.Debug().Str("reason", "account_revoked").Msg("magic link silently dropped")
+			metrics.RecordSecurityEvent("account_revoked", "magic_link_login")
+			p.auditLoginFailed(meta, user, constants.AuthRecipeMethodMagicLinkLogin, auditReasonAccountRevoked)
 			return &model.Response{
 				Message: genericMagicLinkMessage,
 			}, nil, nil

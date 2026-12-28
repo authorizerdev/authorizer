@@ -9,7 +9,6 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/authorizerdev/authorizer/internal/asyncutil"
-	"github.com/authorizerdev/authorizer/internal/audit"
 	"github.com/authorizerdev/authorizer/internal/constants"
 	"github.com/authorizerdev/authorizer/internal/cookie"
 	"github.com/authorizerdev/authorizer/internal/crypto"
@@ -36,7 +35,7 @@ func (p *provider) VerifyEmail(ctx context.Context, meta RequestMetadata, params
 	// two callers diverge from this point on (this one returns AuthResponse
 	// screens, the handler redirects).
 	hostname := meta.HostURL
-	verified, err := p.ConsumeEmailVerificationToken(ctx, hostname, params.Token)
+	verified, err := p.ConsumeEmailVerificationToken(ctx, meta, params.Token)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -51,6 +50,7 @@ func (p *provider) VerifyEmail(ctx context.Context, meta RequestMetadata, params
 	// it blocks password login.
 	if user.MFALockedAt != nil {
 		log.Debug().Msg("User's MFA is locked, refusing login")
+		p.auditLoginFailed(meta, user, loginMethod, auditReasonMFALocked)
 		return nil, nil, FailedPrecondition("your account's multi-factor authentication is locked; contact your administrator to regain access")
 	}
 
@@ -269,16 +269,8 @@ func (p *provider) VerifyEmail(ctx context.Context, meta RequestMetadata, params
 			log.Debug().Err(err).Msg("Failed to add session")
 		}
 	})
-	p.AuditProvider.LogEvent(audit.Event{
-		Action:   constants.AuditEmailVerifiedEvent,
-		Protocol: meta.Protocol, ActorID: user.ID,
-		ActorType:    constants.AuditActorTypeUser,
-		ActorEmail:   refs.StringValue(user.Email),
-		ResourceType: constants.AuditResourceTypeUser,
-		ResourceID:   user.ID,
-		IPAddress:    meta.IPAddress,
-		UserAgent:    meta.UserAgent,
-	})
+	p.auditUser(meta, user, constants.AuditLoginSuccessEvent, constants.AuditResourceTypeSession,
+		map[string]string{"login_method": loginMethod})
 	expiresIn := authToken.AccessToken.ExpiresAt - time.Now().Unix()
 	if expiresIn <= 0 {
 		expiresIn = 1

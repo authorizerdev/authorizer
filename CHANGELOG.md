@@ -15,11 +15,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - New metric `authorizer_agent_actions_total{operation, protocol, outcome}`.
   - `--audit-agent-reads=false` skips the entry for successful read-only calls, for deployments where agents check permissions at a high rate. Refused, failed and mutating calls and denied permission checks are always recorded.
 - **Audit logs can be filtered by `actor_type`** (GraphQL, gRPC and REST), and the dashboard has an Actor filter. Its Action filter now lists every event the server writes.
+- **Attacks on user accounts show up in the audit log.** New events:
+  - `user.otp_failed` for a refused TOTP, recovery, email or SMS code, with the factor and the reason.
+  - `user.login_locked` and `user.otp_locked` when failed attempts lock an account, once per lockout.
+  - `token.refresh_reuse_detected` when a rotated refresh token is replayed and its session is revoked, with the `client_id` and `family_id`.
+  - `user.mfa_setup_skipped` when a user declines the optional MFA setup.
+  - `user.login_failed` now says why in its metadata (`bad_password`, `account_revoked` or `mfa_locked`) and also covers logins refused because the account is revoked or its MFA is locked.
 - New metric `authorizer_audit_write_failures_total`. An audit entry that cannot be stored is now logged as an error instead of at debug level.
 
 ### Changed
 
 - **Audit metadata of agent actions is JSON.** The `user.profile_updated`, `user.deactivated` and `user.logout` entries written for an agent used to hold `delegated_user_id=... delegated_user_email=...` as text. They now have the JSON keys `on_behalf_of`, `on_behalf_of_email` and `token_id`. Update log queries that match the old text; existing entries are not rewritten.
+- **`user.email_verified` and `user.phone_verified` are written only when an address is verified.** Every login completed with an MFA code or a magic link used to write one, and no login event. Those logins now write `user.login_success`. Update reports that counted verifications as logins.
 
 ## [2.5.3] - 2026-12-17
 

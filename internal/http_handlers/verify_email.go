@@ -2,6 +2,7 @@ package http_handlers
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -104,7 +105,10 @@ func (h *httpProvider) VerifyEmailHandler() gin.HandlerFunc {
 		// write, in that order. This handler previously reimplemented all of it
 		// and drifted twice; see that function's comment. Only presentation
 		// stays here (redirect vs AuthResponse).
-		verified, err := h.ServiceProvider.ConsumeEmailVerificationToken(c, hostname, tokenInQuery)
+		meta := service.MetaFromGin(c)
+		// Left blank on audit rows, like every other plain HTTP handler's.
+		meta.Protocol = ""
+		verified, err := h.ServiceProvider.ConsumeEmailVerificationToken(c, meta, tokenInQuery)
 		if err != nil {
 			log.Debug().Err(err).Msg("Failed to consume verification token")
 			errorRes["error"] = publicErrorMessage(&log, err)
@@ -132,7 +136,6 @@ func (h *httpProvider) VerifyEmailHandler() gin.HandlerFunc {
 		// entirely for magic-link login and signup email verification - the
 		// GraphQL verify_email mutation's own gate fix (service.VerifyEmail)
 		// never covered this REST path since it's a separate implementation.
-		meta := service.MetaFromGin(c)
 		side := &service.ResponseSideEffects{}
 		withheld, redirectSuffix, gateErr := h.ServiceProvider.EvaluateMFAGateForOAuth(c, meta, side, user)
 		if gateErr != nil {
@@ -321,12 +324,13 @@ func (h *httpProvider) VerifyEmailHandler() gin.HandlerFunc {
 		metrics.RecordAuthEvent(metrics.EventVerifyEmail, metrics.StatusSuccess)
 		metrics.ActiveSessions.Inc()
 		h.AuditProvider.LogEvent(audit.Event{
-			Action:       constants.AuditEmailVerifiedEvent,
+			Action:       constants.AuditLoginSuccessEvent,
 			ActorID:      user.ID,
 			ActorType:    constants.AuditActorTypeUser,
 			ActorEmail:   refs.StringValue(user.Email),
-			ResourceType: constants.AuditResourceTypeUser,
+			ResourceType: constants.AuditResourceTypeSession,
 			ResourceID:   user.ID,
+			Metadata:     fmt.Sprintf(`{"login_method":%q}`, loginMethod),
 			IPAddress:    utils.GetIP(c.Request),
 			UserAgent:    utils.GetUserAgent(c.Request),
 		})

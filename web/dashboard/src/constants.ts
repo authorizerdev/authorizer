@@ -452,6 +452,7 @@ export const auditActionCategories: Record<string, string[]> = {
 	'User Auth': [
 		'user.login_success',
 		'user.login_failed',
+		'user.login_locked',
 		'user.signup',
 		'user.logout',
 		'user.password_changed',
@@ -468,6 +469,9 @@ export const auditActionCategories: Record<string, string[]> = {
 		'user.webauthn_credential_added',
 		'user.webauthn_credential_deleted',
 		'user.mfa_locked',
+		'user.mfa_setup_skipped',
+		'user.otp_failed',
+		'user.otp_locked',
 	],
 	'User Account': [
 		'user.profile_updated',
@@ -503,6 +507,7 @@ export const auditActionCategories: Record<string, string[]> = {
 		'token.issued',
 		'token.refreshed',
 		'token.revoked',
+		'token.refresh_reuse_detected',
 		'token.exchange_failed',
 		'token.client_credentials',
 		'token.client_credentials_failed',

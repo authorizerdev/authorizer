@@ -137,7 +137,7 @@ func (h *httpProvider) handleRefreshTokenReuse(gc *gin.Context, claims map[strin
 	// nothing; the token is still rejected (invalid_grant) by the caller.
 	if familyID == "" {
 		metrics.RecordSecurityEvent("refresh_token_reuse_no_family", "token_endpoint")
-		log.Warn().Msg("refresh token reuse detected on a family-less (legacy) token — no lineage to revoke")
+		log.Warn().Str("user_id", sub).Msg("refresh token reuse detected on a family-less (legacy) token — no lineage to revoke")
 		return
 	}
 
@@ -189,7 +189,20 @@ func (h *httpProvider) handleRefreshTokenReuse(gc *gin.Context, claims map[strin
 		log.Debug().Err(err).Str("session_key", sessionKey).Msg("Failed to revoke live session on refresh token reuse")
 	}
 	metrics.RecordSecurityEvent("refresh_token_reuse", "token_endpoint")
-	log.Warn().Msg("refresh token reuse detected — revoked the compromised token family only")
+	clientID, _ := claims["aud"].(string)
+	log.Warn().Str("user_id", sub).Str("client_id", clientID).Str("family_id", familyID).
+		Msg("refresh token reuse detected — revoked the compromised token family only")
+	metadata, _ := json.Marshal(map[string]string{"client_id": clientID, "family_id": familyID})
+	h.AuditProvider.LogEvent(audit.Event{
+		Action:       constants.AuditRefreshTokenReuseEvent,
+		ActorID:      sub,
+		ActorType:    constants.AuditActorTypeUser,
+		ResourceType: constants.AuditResourceTypeToken,
+		ResourceID:   sub,
+		Metadata:     string(metadata),
+		IPAddress:    utils.GetIP(gc.Request),
+		UserAgent:    utils.GetUserAgent(gc.Request),
+	})
 }
 
 // TokenHandler to handle /oauth/token requests
@@ -849,6 +862,19 @@ func (h *httpProvider) TokenHandler() gin.HandlerFunc {
 		// GORM column default), so gating on it would reject legitimate refreshes.
 		if user.RevokedTimestamp != nil {
 			log.Debug().Str("user_id", userID).Msg("refresh rejected: user revoked")
+			metrics.RecordSecurityEvent("account_revoked", "token_endpoint")
+			metadata, _ := json.Marshal(map[string]string{"reason": "account_revoked", "grant_type": grantType})
+			h.AuditProvider.LogEvent(audit.Event{
+				Action:       constants.AuditLoginFailedEvent,
+				ActorID:      user.ID,
+				ActorType:    constants.AuditActorTypeUser,
+				ActorEmail:   refs.StringValue(user.Email),
+				ResourceType: constants.AuditResourceTypeToken,
+				ResourceID:   user.ID,
+				Metadata:     string(metadata),
+				IPAddress:    utils.GetIP(gc.Request),
+				UserAgent:    utils.GetUserAgent(gc.Request),
+			})
 			gc.JSON(http.StatusUnauthorized, gin.H{
 				"error":             "unauthorized",
 				"error_description": "User is not active",

@@ -374,6 +374,7 @@ func (p *provider) Login(ctx context.Context, meta RequestMetadata, params *mode
 		log.Debug().Str("reason", "account_revoked").Msg("login failed")
 		metrics.RecordAuthEvent(metrics.EventLogin, metrics.StatusFailure)
 		metrics.RecordSecurityEvent("account_revoked", "login_attempt")
+		p.auditLoginFailed(meta, user, passwordLoginMethod(isEmailLogin), auditReasonAccountRevoked)
 		loginPerformDummyPasswordCheck(params.Password)
 		return nil, nil, Unauthenticated(loginGenericErrMsg)
 	}
@@ -505,7 +506,9 @@ func (p *provider) Login(ctx context.Context, meta RequestMetadata, params *mode
 		log.Debug().Err(incErr).Msg("Failed to increment login failed-attempt counter")
 	} else if attempts > loginMaxFailedAttempts {
 		metrics.RecordSecurityEvent("login_locked", "login")
-		log.Warn().Int64("attempts", attempts).Str("ip", meta.IPAddress).Msg("Login locked: too many failed attempts")
+		// Not the request logger: it carries the raw email and phone number.
+		p.Log.Warn().Str("func", "Login").Str("user_id", user.ID).Int64("attempts", attempts).Str("ip", meta.IPAddress).Msg("Login locked: too many failed attempts")
+		p.auditLockout(meta, user, constants.AuditLoginLockedEvent, "password", attempts, loginMaxFailedAttempts)
 		return nil, nil, TooManyRequests(`too many failed attempts, please try again later`)
 	}
 	if user.Password == nil {
@@ -522,16 +525,7 @@ func (p *provider) Login(ctx context.Context, meta RequestMetadata, params *mode
 		log.Debug().Str("reason", "bad_password").Msg("login failed")
 		metrics.RecordAuthEvent(metrics.EventLogin, metrics.StatusFailure)
 		metrics.RecordSecurityEvent("invalid_credentials", "bad_password")
-		p.AuditProvider.LogEvent(audit.Event{
-			Action:   constants.AuditLoginFailedEvent,
-			Protocol: meta.Protocol, ActorID: user.ID,
-			ActorType:    constants.AuditActorTypeUser,
-			ActorEmail:   refs.StringValue(user.Email),
-			ResourceType: constants.AuditResourceTypeUser,
-			ResourceID:   user.ID,
-			IPAddress:    meta.IPAddress,
-			UserAgent:    meta.UserAgent,
-		})
+		p.auditLoginFailed(meta, user, passwordLoginMethod(isEmailLogin), auditReasonBadPassword)
 		return nil, nil, Unauthenticated(loginGenericErrMsg)
 	}
 	// The password is proved: clear the counter so a legitimate user who
@@ -558,6 +552,7 @@ func (p *provider) Login(ctx context.Context, meta RequestMetadata, params *mode
 	// set only by explicit user action (lock_mfa), never inferred here.
 	if user.MFALockedAt != nil {
 		log.Debug().Msg("User's MFA is locked, refusing login")
+		p.auditLoginFailed(meta, user, passwordLoginMethod(isEmailLogin), auditReasonMFALocked)
 		return nil, nil, FailedPrecondition("your account's multi-factor authentication is locked; contact your administrator to regain access")
 	}
 
@@ -863,6 +858,14 @@ func (p *provider) Login(ctx context.Context, meta RequestMetadata, params *mode
 	})
 
 	return res, side, nil
+}
+
+// passwordLoginMethod names the password login for audit metadata.
+func passwordLoginMethod(isEmailLogin bool) string {
+	if isEmailLogin {
+		return constants.AuthRecipeMethodBasicAuth
+	}
+	return constants.AuthRecipeMethodMobileBasicAuth
 }
 
 // mfaFactorSet is the set of a user's verified second factors that a login

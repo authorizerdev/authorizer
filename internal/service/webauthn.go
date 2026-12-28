@@ -8,6 +8,7 @@ import (
 	"github.com/authorizerdev/authorizer/internal/constants"
 	"github.com/authorizerdev/authorizer/internal/cookie"
 	"github.com/authorizerdev/authorizer/internal/graph/model"
+	"github.com/authorizerdev/authorizer/internal/metrics"
 	"github.com/authorizerdev/authorizer/internal/refs"
 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
 	"github.com/gin-gonic/gin"
@@ -161,6 +162,7 @@ func (p *provider) WebauthnRegistrationVerify(ctx context.Context, meta RequestM
 	if err != nil {
 		return nil, nil, err
 	}
+	p.auditMFALogin(meta, user, ssoLogin, auditFactorWebauthn)
 	p.auditSSOCompletion(meta, user, ssoLogin)
 	return res, side, nil
 }
@@ -239,6 +241,8 @@ func (p *provider) WebauthnLoginVerify(ctx context.Context, meta RequestMetadata
 
 	if user.RevokedTimestamp != nil {
 		log.Debug().Msg("User access has been revoked")
+		metrics.RecordSecurityEvent("account_revoked", "webauthn_login")
+		p.auditLoginFailed(meta, user, constants.AuthRecipeMethodWebauthn, auditReasonAccountRevoked)
 		return nil, nil, FailedPrecondition("user access has been revoked")
 	}
 
@@ -251,6 +255,7 @@ func (p *provider) WebauthnLoginVerify(ctx context.Context, meta RequestMetadata
 
 	if user.MFALockedAt != nil {
 		log.Debug().Msg("User's MFA is locked, refusing passkey login")
+		p.auditLoginFailed(meta, user, constants.AuthRecipeMethodWebauthn, auditReasonMFALocked)
 		return nil, nil, FailedPrecondition("your account's multi-factor authentication is locked; contact your administrator to regain access")
 	}
 

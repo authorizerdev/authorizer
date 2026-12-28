@@ -174,7 +174,7 @@ type Provider interface {
 	// implementations of email verification (the GraphQL/gRPC mutation and the
 	// REST handler behind GET /verify_email). See verify_email_core.go for why
 	// it is shared rather than duplicated.
-	ConsumeEmailVerificationToken(ctx context.Context, hostname, rawToken string) (*EmailVerification, error)
+	ConsumeEmailVerificationToken(ctx context.Context, meta RequestMetadata, rawToken string) (*EmailVerification, error)
 
 	// VerifyOTP validates an email/SMS OTP or TOTP/recovery code and logs the
 	// user in. Browser callers get a session cookie via side-effects. Public.
