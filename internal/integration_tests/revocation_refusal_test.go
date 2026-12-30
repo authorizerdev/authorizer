@@ -62,8 +62,8 @@ func TestSilentAuthorizeRefusedByRevocation(t *testing.T) {
 	}
 }
 
-// TestRefusedRefreshKeepsUnrelatedBrowserSession: only a refresh that set the
-// browser session cookie may expire it.
+// TestRefusedRefreshKeepsUnrelatedBrowserSession: only a refresh that
+// would set the browser session cookie may expire it.
 func TestRefusedRefreshKeepsUnrelatedBrowserSession(t *testing.T) {
 	for _, firstParty := range []bool{true, false} {
 		store := &revokingStore{t: t}
@@ -96,7 +96,10 @@ func TestRefusedRefreshKeepsUnrelatedBrowserSession(t *testing.T) {
 			continue
 		}
 		require.NotEmpty(t, cookies)
-		require.Negative(t, cookies[len(cookies)-1].MaxAge, "the session set by this request must be expired")
+		for _, c := range cookies {
+			require.Empty(t, c.Value, "a refused refresh must not send the new session")
+			require.Negative(t, c.MaxAge)
+		}
 	}
 }
 

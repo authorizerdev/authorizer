@@ -2,6 +2,7 @@ package memory_store
 
 import (
 	"errors"
+	"math/rand/v2"
 	"strconv"
 )
 
@@ -14,10 +15,15 @@ const (
 	// revocationTTLSeconds outlives any single revocation or token exchange. It
 	// is also how long a user cannot refresh if a server dies mid-revocation.
 	revocationTTLSeconds = 5 * 60
-	// The counter's low bits count the revocations still running, the rest those
-	// that finished. One key, so both parts change and expire together.
-	revocationFinished    = 1 << 20
+	// The counter's low bits count the revocations still running, the next ones
+	// those that finished, and the rest is random, set once per counter so that
+	// one created after the last expired never repeats its values. One key, so
+	// all parts change and expire together. It stays under 2^53, above which
+	// Redis scripts lose precision.
+	revocationFinished    = 1 << 12
 	revocationRunningMask = revocationFinished - 1
+	revocationGeneration  = 1 << 24
+	revocationGenerations = 1 << 28
 )
 
 // revocationGuard counts each DeleteAllUserSessions on the user's counter, for
@@ -27,7 +33,7 @@ type revocationGuard struct{ Provider }
 
 func (g *revocationGuard) DeleteAllUserSessions(userID string) error {
 	key := revocationKeyPrefix + userID
-	_, startErr := g.IncrementCacheBy(key, 1, revocationTTLSeconds)
+	startErr := g.startRevocation(key)
 	err := g.Provider.DeleteAllUserSessions(userID)
 	if startErr != nil {
 		return errors.Join(startErr, err)
@@ -37,9 +43,24 @@ func (g *revocationGuard) DeleteAllUserSessions(userID string) error {
 	if endErr == nil && count == revocationFinished-1 {
 		// The counter expired meanwhile and took this revocation's start with
 		// it. Put that back, or every running bit stays set.
-		_, endErr = g.IncrementCacheBy(key, 1, revocationTTLSeconds)
+		endErr = g.startRevocation(key)
 	}
 	return errors.Join(err, endErr)
+}
+
+// startRevocation counts one more running revocation.
+func (g *revocationGuard) startRevocation(key string) error {
+	count, err := g.IncrementCacheBy(key, 1, revocationTTLSeconds)
+	if err != nil || (count != 1 && count != revocationFinished) {
+		return err
+	}
+	// A new counter. Until this is added it reads as running, so a watch started
+	// in between can only be refused needlessly.
+	generation := (1 + rand.Int64N(revocationGenerations-1)) * revocationGeneration
+	// Best effort: without it the counter still works but may repeat, while
+	// failing here would leave this revocation counted as running.
+	_, _ = g.IncrementCacheBy(key, generation, revocationTTLSeconds)
+	return nil
 }
 
 // RevocationWatch lets a caller that turns one credential into a new session
@@ -109,9 +130,9 @@ func (w *RevocationWatch) Revoked() (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if now < w.count {
-		// The counter only grows, so the one the watch read has expired. Any
-		// count now is of a revocation that started since.
+	if now/revocationGeneration != w.count/revocationGeneration {
+		// The counter the watch read has expired, or there was none. Any count
+		// now is of a revocation that started since.
 		return now != 0, nil
 	}
 	// A finishing revocation changes the counter too, but one that was already

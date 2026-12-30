@@ -97,3 +97,33 @@ func TestRotationNeverSurvivesRevocation(t *testing.T) {
 		}
 	})
 }
+
+// TestCounterReuseIsNoticed: once the counter has expired, a whole revocation
+// brings a new one to where the old one was. A watch from before must still
+// tell them apart. On every store, since the values are large.
+func TestCounterReuseIsNoticed(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, _ string, store memory_store.Provider) {
+		user := uuid.NewString()
+		require.NoError(t, store.DeleteAllUserSessions(user))
+		w, err := memory_store.WatchRevocations(store, user)
+		require.NoError(t, err)
+		require.NoError(t, store.DeleteAllUserSessions(user))
+		revoked, err := w.Revoked()
+		require.NoError(t, err)
+		require.True(t, revoked, "a second revocation on the same counter")
+
+		require.NoError(t, store.DeleteCache("session_revocations:"+user))
+		require.NoError(t, store.DeleteAllUserSessions(user))
+		w, err = memory_store.WatchRevocations(store, user)
+		require.NoError(t, err)
+		require.NoError(t, store.DeleteCache("session_revocations:"+user))
+		require.NoError(t, store.DeleteAllUserSessions(user))
+		revoked, err = w.Revoked()
+		require.NoError(t, err)
+		require.True(t, revoked, "a revocation on a new counter")
+
+		require.NoError(t, store.SetUserSession("m:"+user, "refresh_token_new", "x", time.Now().Add(time.Minute).Unix()))
+		_, err = memory_store.WatchSession(store, user, "m:"+user, "refresh_token_new")
+		require.NoError(t, err, "no revocation is running")
+	})
+}

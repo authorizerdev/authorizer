@@ -967,7 +967,6 @@ func (h *httpProvider) TokenHandler() gin.HandlerFunc {
 				})
 				return
 			}
-			cookie.SetSession(gc, authToken.FingerPrintHash, h.Config.AppCookieSecure, cookie.ParseSameSite(h.Config.AppCookieSameSite))
 		}
 
 		if err := h.MemoryStoreProvider.SetUserSession(sessionKey, constants.TokenTypeAccessToken+"_"+authToken.FingerPrint, crypto.HashSessionValue(authToken.AccessToken.Token), authToken.AccessToken.ExpiresAt); err != nil {
@@ -1023,6 +1022,9 @@ func (h *httpProvider) TokenHandler() gin.HandlerFunc {
 			}
 			h.respondWatchError(gc, err)
 			return
+		}
+		if setsBrowserSession {
+			cookie.SetSession(gc, authToken.FingerPrintHash, h.Config.AppCookieSecure, cookie.ParseSameSite(h.Config.AppCookieSameSite))
 		}
 		if isRefreshTokenGrant {
 			metrics.RecordAuthEvent(metrics.EventTokenRefresh, metrics.StatusSuccess)
