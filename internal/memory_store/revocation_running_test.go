@@ -1,6 +1,7 @@
 package memory_store
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -51,3 +52,39 @@ func TestWatchSessionRefusesWhileRevocationRuns(t *testing.T) {
 	require.NoError(t, store.DeleteAllUserSessions("running-user"))
 	require.True(t, ran)
 }
+
+// TestCounterExpiringMidRevocationLeavesNoneRunning: a revocation can outlast
+// its counter on a very large store. Finishing it must not then read as one
+// still running, which would refuse the user's exchanges for minutes.
+func TestCounterExpiringMidRevocationLeavesNoneRunning(t *testing.T) {
+	log := zerolog.Nop()
+	backend, err := newBackend(&config.Config{Env: constants.TestEnv}, &Dependencies{Log: &log})
+	require.NoError(t, err)
+	hook := &duringRevocation{Provider: backend}
+	store := &revocationGuard{hook}
+	hook.during = func() { require.NoError(t, store.DeleteCache(revocationKeyPrefix+"slow-user")) }
+	require.NoError(t, store.DeleteAllUserSessions("slow-user"))
+
+	require.NoError(t, store.SetUserSession("m:slow-user", "refresh_token_new", "x", time.Now().Add(time.Minute).Unix()))
+	_, err = WatchSession(store, "slow-user", "m:slow-user", "refresh_token_new")
+	require.NoError(t, err)
+}
+
+// TestFailedRevocationDoesNotBlockTheUser: the counter must be finished even
+// when the delete fails.
+func TestFailedRevocationDoesNotBlockTheUser(t *testing.T) {
+	log := zerolog.Nop()
+	backend, err := newBackend(&config.Config{Env: constants.TestEnv}, &Dependencies{Log: &log})
+	require.NoError(t, err)
+	store := &revocationGuard{&failingRevocation{backend}}
+	require.ErrorIs(t, store.DeleteAllUserSessions("failed-user"), errRevocationFailed)
+	require.NoError(t, store.SetUserSession("m:failed-user", "refresh_token_new", "x", time.Now().Add(time.Minute).Unix()))
+	_, err = WatchSession(store, "failed-user", "m:failed-user", "refresh_token_new")
+	require.NoError(t, err)
+}
+
+var errRevocationFailed = errors.New("simulated: delete failed")
+
+type failingRevocation struct{ Provider }
+
+func (failingRevocation) DeleteAllUserSessions(string) error { return errRevocationFailed }

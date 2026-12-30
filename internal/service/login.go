@@ -428,17 +428,15 @@ func (p *provider) Login(ctx context.Context, meta RequestMetadata, params *mode
 	}
 	// A password change revokes sessions after storing the new hash. Watching
 	// from before the compare ends a login that passed with the old one.
-	watch, err := memory_store.WatchRevocations(p.MemoryStoreProvider, user.ID)
-	if err != nil {
-		log.Debug().Err(err).Msg("Failed to check for session revocations")
-		return nil, nil, err
-	}
+	// A failure here is reported only once the password is proved: before that
+	// it would tell this account apart from an unknown one.
+	watch, watchErr := memory_store.WatchRevocations(p.MemoryStoreProvider, user.ID)
 	side.revocations = watch
-	if watch.Recent() {
+	if watchErr == nil && watch.Recent() {
 		// The record above may predate the change.
-		if user, err = p.StorageProvider.GetUserByID(ctx, user.ID); err != nil {
-			log.Debug().Err(err).Msg("Failed to reload user")
-			return nil, nil, err
+		var current *schemas.User
+		if current, watchErr = p.StorageProvider.GetUserByID(ctx, user.ID); watchErr == nil {
+			user = current
 		}
 	}
 	if user.RevokedTimestamp != nil {
@@ -512,6 +510,10 @@ func (p *provider) Login(ctx context.Context, meta RequestMetadata, params *mode
 		metrics.RecordSecurityEvent("invalid_credentials", "bad_password")
 		p.auditLoginFailed(meta, user, passwordLoginMethod(isEmailLogin), auditReasonBadPassword)
 		return nil, nil, Unauthenticated(loginGenericErrMsg)
+	}
+	if watchErr != nil {
+		log.Debug().Err(watchErr).Msg("Failed to check for session revocations")
+		return nil, nil, watchErr
 	}
 	// The password is proved: clear the counter so a legitimate user who
 	// mistyped a few times starts fresh. Any MFA factor below carries its own

@@ -33,7 +33,12 @@ func (g *revocationGuard) DeleteAllUserSessions(userID string) error {
 		return errors.Join(startErr, err)
 	}
 	// One fewer running, one more finished.
-	_, endErr := g.IncrementCacheBy(key, revocationFinished-1, revocationTTLSeconds)
+	count, endErr := g.IncrementCacheBy(key, revocationFinished-1, revocationTTLSeconds)
+	if endErr == nil && count == revocationFinished-1 {
+		// The counter expired meanwhile and took this revocation's start with
+		// it. Put that back, or every running bit stays set.
+		_, endErr = g.IncrementCacheBy(key, 1, revocationTTLSeconds)
+	}
 	return errors.Join(err, endErr)
 }
 
