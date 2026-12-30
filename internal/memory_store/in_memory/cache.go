@@ -106,7 +106,8 @@ func (c *provider) GetCache(key string) (string, error) {
 	}
 	entry := val.(*cacheEntry)
 	if entry.ExpiresAt < time.Now().Unix() {
-		cacheStore.Delete(key)
+		// Only this entry: a new one may have been written since the load.
+		cacheStore.CompareAndDelete(key, val)
 		return "", nil
 	}
 	return entry.Value, nil
