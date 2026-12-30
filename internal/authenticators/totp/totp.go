@@ -119,7 +119,7 @@ func (p *provider) promotePendingSecret(ctx context.Context, totpModel *schemas.
 	if _, err := p.deps.StorageProvider.UpdateAuthenticator(ctx, totpModel); err != nil {
 		return false, err
 	}
-	_ = p.deps.MemoryStoreProvider.DeleteCacheByPrefix(totpPendingSecretKey(userID))
+	_ = p.deps.MemoryStoreProvider.DeleteCache(totpPendingSecretKey(userID))
 	return true, nil
 }
 

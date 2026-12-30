@@ -200,7 +200,7 @@ func TestDBStoreCacheIsSharedAcrossInstances(t *testing.T) {
 	assert.EqualValues(t, 3, n)
 
 	// Invalidation must clear it everywhere (a correct OTP resets the lockout).
-	require.NoError(t, replicaB.DeleteCacheByPrefix(lockKey))
+	require.NoError(t, replicaB.DeleteCache(lockKey))
 	after, err := replicaA.GetCache(lockKey)
 	require.NoError(t, err)
 	assert.Empty(t, after, "clearing a lockout on one replica must clear it for all")

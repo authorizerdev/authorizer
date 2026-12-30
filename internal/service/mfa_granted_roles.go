@@ -17,9 +17,9 @@ import (
 // configured role list the way login's carried roles request is (they are
 // never in --roles), only added to the issued token.
 //
-// The key sits under mfaRolesKey's prefix on purpose: dropMFARoles clears
-// by that prefix, so every completion endpoint that spends the session also
-// clears these, with no extra call to forget.
+// dropMFARoles clears this key by name along with mfaRolesKey, so every
+// completion endpoint that spends the session also clears these. A new key
+// carried with the MFA session must be added there.
 func mfaGrantedRolesKey(mfaSession string) string {
 	return mfaRolesKey(mfaSession) + ":granted"
 }
@@ -138,8 +138,8 @@ type mfaSSOLogin struct {
 	OrgSlug     string `json:"org_slug"`
 }
 
-// mfaSSOLoginKey sits under mfaRolesKey's prefix like mfaGrantedRolesKey, so
-// dropMFARoles clears it with the rest of the session's carried state.
+// mfaSSOLoginKey holds the interrupted SSO login. Like mfaGrantedRolesKey,
+// dropMFARoles clears it by name with the rest of the session's carried state.
 func mfaSSOLoginKey(mfaSession string) string {
 	return mfaRolesKey(mfaSession) + ":sso"
 }

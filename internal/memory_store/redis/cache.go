@@ -79,27 +79,11 @@ return v`
 	return next, nil
 }
 
-// DeleteCacheByPrefix removes all cache entries whose keys start with the given prefix.
-// Uses SCAN to avoid blocking Redis on large datasets.
-func (p *provider) DeleteCacheByPrefix(prefix string) error {
-	pattern := cachePrefix + prefix + "*"
-	var cursor uint64
-	for {
-		keys, nextCursor, err := p.store.Scan(p.ctx, cursor, pattern, 100).Result()
-		if err != nil {
-			p.dependencies.Log.Debug().Err(err).Msg("Error scanning cache keys from redis")
-			return err
-		}
-		if len(keys) > 0 {
-			if err := p.store.Del(p.ctx, keys...).Err(); err != nil {
-				p.dependencies.Log.Debug().Err(err).Msg("Error deleting cache keys from redis")
-				return err
-			}
-		}
-		cursor = nextCursor
-		if cursor == 0 {
-			break
-		}
+// DeleteCache removes the cache entry at key. A missing key is not an error.
+func (p *provider) DeleteCache(key string) error {
+	if err := p.store.Del(p.ctx, cachePrefix+key).Err(); err != nil {
+		p.dependencies.Log.Debug().Err(err).Msg("Error deleting cache from redis")
+		return err
 	}
 	return nil
 }

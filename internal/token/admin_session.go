@@ -79,5 +79,5 @@ func (p *provider) RevokeAdminSession(sessionID string) error {
 	if sessionID == "" {
 		return nil
 	}
-	return p.dependencies.MemoryStoreProvider.DeleteCacheByPrefix(adminSessionCachePrefix + sessionID)
+	return p.dependencies.MemoryStoreProvider.DeleteCache(adminSessionCachePrefix + sessionID)
 }

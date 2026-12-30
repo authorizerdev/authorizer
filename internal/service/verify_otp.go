@@ -275,7 +275,7 @@ func (p *provider) VerifyOTP(ctx context.Context, meta RequestMetadata, params *
 			return nil, nil, InvalidArgument(`invalid otp`)
 		}
 		// Successful verification clears the failed-attempt counter for this user.
-		if cErr := p.MemoryStoreProvider.DeleteCacheByPrefix(lockKey); cErr != nil {
+		if cErr := p.MemoryStoreProvider.DeleteCache(lockKey); cErr != nil {
 			log.Debug().Err(cErr).Msg("Failed to reset totp failed-attempt counter")
 		}
 		// A recovery code means the authenticator app is likely lost (issue
@@ -384,7 +384,7 @@ func (p *provider) VerifyOTP(ctx context.Context, meta RequestMetadata, params *
 			return nil, nil, FailedPrecondition(mfaLockedErrMsg)
 		}
 		// Successful verification clears the failed-attempt counter for this user.
-		if cErr := p.MemoryStoreProvider.DeleteCacheByPrefix(otpLockKey); cErr != nil {
+		if cErr := p.MemoryStoreProvider.DeleteCache(otpLockKey); cErr != nil {
 			log.Debug().Err(cErr).Msg("Failed to reset otp failed-attempt counter")
 		}
 		if err := p.StorageProvider.DeleteOTP(ctx, otp); err != nil {

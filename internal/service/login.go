@@ -81,7 +81,7 @@ func mfaScopeKey(mfaSession string) string {
 func (p *provider) consumeMFAScope(mfaSession string) []string {
 	scope := p.loadMFAScope(mfaSession)
 	if scope != nil {
-		_ = p.MemoryStoreProvider.DeleteCacheByPrefix(mfaScopeKey(mfaSession))
+		_ = p.MemoryStoreProvider.DeleteCache(mfaScopeKey(mfaSession))
 	}
 	return scope
 }
@@ -182,7 +182,13 @@ func (p *provider) dropMFARoles(mfaSession string) {
 	if mfaSession == "" {
 		return
 	}
-	_ = p.MemoryStoreProvider.DeleteCacheByPrefix(mfaRolesKey(mfaSession))
+	for _, key := range []string{
+		mfaRolesKey(mfaSession),
+		mfaGrantedRolesKey(mfaSession),
+		mfaSSOLoginKey(mfaSession),
+	} {
+		_ = p.MemoryStoreProvider.DeleteCache(key)
+	}
 }
 
 // resolveLoginRoles returns the roles a password login issues: the requested
@@ -462,7 +468,7 @@ func (p *provider) Login(ctx context.Context, meta RequestMetadata, params *mode
 	// The password is proved: clear the counter so a legitimate user who
 	// mistyped a few times starts fresh. Any MFA factor below carries its own
 	// independent lockout.
-	if cErr := p.MemoryStoreProvider.DeleteCacheByPrefix(loginLockKey); cErr != nil {
+	if cErr := p.MemoryStoreProvider.DeleteCache(loginLockKey); cErr != nil {
 		log.Debug().Err(cErr).Msg("Failed to reset login failed-attempt counter")
 	}
 	// The contact must be proved before the login goes on. Only now, with the
