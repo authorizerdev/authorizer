@@ -89,9 +89,6 @@ func TestMemoryStoreProvider(t *testing.T) {
 	for _, storeType := range memoryStoreTypesForTest() {
 		t.Run("should test memory store provider for "+storeType, func(t *testing.T) {
 			p, err := newTestMemoryStore(t, storeType)
-			if storeType == memoryStoreTypeRedis && err != nil {
-				t.Skipf("skipping redis memory store test (is Redis running on localhost:6380?): %v", err)
-			}
 			require.NoError(t, err)
 			require.NotNil(t, p)
 			err = p.SetUserSession("auth_provider:123", "session_token_key", "test_hash123", time.Now().Add(60*time.Second).Unix())

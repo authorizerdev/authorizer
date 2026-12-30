@@ -75,6 +75,7 @@ make test-all-db          # All 15 DBs via Docker (postgres, serenedb, surrealdb
 make smoke                # Release e2e smoke tests (build tag `smoke`, 5m timeout)
 
 # Single-DB targets (each spins up Docker, runs tests, tears down)
+make test-redis           # Redis memory-store tests (also runs in CI)
 make test-postgres
 make test-serenedb
 make test-surrealdb

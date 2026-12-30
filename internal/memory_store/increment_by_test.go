@@ -18,9 +18,6 @@ func TestIncrementCacheByContract(t *testing.T) {
 	for _, storeType := range memoryStoreTypesForTest() {
 		t.Run(storeType, func(t *testing.T) {
 			p, err := newTestMemoryStore(t, storeType)
-			if storeType == memoryStoreTypeRedis && err != nil {
-				t.Skipf("skipping redis: %v", err)
-			}
 			require.NoError(t, err)
 			key := "incr-by-" + uuid.NewString()
 
