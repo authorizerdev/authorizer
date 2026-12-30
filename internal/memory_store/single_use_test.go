@@ -29,9 +29,6 @@ func TestGetAndRemoveStateIsSingleUse(t *testing.T) {
 	for _, storeType := range memoryStoreTypesForTest() {
 		t.Run(storeType, func(t *testing.T) {
 			p, err := newTestMemoryStore(t, storeType)
-			if storeType == memoryStoreTypeRedis && err != nil {
-				t.Skipf("skipping redis (is Redis running on localhost:6380?): %v", err)
-			}
 			require.NoError(t, err)
 
 			const rounds = 40
@@ -89,9 +86,6 @@ func TestClaimRefreshTokenIsSingleUse(t *testing.T) {
 	for _, storeType := range memoryStoreTypesForTest() {
 		t.Run(storeType, func(t *testing.T) {
 			p, err := newTestMemoryStore(t, storeType)
-			if storeType == memoryStoreTypeRedis && err != nil {
-				t.Skipf("skipping redis (is Redis running on localhost:6380?): %v", err)
-			}
 			require.NoError(t, err)
 
 			const rounds = 40
@@ -146,9 +140,6 @@ func TestClaimRefreshTokenIsIdempotentlyFalse(t *testing.T) {
 	for _, storeType := range memoryStoreTypesForTest() {
 		t.Run(storeType, func(t *testing.T) {
 			p, err := newTestMemoryStore(t, storeType)
-			if storeType == memoryStoreTypeRedis && err != nil {
-				t.Skipf("skipping redis: %v", err)
-			}
 			require.NoError(t, err)
 
 			claimed, err := p.ClaimRefreshToken("basic_auth:nobody", uuid.New().String())
@@ -257,9 +248,6 @@ func TestSetCacheNXIsSingleUse(t *testing.T) {
 	for _, storeType := range memoryStoreTypesForTest() {
 		t.Run(storeType, func(t *testing.T) {
 			p, err := newTestMemoryStore(t, storeType)
-			if storeType == memoryStoreTypeRedis && err != nil {
-				t.Skipf("skipping redis (is Redis running on localhost:6380?): %v", err)
-			}
 			require.NoError(t, err)
 
 			const rounds = 40
@@ -312,9 +300,6 @@ func TestSetCacheNXRejectsASecondClaim(t *testing.T) {
 	for _, storeType := range memoryStoreTypesForTest() {
 		t.Run(storeType, func(t *testing.T) {
 			p, err := newTestMemoryStore(t, storeType)
-			if storeType == memoryStoreTypeRedis && err != nil {
-				t.Skipf("skipping redis (is Redis running on localhost:6380?): %v", err)
-			}
 			require.NoError(t, err)
 
 			key := "saml_assertion:org:" + uuid.New().String()
@@ -343,9 +328,6 @@ func TestSetCacheNXReclaimsAnExpiredKey(t *testing.T) {
 	for _, storeType := range memoryStoreTypesForTest() {
 		t.Run(storeType, func(t *testing.T) {
 			p, err := newTestMemoryStore(t, storeType)
-			if storeType == memoryStoreTypeRedis && err != nil {
-				t.Skipf("skipping redis (is Redis running on localhost:6380?): %v", err)
-			}
 			require.NoError(t, err)
 
 			key := "saml_assertion:org:" + uuid.New().String()
@@ -377,9 +359,6 @@ func TestSetCacheNXRejectsLegacyRandomIDRow(t *testing.T) {
 	for _, storeType := range memoryStoreTypesForTest() {
 		t.Run(storeType, func(t *testing.T) {
 			p, err := newTestMemoryStore(t, storeType)
-			if storeType == memoryStoreTypeRedis && err != nil {
-				t.Skipf("skipping redis (is Redis running on localhost:6380?): %v", err)
-			}
 			require.NoError(t, err)
 
 			key := "saml_assertion:org:" + uuid.New().String()

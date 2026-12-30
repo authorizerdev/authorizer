@@ -14,6 +14,7 @@ MARIADB_IMAGE := mariadb:11
 SQLSERVER_IMAGE := mcr.microsoft.com/mssql/server:2022-latest
 SERENEDB_IMAGE := serenedb/serenedb:26.11.2
 SURREALDB_IMAGE := surrealdb/surrealdb:v4.0.1
+REDIS_IMAGE := redis:7.4-alpine
 SQLSERVER_PASSWORD := Str0ng!Passw0rd
 
 .PHONY: all bootstrap build build-app build-dashboard build-local-image build-push-image trivy-scan
@@ -198,6 +199,18 @@ test-mariadb: test-cleanup-mariadb
 	docker rm -vf authorizer_mariadb; \
 	exit $$status
 
+# The tests that depend on how Redis stores and matches keys. `make test` runs
+# them on the in-memory and DB-backed stores only.
+test-redis: test-cleanup-redis
+	docker run -d --name authorizer_redis -p 6380:6379 $(REDIS_IMAGE)
+	timeout=30; until docker exec authorizer_redis redis-cli ping >/dev/null 2>&1; do \
+		timeout=$$((timeout - 1)); [ $$timeout -gt 0 ] || break; sleep 1; done; \
+	TEST_ENABLE_REDIS=1 go test -count=1 -p 1 -v -timeout 10m \
+		./internal/memory_store/... ./internal/service/ ./internal/token/; \
+	status=$$?; \
+	docker rm -vf authorizer_redis; \
+	exit $$status
+
 test-sqlite:
 	go clean --testcache && TEST_DBS="sqlite" $(GO_TEST_ALL)
 
@@ -371,6 +384,8 @@ test-cleanup:
 	-docker rm -vf authorizer_couchbase
 	-docker rm -vf authorizer_redis
 
+test-cleanup-redis:
+	-docker rm -vf authorizer_redis
 test-cleanup-postgres:
 	-docker rm -vf authorizer_postgres
 test-cleanup-serenedb:
