@@ -109,6 +109,11 @@ func (w *RevocationWatch) Revoked() (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	if now < w.count {
+		// The counter only grows, so the one the watch read has expired. Any
+		// count now is of a revocation that started since.
+		return now != 0, nil
+	}
 	// A finishing revocation changes the counter too, but one that was already
 	// running when the watch started is not a new one.
 	return started(now) != started(w.count), nil

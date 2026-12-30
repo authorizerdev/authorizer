@@ -88,3 +88,31 @@ var errRevocationFailed = errors.New("simulated: delete failed")
 type failingRevocation struct{ Provider }
 
 func (failingRevocation) DeleteAllUserSessions(string) error { return errRevocationFailed }
+
+// TestCounterExpiryIsNotARevocation: the counter of a finished revocation may
+// expire during a later exchange. That alone ends nothing, but a revocation
+// starting right after it must still be seen.
+func TestCounterExpiryIsNotARevocation(t *testing.T) {
+	log := zerolog.Nop()
+	backend, err := newBackend(&config.Config{Env: constants.TestEnv}, &Dependencies{Log: &log})
+	require.NoError(t, err)
+	hook := &duringRevocation{Provider: backend, during: func() {}}
+	store := &revocationGuard{hook}
+	const user = "expiry-user"
+	require.NoError(t, store.DeleteAllUserSessions(user))
+	w, err := WatchRevocations(store, user)
+	require.NoError(t, err)
+	require.True(t, w.Recent())
+
+	require.NoError(t, store.DeleteCache(revocationKeyPrefix+user))
+	revoked, err := w.Revoked()
+	require.NoError(t, err)
+	require.False(t, revoked)
+
+	hook.during = func() {
+		revoked, err := w.Revoked()
+		require.NoError(t, err)
+		require.True(t, revoked, "a revocation after the expiry was missed")
+	}
+	require.NoError(t, store.DeleteAllUserSessions(user))
+}

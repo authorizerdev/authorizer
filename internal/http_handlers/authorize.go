@@ -824,10 +824,19 @@ func (h *httpProvider) AuthorizeHandler() gin.HandlerFunc {
 			sessionKey = claims.LoginMethod + ":" + user.ID
 		}
 
+		// refuseRevoked answers a request whose session was revoked, or cannot be
+		// checked, as one without a session.
+		refuseRevoked := func(err error) {
+			log.Debug().Err(err).Msg("Session is revoked or cannot be checked")
+			if prompt == "none" {
+				promptNoneLoginRequired("session revoked")
+				return
+			}
+			handleResponse(gc, responseMode, authURL, redirectURI, loginError, http.StatusOK)
+		}
 		watch, err := memory_store.WatchSession(h.MemoryStoreProvider, user.ID, sessionKey, constants.TokenTypeSessionToken+"_"+claims.Nonce)
 		if err != nil {
-			log.Debug().Err(err).Msg("Session is revoked or cannot be checked")
-			handleResponse(gc, responseMode, authURL, redirectURI, loginError, http.StatusOK)
+			refuseRevoked(err)
 			return
 		}
 
@@ -892,8 +901,7 @@ func (h *httpProvider) AuthorizeHandler() gin.HandlerFunc {
 				return
 			}
 			if err := watch.EndIfRevoked(sessionKey, authToken.FingerPrint); err != nil {
-				log.Debug().Err(err).Msg("Sessions were revoked during rollover")
-				handleResponse(gc, responseMode, authURL, redirectURI, loginError, http.StatusOK)
+				refuseRevoked(err)
 				return
 			}
 			cookie.SetSession(gc, authToken.FingerPrintHash, h.Config.AppCookieSecure, cookie.ParseSameSite(h.Config.AppCookieSameSite))
@@ -979,8 +987,7 @@ func (h *httpProvider) AuthorizeHandler() gin.HandlerFunc {
 				return
 			}
 			if err := watch.EndIfRevoked(sessionKey, authToken.FingerPrint); err != nil {
-				log.Debug().Err(err).Msg("Sessions were revoked during rollover")
-				handleResponse(gc, responseMode, authURL, redirectURI, loginError, http.StatusOK)
+				refuseRevoked(err)
 				return
 			}
 			cookie.SetSession(gc, authToken.FingerPrintHash, h.Config.AppCookieSecure, cookie.ParseSameSite(h.Config.AppCookieSameSite))
@@ -1069,8 +1076,7 @@ func (h *httpProvider) AuthorizeHandler() gin.HandlerFunc {
 			}
 
 			if err := watch.EndIfRevoked(sessionKey, newSessionTokenData.Nonce); err != nil {
-				log.Debug().Err(err).Msg("Sessions were revoked during rollover")
-				handleResponse(gc, responseMode, authURL, redirectURI, loginError, http.StatusOK)
+				refuseRevoked(err)
 				return
 			}
 			cookie.SetSession(gc, newSessionToken, h.Config.AppCookieSecure, cookie.ParseSameSite(h.Config.AppCookieSameSite))
@@ -1143,8 +1149,7 @@ func (h *httpProvider) AuthorizeHandler() gin.HandlerFunc {
 			}
 
 			if err := watch.EndIfRevoked(sessionKey, authToken.FingerPrint); err != nil {
-				log.Debug().Err(err).Msg("Sessions were revoked during rollover")
-				handleResponse(gc, responseMode, authURL, redirectURI, loginError, http.StatusOK)
+				refuseRevoked(err)
 				return
 			}
 			cookie.SetSession(gc, authToken.FingerPrintHash, h.Config.AppCookieSecure, cookie.ParseSameSite(h.Config.AppCookieSameSite))
@@ -1208,8 +1213,7 @@ func (h *httpProvider) AuthorizeHandler() gin.HandlerFunc {
 			}
 
 			if err := watch.EndIfRevoked(sessionKey, authToken.FingerPrint); err != nil {
-				log.Debug().Err(err).Msg("Sessions were revoked during rollover")
-				handleResponse(gc, responseMode, authURL, redirectURI, loginError, http.StatusOK)
+				refuseRevoked(err)
 				return
 			}
 			cookie.SetSession(gc, authToken.FingerPrintHash, h.Config.AppCookieSecure, cookie.ParseSameSite(h.Config.AppCookieSameSite))

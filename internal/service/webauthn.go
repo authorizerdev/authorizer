@@ -117,6 +117,17 @@ func (p *provider) WebauthnRegistrationVerify(ctx context.Context, meta RequestM
 	if params.Name != nil {
 		name = strings.TrimSpace(refs.StringValue(params.Name))
 	}
+	if sessionAuthenticated {
+		// Before the passkey is stored: a refused login must not enrol one.
+		mfaSession, err := cookie.GetMfaSession(&gin.Context{Request: meta.Request})
+		if err != nil {
+			return nil, nil, Unauthenticated(`invalid session`)
+		}
+		if err := p.watchMFASession(side, user.ID, mfaSession); err != nil {
+			log.Debug().Err(err).Msg("Mfa session is revoked or cannot be checked")
+			return nil, nil, err
+		}
+	}
 	cred, err := p.WebAuthnProvider.FinishRegistration(ctx, meta.HostURL, user, name, params.Credential)
 	if err != nil {
 		log.Debug().Err(err).Msg("Failed to finish registration")
@@ -143,10 +154,6 @@ func (p *provider) WebauthnRegistrationVerify(ctx context.Context, meta RequestM
 	loginMethod := constants.AuthRecipeMethodWebauthn
 	var ssoLogin *mfaSSOLogin
 	if mfaSession, sErr := cookie.GetMfaSession(gc); sErr == nil {
-		if err := p.watchMFASession(side, user.ID, mfaSession); err != nil {
-			log.Debug().Err(err).Msg("Mfa session is revoked or cannot be checked")
-			return nil, nil, err
-		}
 		carriedRoles, err = p.carriedMFARoles(mfaSession, user)
 		if err != nil {
 			log.Debug().Err(err).Msg("Failed to resolve carried mfa roles")

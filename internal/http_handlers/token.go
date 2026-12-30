@@ -957,7 +957,8 @@ func (h *httpProvider) TokenHandler() gin.HandlerFunc {
 		// tokens. Any other client is an application the user granted some
 		// scopes to, and a resource-bound grant is for that resource only: a
 		// session cookie would give either one the user's whole account.
-		if isRefreshTokenGrant && resolvedClient.ClientID == h.Config.ClientID && resource == "" {
+		setsBrowserSession := isRefreshTokenGrant && resolvedClient.ClientID == h.Config.ClientID && resource == ""
+		if setsBrowserSession {
 			if err := h.MemoryStoreProvider.SetUserSession(sessionKey, constants.TokenTypeSessionToken+"_"+authToken.FingerPrint, crypto.HashSessionValue(authToken.FingerPrintHash), authToken.SessionTokenExpiresAt); err != nil {
 				log.Debug().Err(err).Msg("Error persisting session token")
 				gc.JSON(http.StatusServiceUnavailable, gin.H{
@@ -1017,7 +1018,7 @@ func (h *httpProvider) TokenHandler() gin.HandlerFunc {
 			}
 		}
 		if err := watch.EndIfRevoked(sessionKey, authToken.FingerPrint); err != nil {
-			if isRefreshTokenGrant {
+			if setsBrowserSession {
 				cookie.DeleteSession(gc, h.Config.AppCookieSecure, cookie.ParseSameSite(h.Config.AppCookieSameSite))
 			}
 			h.respondWatchError(gc, err)

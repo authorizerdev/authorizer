@@ -18,6 +18,7 @@ import (
 	"github.com/authorizerdev/authorizer/internal/memory_store"
 	"github.com/authorizerdev/authorizer/internal/refs"
 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
+	"github.com/authorizerdev/authorizer/internal/token"
 	"github.com/authorizerdev/authorizer/internal/utils"
 )
 
@@ -67,13 +68,19 @@ func (p *provider) resolveOTPSetupCaller(ctx context.Context, meta RequestMetada
 	if oldSession == "" {
 		// The session is armed from the caller's own token instead.
 		watch, err := memory_store.WatchLive(p.MemoryStoreProvider, user.ID, func() error {
-			if tokenData, err := p.callerTokenData(ctx, meta); err != nil || tokenData == nil || tokenData.UserID != user.ID {
+			// Not callerTokenData: over gRPC and REST that returns the caller
+			// resolved before the watch started.
+			tokenData, err := p.TokenProvider.GetUserIDFromSessionOrAccessToken(&gin.Context{Request: meta.Request})
+			if errors.Is(err, token.ErrTemporarilyUnavailable) {
+				return err
+			}
+			if err != nil || tokenData == nil || tokenData.UserID != user.ID {
 				return memory_store.ErrRevoked
 			}
 			return nil
 		})
-		if errors.Is(err, memory_store.ErrRevoked) {
-			return nil, Unauthenticated(`unauthorized`)
+		if errors.Is(err, memory_store.ErrRevoked) || errors.Is(err, token.ErrTemporarilyUnavailable) {
+			return nil, callerError(err)
 		}
 		if err != nil {
 			return nil, err

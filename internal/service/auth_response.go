@@ -110,25 +110,6 @@ func (p *provider) issueAuthResponse(ctx context.Context, meta RequestMetadata, 
 		}
 	}
 
-	asyncutil.Go(p.Log, func() {
-		ctx := context.WithoutCancel(ctx)
-		if isSignUp {
-			_ = p.EventsProvider.RegisterEvent(ctx, constants.UserSignUpWebhookEvent, loginMethod, user)
-			// User is also logged in with signup
-			_ = p.EventsProvider.RegisterEvent(ctx, constants.UserLoginWebhookEvent, loginMethod, user)
-		} else {
-			_ = p.EventsProvider.RegisterEvent(ctx, constants.UserLoginWebhookEvent, loginMethod, user)
-		}
-
-		if err := p.StorageProvider.AddSession(ctx, &schemas.Session{
-			UserID:    user.ID,
-			UserAgent: meta.UserAgent,
-			IP:        meta.IPAddress,
-		}); err != nil {
-			log.Debug().Err(err).Msg("Failed to add session")
-		}
-	})
-
 	authTokenExpiresIn := authToken.AccessToken.ExpiresAt - time.Now().Unix()
 	if authTokenExpiresIn <= 0 {
 		authTokenExpiresIn = 1
@@ -162,5 +143,24 @@ func (p *provider) issueAuthResponse(ctx context.Context, meta RequestMetadata, 
 			return nil, err
 		}
 	}
+
+	asyncutil.Go(p.Log, func() {
+		ctx := context.WithoutCancel(ctx)
+		if isSignUp {
+			_ = p.EventsProvider.RegisterEvent(ctx, constants.UserSignUpWebhookEvent, loginMethod, user)
+			// User is also logged in with signup
+			_ = p.EventsProvider.RegisterEvent(ctx, constants.UserLoginWebhookEvent, loginMethod, user)
+		} else {
+			_ = p.EventsProvider.RegisterEvent(ctx, constants.UserLoginWebhookEvent, loginMethod, user)
+		}
+
+		if err := p.StorageProvider.AddSession(ctx, &schemas.Session{
+			UserID:    user.ID,
+			UserAgent: meta.UserAgent,
+			IP:        meta.IPAddress,
+		}); err != nil {
+			log.Debug().Err(err).Msg("Failed to add session")
+		}
+	})
 	return res, nil
 }
