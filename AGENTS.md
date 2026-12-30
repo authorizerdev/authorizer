@@ -102,6 +102,7 @@ make test-cleanup-sqlserver
 **Test env vars**:
 - `TEST_DBS` — comma-separated list for storage provider tests (e.g. `sqlite`, `postgres,mongodb`). Defaults to all when unset in storage tests.
 - `TEST_ENABLE_REDIS=1` — include Redis memory_store tests (skipped by default).
+- `TEST_ENABLE_REDIS_CLUSTER=1` — include the Redis Cluster test; start the cluster first with `scripts/redis-cluster.sh`.
 
 **Single test** (integration tests use SQLite via `getTestConfig()`):
 

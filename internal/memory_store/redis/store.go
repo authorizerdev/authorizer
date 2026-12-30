@@ -1,10 +1,13 @@
 package redis
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
+
+	goredis "github.com/redis/go-redis/v9"
 
 	"github.com/authorizerdev/authorizer/internal/constants"
 	"github.com/authorizerdev/authorizer/internal/memory_store/memerr"
@@ -84,18 +87,30 @@ func (p *provider) DeleteUserSession(userId, key string) error {
 // Pending MFA sessions are keyed "<mfaSessionPrefix><userID>:<key>"; neither
 // glob above matches those, so they have their own.
 //
-// A failed scan or delete does not stop the rest; every failure is reported.
+// A failed scan or delete does not stop the rest, and any failure is reported.
 func (p *provider) DeleteAllUserSessions(userID string) error {
 	patterns := []string{
 		fmt.Sprintf("*:%s:*", userID),                   // "<loginMethod>:<userID>:<type>_<nonce>"
 		fmt.Sprintf("%s:*", userID),                     // legacy: keyed directly by user id
 		fmt.Sprintf("%s%s:*", mfaSessionPrefix, userID), // pending MFA sessions
 	}
+	// SCAN covers only the node it is sent to, and a cluster client sends it to
+	// a random one, so on a cluster every master has to be scanned.
+	if cluster, ok := p.store.(*goredis.ClusterClient); ok {
+		return cluster.ForEachMaster(p.ctx, func(_ context.Context, node *goredis.Client) error {
+			return p.deleteMatching(node, patterns)
+		})
+	}
+	return p.deleteMatching(p.store, patterns)
+}
+
+// deleteMatching deletes every key on node that matches one of patterns.
+func (p *provider) deleteMatching(node RedisClient, patterns []string) error {
 	var errs []error
 	for _, pattern := range patterns {
 		var cursor uint64
 		for {
-			keys, nextCursor, err := p.store.Scan(p.ctx, cursor, pattern, 100).Result()
+			keys, nextCursor, err := node.Scan(p.ctx, cursor, pattern, 100).Result()
 			if err != nil {
 				p.dependencies.Log.Debug().Err(err).Msg("Error scanning user sessions from redis")
 				errs = append(errs, err)
