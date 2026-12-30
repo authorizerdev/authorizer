@@ -50,22 +50,44 @@ func (p *provider) Client() RedisClient {
 	return p.store
 }
 
+// clusterOptions builds the options for a Redis Cluster from the comma-separated
+// --redis-url: a full URL for the first node, then host:port for the others. The
+// first URL's credentials and TLS setting (rediss://) apply to every node.
+func clusterOptions(nodes []string) (*redis.ClusterOptions, error) {
+	opt, err := redis.ParseURL(nodes[0])
+	if err != nil {
+		return nil, err
+	}
+	if opt.TLSConfig != nil {
+		// ParseURL pins the first node's name. Left empty, each node's
+		// certificate is checked against the address it is dialled at.
+		opt.TLSConfig.ServerName = ""
+	}
+	return &redis.ClusterOptions{
+		Addrs:       append([]string{opt.Addr}, nodes[1:]...),
+		Username:    opt.Username,
+		Password:    opt.Password,
+		TLSConfig:   opt.TLSConfig,
+		DialTimeout: dialTimeout,
+	}, nil
+}
+
 // NewRedisProvider returns a new redis provider
 func NewRedisProvider(cfg *config.Config, deps *Dependencies) (*provider, error) {
 	redisURLHostPortsList := strings.Split(cfg.RedisURL, ",")
 	if len(redisURLHostPortsList) > 1 {
-		opt, err := redis.ParseURL(redisURLHostPortsList[0])
+		clusterOpt, err := clusterOptions(redisURLHostPortsList)
 		if err != nil {
 			deps.Log.Debug().Err(err).Msg("error parsing redis url")
 			return nil, err
 		}
-		urls := []string{opt.Addr}
-		urlList := redisURLHostPortsList[1:]
-		urls = append(urls, urlList...)
-		clusterOpt := &redis.ClusterOptions{Addrs: urls, DialTimeout: dialTimeout}
 		rdb := redis.NewClusterClient(clusterOpt)
 		ctx := context.Background()
-		_, err = rdb.Ping(ctx).Result()
+		// Bounded as a whole: retries across nodes otherwise multiply dialTimeout,
+		// and rediss:// against a plaintext cluster hangs until every one expires.
+		pingCtx, cancel := context.WithTimeout(ctx, dialTimeout)
+		defer cancel()
+		_, err = rdb.Ping(pingCtx).Result()
 		if err != nil {
 			deps.Log.Debug().Err(err).Msg("error connecting to redis")
 			return nil, err
