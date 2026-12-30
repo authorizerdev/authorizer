@@ -5,6 +5,34 @@ All notable changes to Authorizer will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.5] - Unreleased
+
+A security and performance release for deployments that use Redis, above all Redis Cluster. It also closes a gap, on every session store, through which a session could outlive a password change. **Upgrade every deployment**, and with Redis Cluster read the upgrade notes below first: a server whose `--redis-url` does not match the cluster no longer starts.
+
+### Security
+
+- **Ending a user's sessions reaches every node of a Redis Cluster** ([#1017](https://github.com/authorizerdev/authorizer/pull/1017)). A password reset, revoking a user's access and SCIM deactivation searched only one node and still reported success, so sessions stored on the others stayed active.
+- **Redis Cluster connections use the TLS setting and credentials of `--redis-url`** ([#1018](https://github.com/authorizerdev/authorizer/pull/1018)). With more than one address in the URL, `rediss://`, the username and the password were ignored, so the server connected without encryption and without logging in.
+- **A session refreshed during a password change ends with the others** ([#1020](https://github.com/authorizerdev/authorizer/pull/1020)). Ending a user's sessions takes time, seconds on a large Redis, and a token, code, session or MFA step exchanged meanwhile could yield a new session that stayed active. The exchange is now refused. Sign-ins through social providers, SSO, SAML, passkeys and magic links are not covered.
+- **A made-up MFA cookie no longer makes Redis search every key** ([#1019](https://github.com/authorizerdev/authorizer/pull/1019)). Anyone could trigger that search without signing in. A `*` in the cookie is no longer treated as a wildcard either.
+
+### Fixed
+
+- **Logging in no longer scans all of Redis** ([#1016](https://github.com/authorizerdev/authorizer/pull/1016)). Every login with a correct password walked the whole key space. In our tests with 4 million keys, a login went from 5.6 to 10 seconds to about 0.2.
+- **MFA steps that identify the user by cookie alone work on Redis Cluster** ([#1019](https://github.com/authorizerdev/authorizer/pull/1019)). They failed whenever the session was stored on another node than the one searched.
+- **The database session store clears all of a login's pending MFA data at once** ([#1016](https://github.com/authorizerdev/authorizer/pull/1016)). Two of three entries used to stay until they expired.
+
+### Changed
+
+- The OpenTelemetry libraries are updated to 1.48.0 ([#1013](https://github.com/authorizerdev/authorizer/pull/1013)).
+
+### Upgrade notes
+
+- **Redis Cluster:** check that `--redis-url` matches your cluster before upgrading. The scheme, username and password of the first address now apply to every node. `rediss://` with a cluster that does not use TLS, a certificate that does not cover the address of each node, or a password the cluster refuses stops the server from starting. With a single Redis address nothing changes.
+- **Users completing MFA during the upgrade may need to sign in again.** Upgrade at a quiet time if possible. Users who are already signed in are not affected.
+- **Apps that refresh a token while the user's password is being changed must sign in again.** While a user's sessions are being ended, that user cannot refresh a token, complete MFA or continue through `/authorize`. If a server stops in the middle of it, this lasts up to five minutes.
+- **The protection during password changes takes full effect once every server is upgraded.** Several servers that share a database as their session store, without Redis, can still miss a password change in rare cases. Use Redis when you run more than one server.
+
 ## [2.5.4] - 2026-12-28
 
 A security release. It fixes ways around the second factor, account recovery and the binding of OAuth codes and tokens to their client, and adds audit logging for agents, clients and attacks on accounts. **Upgrade every deployment running 2.5.3 or earlier**, and read the upgrade notes below before you deploy.
