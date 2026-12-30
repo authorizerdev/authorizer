@@ -61,6 +61,8 @@ func newStore(t *testing.T, backend string) memory_store.Provider {
 		cfg.DatabaseURL = filepath.Join(dir, "storetest.db")
 		deps.StorageProvider, err = storage.New(cfg, &storage.Dependencies{Log: &log})
 		require.NoError(t, err)
+		// Runs before the directory above is removed.
+		t.Cleanup(func() { _ = deps.StorageProvider.Close() })
 	}
 	store, err := memory_store.New(cfg, deps)
 	require.NoError(t, err, "cannot open the %s memory store", backend)
