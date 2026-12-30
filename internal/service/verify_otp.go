@@ -157,6 +157,11 @@ func (p *provider) VerifyOTP(ctx context.Context, meta RequestMetadata, params *
 		}
 	}
 
+	if err := p.watchMFASession(side, user.ID, mfaSession); err != nil {
+		log.Debug().Err(err).Msg("Mfa session is revoked or cannot be checked")
+		return nil, nil, err
+	}
+
 	// A TOTP or recovery code is a second factor, so it needs a session that
 	// proves a first one. A Challenge session proves only that a code was sent
 	// to the account.

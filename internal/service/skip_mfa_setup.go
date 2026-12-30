@@ -74,6 +74,11 @@ func (p *provider) SkipMFASetup(ctx context.Context, meta RequestMetadata, param
 		}
 	}
 
+	if err := p.watchMFASession(side, user.ID, mfaSession); err != nil {
+		log.Debug().Err(err).Msg("Mfa session is revoked or cannot be checked")
+		return nil, nil, err
+	}
+
 	// The account may have been locked since this session was armed.
 	if user.MFALockedAt != nil {
 		log.Debug().Msg("User's MFA is locked, refusing to skip setup")

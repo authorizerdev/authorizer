@@ -19,6 +19,7 @@ import (
 	"github.com/authorizerdev/authorizer/internal/constants"
 	"github.com/authorizerdev/authorizer/internal/cookie"
 	"github.com/authorizerdev/authorizer/internal/crypto"
+	"github.com/authorizerdev/authorizer/internal/memory_store"
 	"github.com/authorizerdev/authorizer/internal/metrics"
 	"github.com/authorizerdev/authorizer/internal/parsers"
 	"github.com/authorizerdev/authorizer/internal/refs"
@@ -358,6 +359,7 @@ func (h *httpProvider) TokenHandler() gin.HandlerFunc {
 		var roles, scope []string
 		loginMethod := ""
 		sessionKey := ""
+		var watch *memory_store.RevocationWatch
 		resource := ""       // RFC 8707 resource bound to the auth code; becomes the access token aud
 		oidcNonce := ""      // OIDC nonce from the original /authorize request
 		authTime := int64(0) // End-User's actual last authentication (OIDC Core §2 auth_time); 0 = unknown, CreateIDToken falls back to time.Now()
@@ -583,6 +585,10 @@ func (h *httpProvider) TokenHandler() gin.HandlerFunc {
 				sessionKey = loginMethod + ":" + userID
 			}
 
+			if watch = h.watchSession(gc, userID, sessionKey, constants.TokenTypeSessionToken+"_"+claims.Nonce); watch == nil {
+				return
+			}
+
 			// NOTE: Do NOT delete the user's browser session here. The
 			// /authorize endpoint already performed session rollover when it
 			// created the authorization code. The /oauth/token endpoint is
@@ -806,6 +812,9 @@ func (h *httpProvider) TokenHandler() gin.HandlerFunc {
 			// would let two concurrent requests both mint before either claimed,
 			// which is the very defect this closes. A rare forced re-auth is the
 			// right trade against handing one refresh token to two holders.
+			if watch = h.watchSession(gc, userID, sessionKey, constants.TokenTypeRefreshToken+"_"+nonce); watch == nil {
+				return
+			}
 			claimed, claimErr := h.MemoryStoreProvider.ClaimRefreshToken(sessionKey, nonce)
 			if claimErr != nil {
 				log.Debug().Err(claimErr).Str("session_key", sessionKey).Msg("Failed to claim refresh token during rotation")
@@ -948,7 +957,8 @@ func (h *httpProvider) TokenHandler() gin.HandlerFunc {
 		// tokens. Any other client is an application the user granted some
 		// scopes to, and a resource-bound grant is for that resource only: a
 		// session cookie would give either one the user's whole account.
-		if isRefreshTokenGrant && resolvedClient.ClientID == h.Config.ClientID && resource == "" {
+		setsBrowserSession := isRefreshTokenGrant && resolvedClient.ClientID == h.Config.ClientID && resource == ""
+		if setsBrowserSession {
 			if err := h.MemoryStoreProvider.SetUserSession(sessionKey, constants.TokenTypeSessionToken+"_"+authToken.FingerPrint, crypto.HashSessionValue(authToken.FingerPrintHash), authToken.SessionTokenExpiresAt); err != nil {
 				log.Debug().Err(err).Msg("Error persisting session token")
 				gc.JSON(http.StatusServiceUnavailable, gin.H{
@@ -957,7 +967,6 @@ func (h *httpProvider) TokenHandler() gin.HandlerFunc {
 				})
 				return
 			}
-			cookie.SetSession(gc, authToken.FingerPrintHash, h.Config.AppCookieSecure, cookie.ParseSameSite(h.Config.AppCookieSameSite))
 		}
 
 		if err := h.MemoryStoreProvider.SetUserSession(sessionKey, constants.TokenTypeAccessToken+"_"+authToken.FingerPrint, crypto.HashSessionValue(authToken.AccessToken.Token), authToken.AccessToken.ExpiresAt); err != nil {
@@ -1007,6 +1016,16 @@ func (h *httpProvider) TokenHandler() gin.HandlerFunc {
 				}, authToken.RefreshToken.ExpiresAt)
 			}
 		}
+		if err := watch.EndIfRevoked(sessionKey, authToken.FingerPrint); err != nil {
+			if setsBrowserSession {
+				cookie.DeleteSession(gc, h.Config.AppCookieSecure, cookie.ParseSameSite(h.Config.AppCookieSameSite))
+			}
+			h.respondWatchError(gc, err)
+			return
+		}
+		if setsBrowserSession {
+			cookie.SetSession(gc, authToken.FingerPrintHash, h.Config.AppCookieSecure, cookie.ParseSameSite(h.Config.AppCookieSameSite))
+		}
 		if isRefreshTokenGrant {
 			metrics.RecordAuthEvent(metrics.EventTokenRefresh, metrics.StatusSuccess)
 		} else {
@@ -1034,6 +1053,36 @@ func (h *httpProvider) TokenHandler() gin.HandlerFunc {
 		})
 		gc.JSON(http.StatusOK, res)
 	}
+}
+
+// watchSession starts a revocation watch on the session entry a grant is
+// exchanging for new tokens. It answers the request and returns nil when that
+// session is revoked or cannot be checked.
+func (h *httpProvider) watchSession(gc *gin.Context, userID, sessionKey, entryKey string) *memory_store.RevocationWatch {
+	watch, err := memory_store.WatchSession(h.MemoryStoreProvider, userID, sessionKey, entryKey)
+	if err != nil {
+		h.respondWatchError(gc, err)
+		return nil
+	}
+	return watch
+}
+
+// respondWatchError answers a grant whose session was revoked with the opaque
+// error a replayed token gets, and a store fault with a retryable one.
+func (h *httpProvider) respondWatchError(gc *gin.Context, err error) {
+	h.Log.Debug().Err(err).Str("func", "respondWatchError").Msg("Session is revoked or cannot be checked")
+	if errors.Is(err, memory_store.ErrRevoked) {
+		metrics.RecordSecurityEvent("session_revoked_during_grant", "token_endpoint")
+		gc.JSON(http.StatusBadRequest, gin.H{
+			"error":             "invalid_grant",
+			"error_description": "The grant is invalid or has expired",
+		})
+		return
+	}
+	gc.JSON(http.StatusServiceUnavailable, gin.H{
+		"error":             "temporarily_unavailable",
+		"error_description": "Could not complete token issuance",
+	})
 }
 
 // respondClientAuthError maps a clientauth resolver error to the RFC 6749 §5.2

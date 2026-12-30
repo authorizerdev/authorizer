@@ -240,6 +240,18 @@ func withTokenStorage(t *testing.T, wrap func(storage.Provider) storage.Provider
 	return setup()
 }
 
+// testMemoryStore, when set, wraps the memory store handed to every provider.
+// Set it only through withMemoryStore.
+var testMemoryStore func(memory_store.Provider) memory_store.Provider
+
+// withMemoryStore runs setup with every provider's memory store wrapped.
+func withMemoryStore(t *testing.T, wrap func(memory_store.Provider) memory_store.Provider, setup func() *testSetup) *testSetup {
+	t.Helper()
+	testMemoryStore = wrap
+	defer func() { testMemoryStore = nil }()
+	return setup()
+}
+
 // testServiceDeps, when set, may replace any dependency handed to the service
 // layer, so a test can make one of its calls fail or act in the middle of one
 // while its own ts.* providers stay untouched. Set it only through
@@ -364,6 +376,9 @@ func initTestSetup(t *testing.T, cfg *config.Config) *testSetup {
 	}
 	memoryStoreProvider, err := memory_store.New(cfg, memoryStoreDeps)
 	require.NoError(t, err)
+	if testMemoryStore != nil {
+		memoryStoreProvider = testMemoryStore(memoryStoreProvider)
+	}
 
 	authProvider, err := authenticators.New(cfg, &authenticators.Dependencies{
 		Log:                 &logger,

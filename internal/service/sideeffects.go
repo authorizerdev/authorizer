@@ -16,6 +16,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/authorizerdev/authorizer/internal/constants"
+	"github.com/authorizerdev/authorizer/internal/memory_store"
 	"github.com/authorizerdev/authorizer/internal/parsers"
 	"github.com/authorizerdev/authorizer/internal/utils"
 )
@@ -70,6 +71,10 @@ type ResponseSideEffects struct {
 	// skipped setup before — no enrollment payload, no offer flag, just a
 	// normal login.
 	OfferMFASetupQuiet bool
+
+	// revocations is set while a password, session or token that a concurrent
+	// revocation could end is being exchanged for a new session.
+	revocations *memory_store.RevocationWatch
 }
 
 // AddCookie appends a cookie to the side-effects. Convenience over manual

@@ -3,6 +3,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -14,8 +15,10 @@ import (
 	"github.com/authorizerdev/authorizer/internal/cookie"
 	"github.com/authorizerdev/authorizer/internal/crypto"
 	"github.com/authorizerdev/authorizer/internal/graph/model"
+	"github.com/authorizerdev/authorizer/internal/memory_store"
 	"github.com/authorizerdev/authorizer/internal/refs"
 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
+	"github.com/authorizerdev/authorizer/internal/token"
 	"github.com/authorizerdev/authorizer/internal/utils"
 )
 
@@ -62,6 +65,28 @@ func (p *provider) resolveOTPSetupCaller(ctx context.Context, meta RequestMetada
 	}
 	// The original cookie stays redeemable exactly as before (clients that do
 	// not adopt the new one keep working).
+	if oldSession == "" {
+		// The session is armed from the caller's own token instead.
+		watch, err := memory_store.WatchLive(p.MemoryStoreProvider, user.ID, func() error {
+			// Not callerTokenData: over gRPC and REST that returns the caller
+			// resolved before the watch started.
+			tokenData, err := p.TokenProvider.GetUserIDFromSessionOrAccessToken(&gin.Context{Request: meta.Request})
+			if errors.Is(err, token.ErrTemporarilyUnavailable) {
+				return err
+			}
+			if err != nil || tokenData == nil || tokenData.UserID != user.ID {
+				return memory_store.ErrRevoked
+			}
+			return nil
+		})
+		if errors.Is(err, memory_store.ErrRevoked) || errors.Is(err, token.ErrTemporarilyUnavailable) {
+			return nil, callerError(err)
+		}
+		if err != nil {
+			return nil, err
+		}
+		side.revocations = watch
+	}
 	if err := p.rearmMFASession(meta, side, oldSession, user.ID, purpose, time.Now().Add(3*time.Minute).Unix()); err != nil {
 		return nil, err
 	}
@@ -75,6 +100,11 @@ func (p *provider) resolveOTPSetupCaller(ctx context.Context, meta RequestMetada
 // They are copied, not moved: whichever session completes first spends only
 // its own copy.
 func (p *provider) rearmMFASession(meta RequestMetadata, side *ResponseSideEffects, from, userID, purpose string, expiresAt int64) error {
+	if side.revocations == nil {
+		if err := p.watchMFASession(side, userID, from); err != nil {
+			return err
+		}
+	}
 	// nil when nothing was carried, which armMFASession keeps that way.
 	roles, _, err := p.loadMFARoles(from)
 	if err != nil {
@@ -84,7 +114,10 @@ func (p *provider) rearmMFASession(meta RequestMetadata, side *ResponseSideEffec
 	if err != nil {
 		return err
 	}
-	return p.copyMFAGrantedRoles(from, session, expiresAt)
+	if err := p.copyMFAGrantedRoles(from, session, expiresAt); err != nil {
+		return err
+	}
+	return p.endMFASessionIfRevoked(side, userID, session, `invalid session`)
 }
 
 // factorSetupMethod returns the authenticator method a factor-setup session

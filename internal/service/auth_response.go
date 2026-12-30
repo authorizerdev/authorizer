@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/authorizerdev/authorizer/internal/cookie"
 	"github.com/authorizerdev/authorizer/internal/crypto"
 	"github.com/authorizerdev/authorizer/internal/graph/model"
+	"github.com/authorizerdev/authorizer/internal/memory_store"
 	"github.com/authorizerdev/authorizer/internal/refs"
 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
 	"github.com/authorizerdev/authorizer/internal/token"
@@ -108,25 +110,6 @@ func (p *provider) issueAuthResponse(ctx context.Context, meta RequestMetadata, 
 		}
 	}
 
-	asyncutil.Go(p.Log, func() {
-		ctx := context.WithoutCancel(ctx)
-		if isSignUp {
-			_ = p.EventsProvider.RegisterEvent(ctx, constants.UserSignUpWebhookEvent, loginMethod, user)
-			// User is also logged in with signup
-			_ = p.EventsProvider.RegisterEvent(ctx, constants.UserLoginWebhookEvent, loginMethod, user)
-		} else {
-			_ = p.EventsProvider.RegisterEvent(ctx, constants.UserLoginWebhookEvent, loginMethod, user)
-		}
-
-		if err := p.StorageProvider.AddSession(ctx, &schemas.Session{
-			UserID:    user.ID,
-			UserAgent: meta.UserAgent,
-			IP:        meta.IPAddress,
-		}); err != nil {
-			log.Debug().Err(err).Msg("Failed to add session")
-		}
-	})
-
 	authTokenExpiresIn := authToken.AccessToken.ExpiresAt - time.Now().Unix()
 	if authTokenExpiresIn <= 0 {
 		authTokenExpiresIn = 1
@@ -151,5 +134,33 @@ func (p *provider) issueAuthResponse(ctx context.Context, meta RequestMetadata, 
 		res.RefreshToken = &authToken.RefreshToken.Token
 		_ = p.MemoryStoreProvider.SetUserSession(sessionKey, constants.TokenTypeRefreshToken+"_"+authToken.FingerPrint, crypto.HashSessionValue(authToken.RefreshToken.Token), authToken.RefreshToken.ExpiresAt)
 	}
+	if side.revocations != nil {
+		if err := side.revocations.EndIfRevoked(sessionKey, authToken.FingerPrint); err != nil {
+			log.Debug().Err(err).Msg("Sessions were revoked while completing the login")
+			if errors.Is(err, memory_store.ErrRevoked) {
+				return nil, Unauthenticated(`invalid session`)
+			}
+			return nil, err
+		}
+	}
+
+	asyncutil.Go(p.Log, func() {
+		ctx := context.WithoutCancel(ctx)
+		if isSignUp {
+			_ = p.EventsProvider.RegisterEvent(ctx, constants.UserSignUpWebhookEvent, loginMethod, user)
+			// User is also logged in with signup
+			_ = p.EventsProvider.RegisterEvent(ctx, constants.UserLoginWebhookEvent, loginMethod, user)
+		} else {
+			_ = p.EventsProvider.RegisterEvent(ctx, constants.UserLoginWebhookEvent, loginMethod, user)
+		}
+
+		if err := p.StorageProvider.AddSession(ctx, &schemas.Session{
+			UserID:    user.ID,
+			UserAgent: meta.UserAgent,
+			IP:        meta.IPAddress,
+		}); err != nil {
+			log.Debug().Err(err).Msg("Failed to add session")
+		}
+	})
 	return res, nil
 }

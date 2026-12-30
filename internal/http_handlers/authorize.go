@@ -52,6 +52,7 @@ import (
 	"github.com/authorizerdev/authorizer/internal/constants"
 	"github.com/authorizerdev/authorizer/internal/cookie"
 	"github.com/authorizerdev/authorizer/internal/crypto"
+	"github.com/authorizerdev/authorizer/internal/memory_store"
 	"github.com/authorizerdev/authorizer/internal/metrics"
 	"github.com/authorizerdev/authorizer/internal/parsers"
 	"github.com/authorizerdev/authorizer/internal/refs"
@@ -823,6 +824,22 @@ func (h *httpProvider) AuthorizeHandler() gin.HandlerFunc {
 			sessionKey = claims.LoginMethod + ":" + user.ID
 		}
 
+		// refuseRevoked answers a request whose session was revoked, or cannot be
+		// checked, as one without a session.
+		refuseRevoked := func(err error) {
+			log.Debug().Err(err).Msg("Session is revoked or cannot be checked")
+			if prompt == "none" {
+				promptNoneLoginRequired("session revoked")
+				return
+			}
+			handleResponse(gc, responseMode, authURL, redirectURI, loginError, http.StatusOK)
+		}
+		watch, err := memory_store.WatchSession(h.MemoryStoreProvider, user.ID, sessionKey, constants.TokenTypeSessionToken+"_"+claims.Nonce)
+		if err != nil {
+			refuseRevoked(err)
+			return
+		}
+
 		// rollover the session for security
 		if err := h.MemoryStoreProvider.DeleteUserSession(sessionKey, claims.Nonce); err != nil {
 			log.Debug().Err(err).Str("session_key", sessionKey).Msg("Failed to delete old session during rollover")
@@ -881,6 +898,10 @@ func (h *httpProvider) AuthorizeHandler() gin.HandlerFunc {
 			if err := h.MemoryStoreProvider.SetUserSession(sessionKey, constants.TokenTypeAccessToken+"_"+authToken.FingerPrint, crypto.HashSessionValue(authToken.AccessToken.Token), authToken.AccessToken.ExpiresAt); err != nil {
 				log.Debug().Err(err).Msg("Error persisting access token for hybrid")
 				handleResponse(gc, responseMode, authURL, redirectURI, loginError, http.StatusOK)
+				return
+			}
+			if err := watch.EndIfRevoked(sessionKey, authToken.FingerPrint); err != nil {
+				refuseRevoked(err)
 				return
 			}
 			cookie.SetSession(gc, authToken.FingerPrintHash, h.Config.AppCookieSecure, cookie.ParseSameSite(h.Config.AppCookieSameSite))
@@ -963,6 +984,10 @@ func (h *httpProvider) AuthorizeHandler() gin.HandlerFunc {
 			if err := h.MemoryStoreProvider.SetUserSession(sessionKey, constants.TokenTypeAccessToken+"_"+authToken.FingerPrint, crypto.HashSessionValue(authToken.AccessToken.Token), authToken.AccessToken.ExpiresAt); err != nil {
 				log.Debug().Err(err).Msg("Error persisting access token for id_token token")
 				handleResponse(gc, responseMode, authURL, redirectURI, loginError, http.StatusOK)
+				return
+			}
+			if err := watch.EndIfRevoked(sessionKey, authToken.FingerPrint); err != nil {
+				refuseRevoked(err)
 				return
 			}
 			cookie.SetSession(gc, authToken.FingerPrintHash, h.Config.AppCookieSecure, cookie.ParseSameSite(h.Config.AppCookieSameSite))
@@ -1050,6 +1075,10 @@ func (h *httpProvider) AuthorizeHandler() gin.HandlerFunc {
 				return
 			}
 
+			if err := watch.EndIfRevoked(sessionKey, newSessionTokenData.Nonce); err != nil {
+				refuseRevoked(err)
+				return
+			}
 			cookie.SetSession(gc, newSessionToken, h.Config.AppCookieSecure, cookie.ParseSameSite(h.Config.AppCookieSameSite))
 
 			// in case, response type is code and user is already logged in send the code and state
@@ -1119,6 +1148,10 @@ func (h *httpProvider) AuthorizeHandler() gin.HandlerFunc {
 				return
 			}
 
+			if err := watch.EndIfRevoked(sessionKey, authToken.FingerPrint); err != nil {
+				refuseRevoked(err)
+				return
+			}
 			cookie.SetSession(gc, authToken.FingerPrintHash, h.Config.AppCookieSecure, cookie.ParseSameSite(h.Config.AppCookieSameSite))
 
 			// OIDC Core §3.2.2.5: response params are id_token + state only.
@@ -1179,6 +1212,10 @@ func (h *httpProvider) AuthorizeHandler() gin.HandlerFunc {
 				return
 			}
 
+			if err := watch.EndIfRevoked(sessionKey, authToken.FingerPrint); err != nil {
+				refuseRevoked(err)
+				return
+			}
 			cookie.SetSession(gc, authToken.FingerPrintHash, h.Config.AppCookieSecure, cookie.ParseSameSite(h.Config.AppCookieSameSite))
 
 			expiresIn := authToken.AccessToken.ExpiresAt - time.Now().Unix()
