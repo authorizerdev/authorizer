@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	goredis "github.com/redis/go-redis/v9"
@@ -19,6 +18,12 @@ var (
 )
 
 const mfaSessionPrefix = "mfa_session_"
+
+// mfaOwnerPrefix keys the user id owning an MFA session by the session's key.
+// It must not start with mfaSessionPrefix: releases before it was added resolve
+// the owner with the glob "mfa_session_*:<key>", and would match both keys
+// while sharing this Redis during a rolling deploy.
+const mfaOwnerPrefix = "authorizer_mfa_owner:"
 const stateTTL = 10 * time.Minute
 
 // SetUserSession sets the user session for given user identifier in form recipe:user_id
@@ -149,11 +154,18 @@ func (p *provider) DeleteSessionForNamespace(namespace string) error {
 	return nil
 }
 
-// SetMfaSession sets the mfa session, storing purpose as its value.
+// SetMfaSession sets the mfa session, storing purpose as its value, and its
+// owner for GetMfaSessionOwner. The owner goes first, so a session that exists
+// always resolves; on its own it grants nothing. They are separate commands
+// because the two keys can live on different nodes of a cluster.
 func (p *provider) SetMfaSession(userId, key, purpose string, expiration int64) error {
 	currentTime := time.Now()
 	expireTime := time.Unix(expiration, 0)
 	duration := expireTime.Sub(currentTime)
+	if err := p.store.Set(p.ctx, mfaOwnerPrefix+key, userId, duration).Err(); err != nil {
+		p.dependencies.Log.Debug().Err(err).Msg("Error saving mfa session owner to redis")
+		return err
+	}
 	err := p.store.Set(p.ctx, fmt.Sprintf("%s%s:%s", mfaSessionPrefix, userId, key), purpose, duration).Err()
 	if err != nil {
 		p.dependencies.Log.Debug().Err(err).Msg("Error saving mfa session to redis")
@@ -191,30 +203,33 @@ func (p *provider) DeleteMfaSession(userId, key string) error {
 		p.dependencies.Log.Debug().Err(err).Msg("Error deleting mfa session from redis")
 		// continue
 	}
+	if err := p.store.Del(p.ctx, mfaOwnerPrefix+key).Err(); err != nil {
+		p.dependencies.Log.Debug().Err(err).Msg("Error deleting mfa session owner from redis")
+	}
 	return nil
 }
 
 // GetMfaSessionOwner resolves the userID and purpose for a bare mfa session
-// key, without knowing the owning userID. Session keys are UUIDs (no colons),
-// so the "<prefix>*:<key>" glob matches exactly one user's entry.
+// key, without knowing the owning userID. The owner key only says where to
+// look: the session key decides whether the session is live, so an owner key
+// that outlives a revoked session (DeleteAllUserSessions) resolves nothing.
 func (p *provider) GetMfaSessionOwner(key string) (string, string, error) {
-	res := p.store.Keys(p.ctx, fmt.Sprintf("%s*:%s", mfaSessionPrefix, key))
-	if res.Err() != nil {
-		p.dependencies.Log.Debug().Err(res.Err()).Msg("Error getting mfa session owner from redis")
-		return "", "", res.Err()
-	}
-	keys := res.Val()
-	if len(keys) != 1 {
-		p.dependencies.Log.Debug().Int("matches", len(keys)).Msg("Expected exactly one mfa session owner match")
-		return "", "", memerr.ErrNotFound
-	}
-	matchedKey := keys[0]
-	userID := strings.TrimSuffix(strings.TrimPrefix(matchedKey, mfaSessionPrefix), ":"+key)
-	purpose, err := p.store.Get(p.ctx, matchedKey).Result()
+	userID, err := p.store.Get(p.ctx, mfaOwnerPrefix+key).Result()
 	if err != nil {
-		return "", "", err
+		return "", "", mfaOwnerErr(err)
+	}
+	purpose, err := p.GetMfaSession(userID, key)
+	if err != nil {
+		return "", "", mfaOwnerErr(err)
 	}
 	return userID, purpose, nil
+}
+
+func mfaOwnerErr(err error) error {
+	if errors.Is(err, goredis.Nil) {
+		return memerr.ErrNotFound
+	}
+	return err
 }
 
 // SetState sets the state in redis store.

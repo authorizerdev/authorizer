@@ -36,7 +36,7 @@ func TestDeleteAllUserSessionsReachesEveryClusterNode(t *testing.T) {
 		id := fmt.Sprint(i)
 		for _, u := range []string{target, other} {
 			require.NoError(t, p.SetUserSession(ns+u, id, "hash", exp))
-			require.NoError(t, p.SetMfaSession(u, id, constants.MFASessionPurposeVerified, exp))
+			require.NoError(t, p.SetMfaSession(u, u+id, constants.MFASessionPurposeVerified, exp))
 		}
 	}
 
@@ -48,13 +48,16 @@ func TestDeleteAllUserSessionsReachesEveryClusterNode(t *testing.T) {
 		if _, err := p.GetUserSession(ns+target, id); err == nil {
 			survived++
 		}
-		if _, err := p.GetMfaSession(target, id); err == nil {
+		if _, err := p.GetMfaSession(target, target+id); err == nil {
 			survived++
 		}
 		_, err := p.GetUserSession(ns+other, id)
 		require.NoError(t, err, "another user's session must survive")
-		_, err = p.GetMfaSession(other, id)
+		_, _, err = p.GetMfaSessionOwner(target + id)
+		require.True(t, IsNotFound(err), "a revoked MFA session must not resolve, got %v", err)
+		owner, _, err := p.GetMfaSessionOwner(other + id)
 		require.NoError(t, err, "another user's pending MFA session must survive")
+		require.Equal(t, other, owner)
 	}
 	require.Zero(t, survived, "revoked sessions still live, of %d", 2*sessions)
 }

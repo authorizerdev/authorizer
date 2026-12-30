@@ -104,6 +104,12 @@ func TestMFASessionOwnerFollowsTheSession(t *testing.T) {
 		require.Equal(t, user, owner)
 		require.Equal(t, constants.MFASessionPurposeVerified, purpose)
 
+		// The key comes from a cookie: wildcards in it must match nothing.
+		for _, glob := range []string{"*", spent[:8] + "*", spent[:35] + "?"} {
+			_, _, err = store.GetMfaSessionOwner(glob)
+			require.True(t, memory_store.IsNotFound(err), "%q resolved a session: %v", glob, err)
+		}
+
 		require.NoError(t, store.DeleteMfaSession(user, spent))
 		_, _, err = store.GetMfaSessionOwner(spent)
 		require.True(t, memory_store.IsNotFound(err), "want a miss, got %v", err)
