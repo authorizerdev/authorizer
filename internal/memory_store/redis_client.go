@@ -10,7 +10,7 @@ import (
 // other subsystems (the distributed rate limiter) can share the connection. It
 // returns nil for the in-memory and DB-backed stores.
 //
-// It looks through the errorBoundary New adds, and asserts against the
+// It looks through the wrappers New adds, and asserts against the
 // backend's real method (Client() redis.RedisClient). The previous wiring in
 // cmd/root.go asserted an anonymous interface whose Client() return type could
 // never match that signature, so the rate limiter silently ran per-process
@@ -18,6 +18,9 @@ import (
 func RedisClient(p Provider) goredis.Cmdable {
 	if b, ok := p.(*errorBoundary); ok {
 		p = b.next
+	}
+	if g, ok := p.(*revocationGuard); ok {
+		p = g.Provider
 	}
 	cp, ok := p.(interface{ Client() redis.RedisClient })
 	if !ok {

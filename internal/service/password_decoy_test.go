@@ -115,6 +115,9 @@ type firstAttemptStore struct{ memory_store.Provider }
 
 func (firstAttemptStore) IncrementCache(string, int64) (int64, error) { return 1, nil }
 
+// GetCache reports no recent session revocation.
+func (firstAttemptStore) GetCache(string) (string, error) { return "", nil }
+
 // Login and SignUp themselves, not only the helpers, spend one cost-12 check's
 // worth of bcrypt work on every path an attacker can tell apart: unknown and
 // existing accounts at login, whatever the stored hash's cost, and new and

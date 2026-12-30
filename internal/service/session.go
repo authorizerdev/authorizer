@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -12,6 +13,7 @@ import (
 	"github.com/authorizerdev/authorizer/internal/cookie"
 	"github.com/authorizerdev/authorizer/internal/crypto"
 	"github.com/authorizerdev/authorizer/internal/graph/model"
+	"github.com/authorizerdev/authorizer/internal/memory_store"
 	"github.com/authorizerdev/authorizer/internal/refs"
 	"github.com/authorizerdev/authorizer/internal/token"
 	"github.com/authorizerdev/authorizer/internal/utils"
@@ -43,6 +45,18 @@ func (p *provider) Session(ctx context.Context, meta RequestMetadata, params *mo
 	}
 	userID := claims.Subject
 	log = log.With().Str("user_id", userID).Logger()
+	sessionKey := userID
+	if claims.LoginMethod != "" {
+		sessionKey = claims.LoginMethod + ":" + userID
+	}
+	watch, err := memory_store.WatchSession(p.MemoryStoreProvider, userID, sessionKey, constants.TokenTypeSessionToken+"_"+claims.Nonce)
+	if err != nil {
+		log.Debug().Err(err).Msg("Session is revoked or cannot be checked")
+		if errors.Is(err, memory_store.ErrRevoked) {
+			return nil, nil, Unauthenticated("unauthorized")
+		}
+		return nil, nil, err
+	}
 	user, err := p.StorageProvider.GetUserByID(ctx, userID)
 	if err != nil {
 		log.Debug().Err(err).Msg("Failed to get user")
@@ -136,11 +150,6 @@ func (p *provider) Session(ctx context.Context, meta RequestMetadata, params *mo
 		}
 	}
 
-	sessionKey := userID
-	if claims.LoginMethod != "" {
-		sessionKey = claims.LoginMethod + ":" + userID
-	}
-
 	expiresIn := authToken.AccessToken.ExpiresAt - time.Now().Unix()
 	if expiresIn <= 0 {
 		expiresIn = 1
@@ -168,6 +177,14 @@ func (p *provider) Session(ctx context.Context, meta RequestMetadata, params *mo
 	if authToken.RefreshToken != nil {
 		res.RefreshToken = &authToken.RefreshToken.Token
 		_ = p.MemoryStoreProvider.SetUserSession(sessionKey, constants.TokenTypeRefreshToken+"_"+authToken.FingerPrint, crypto.HashSessionValue(authToken.RefreshToken.Token), authToken.RefreshToken.ExpiresAt)
+	}
+
+	if err := watch.EndIfRevoked(sessionKey, authToken.FingerPrint); err != nil {
+		log.Debug().Err(err).Msg("Sessions were revoked during rollover")
+		if errors.Is(err, memory_store.ErrRevoked) {
+			return nil, nil, Unauthenticated("unauthorized")
+		}
+		return nil, nil, err
 	}
 
 	if err := p.MemoryStoreProvider.DeleteUserSession(sessionKey, claims.Nonce); err != nil {

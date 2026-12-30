@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/authorizerdev/authorizer/internal/cookie"
 	"github.com/authorizerdev/authorizer/internal/crypto"
 	"github.com/authorizerdev/authorizer/internal/graph/model"
+	"github.com/authorizerdev/authorizer/internal/memory_store"
 	"github.com/authorizerdev/authorizer/internal/refs"
 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
 	"github.com/authorizerdev/authorizer/internal/token"
@@ -150,6 +152,15 @@ func (p *provider) issueAuthResponse(ctx context.Context, meta RequestMetadata, 
 	if authToken.RefreshToken != nil {
 		res.RefreshToken = &authToken.RefreshToken.Token
 		_ = p.MemoryStoreProvider.SetUserSession(sessionKey, constants.TokenTypeRefreshToken+"_"+authToken.FingerPrint, crypto.HashSessionValue(authToken.RefreshToken.Token), authToken.RefreshToken.ExpiresAt)
+	}
+	if side.revocations != nil {
+		if err := side.revocations.EndIfRevoked(sessionKey, authToken.FingerPrint); err != nil {
+			log.Debug().Err(err).Msg("Sessions were revoked while completing the login")
+			if errors.Is(err, memory_store.ErrRevoked) {
+				return nil, Unauthenticated(`invalid session`)
+			}
+			return nil, err
+		}
 	}
 	return res, nil
 }

@@ -17,13 +17,14 @@ type Dependencies struct {
 }
 
 // New returns a new memory store provider. Every backend is wrapped in
-// errorBoundary so its errors are marked internal and masked by the transports.
+// errorBoundary so its errors are marked internal and masked by the transports,
+// and in revocationGuard so RevocationWatch can see revocations.
 func New(cfg *config.Config, deps *Dependencies) (Provider, error) {
 	next, err := newBackend(cfg, deps)
 	if err != nil {
 		return nil, err
 	}
-	return &errorBoundary{next: next}, nil
+	return &errorBoundary{next: &revocationGuard{next}}, nil
 }
 
 func newBackend(cfg *config.Config, deps *Dependencies) (Provider, error) {

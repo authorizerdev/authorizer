@@ -19,6 +19,7 @@ import (
 	"github.com/authorizerdev/authorizer/internal/cookie"
 	"github.com/authorizerdev/authorizer/internal/crypto"
 	"github.com/authorizerdev/authorizer/internal/graph/model"
+	"github.com/authorizerdev/authorizer/internal/memory_store"
 	"github.com/authorizerdev/authorizer/internal/metrics"
 	"github.com/authorizerdev/authorizer/internal/refs"
 	"github.com/authorizerdev/authorizer/internal/storage"
@@ -231,8 +232,40 @@ func (p *provider) setMFASession(meta RequestMetadata, side *ResponseSideEffects
 // that was just sent, never by an endpoint that requires a completed first
 // factor (skip_mfa_setup, lock_mfa, *_mfa_setup, webauthn registration).
 func (p *provider) setMFASessionWithPurpose(meta RequestMetadata, side *ResponseSideEffects, userID, purpose string, expiresAt int64, roles []string, scope ...string) error {
-	_, err := p.armMFASession(meta, side, userID, purpose, expiresAt, roles, scope...)
+	mfaSession, err := p.armMFASession(meta, side, userID, purpose, expiresAt, roles, scope...)
+	if err != nil {
+		return err
+	}
+	return p.endMFASessionIfRevoked(side, userID, mfaSession, loginGenericErrMsg)
+}
+
+// watchMFASession watches for revocations while mfaSession is exchanged for
+// tokens or for another MFA session. issueAuthResponse and rearmMFASession end
+// what they store if one starts.
+func (p *provider) watchMFASession(side *ResponseSideEffects, userID, mfaSession string) error {
+	watch, err := memory_store.WatchMfaSession(p.MemoryStoreProvider, userID, mfaSession)
+	if errors.Is(err, memory_store.ErrRevoked) {
+		return Unauthenticated(`invalid session`)
+	}
+	side.revocations = watch
 	return err
+}
+
+// endMFASessionIfRevoked deletes the MFA session just armed, and fails with
+// message, if the user's sessions were revoked since side's watch started.
+func (p *provider) endMFASessionIfRevoked(side *ResponseSideEffects, userID, mfaSession, message string) error {
+	if side.revocations == nil {
+		return nil
+	}
+	revoked, err := side.revocations.Revoked()
+	if err == nil && !revoked {
+		return nil
+	}
+	_ = p.MemoryStoreProvider.DeleteMfaSession(userID, mfaSession)
+	if err != nil {
+		return err
+	}
+	return Unauthenticated(message)
 }
 
 // mfaSessionMinTTL is the shortest life of a session waiting for a code.
@@ -392,6 +425,21 @@ func (p *provider) Login(ctx context.Context, meta RequestMetadata, params *mode
 		// cannot distinguish "no such user" from "wrong password" by latency.
 		loginPerformDummyPasswordCheck(params.Password)
 		return nil, nil, Unauthenticated(loginGenericErrMsg)
+	}
+	// A password change revokes sessions after storing the new hash. Watching
+	// from before the compare ends a login that passed with the old one.
+	watch, err := memory_store.WatchRevocations(p.MemoryStoreProvider, user.ID)
+	if err != nil {
+		log.Debug().Err(err).Msg("Failed to check for session revocations")
+		return nil, nil, err
+	}
+	side.revocations = watch
+	if watch.Recent() {
+		// The record above may predate the change.
+		if user, err = p.StorageProvider.GetUserByID(ctx, user.ID); err != nil {
+			log.Debug().Err(err).Msg("Failed to reload user")
+			return nil, nil, err
+		}
 	}
 	if user.RevokedTimestamp != nil {
 		log.Debug().Str("reason", "account_revoked").Msg("login failed")
@@ -856,6 +904,13 @@ func (p *provider) Login(ctx context.Context, meta RequestMetadata, params *mode
 	if authToken.RefreshToken != nil {
 		res.RefreshToken = &authToken.RefreshToken.Token
 		_ = p.MemoryStoreProvider.SetUserSession(sessionStoreKey, constants.TokenTypeRefreshToken+"_"+authToken.FingerPrint, crypto.HashSessionValue(authToken.RefreshToken.Token), authToken.RefreshToken.ExpiresAt)
+	}
+	if err := watch.EndIfRevoked(sessionStoreKey, authToken.FingerPrint); err != nil {
+		log.Debug().Err(err).Msg("Sessions were revoked during login")
+		if errors.Is(err, memory_store.ErrRevoked) {
+			return nil, nil, Unauthenticated(loginGenericErrMsg)
+		}
+		return nil, nil, err
 	}
 
 	asyncutil.Go(p.Log, func() {

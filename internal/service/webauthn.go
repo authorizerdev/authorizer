@@ -143,6 +143,10 @@ func (p *provider) WebauthnRegistrationVerify(ctx context.Context, meta RequestM
 	loginMethod := constants.AuthRecipeMethodWebauthn
 	var ssoLogin *mfaSSOLogin
 	if mfaSession, sErr := cookie.GetMfaSession(gc); sErr == nil {
+		if err := p.watchMFASession(side, user.ID, mfaSession); err != nil {
+			log.Debug().Err(err).Msg("Mfa session is revoked or cannot be checked")
+			return nil, nil, err
+		}
 		carriedRoles, err = p.carriedMFARoles(mfaSession, user)
 		if err != nil {
 			log.Debug().Err(err).Msg("Failed to resolve carried mfa roles")
