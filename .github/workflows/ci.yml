@@ -64,8 +64,16 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Start a Redis Cluster
+        run: |
+          docker run -d --name authorizer_redis_cluster -p 127.0.0.1:7101-7103:7101-7103 \
+            -v "$PWD/scripts/redis-cluster.sh:/redis-cluster.sh:ro" redis:7.4-alpine sh /redis-cluster.sh
+          timeout 60 sh -c 'until docker exec authorizer_redis_cluster test -f /tmp/ready; do sleep 1; done'
+
       - name: Run tests
         run: make test-redis
+        env:
+          TEST_ENABLE_REDIS_CLUSTER: "1"
 
   smoke:
     name: Release smoke (GraphQL + REST + gRPC + MCP)
