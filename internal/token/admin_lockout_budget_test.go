@@ -49,7 +49,7 @@ func (failingStore) IncrementCache(string, int64) (int64, error) { return 0, err
 func (failingStore) IncrementCacheBy(string, int64, int64) (int64, error) {
 	return 0, errStoreDown
 }
-func (failingStore) DeleteCacheByPrefix(string) error     { return errStoreDown }
+func (failingStore) DeleteCache(string) error             { return errStoreDown }
 func (failingStore) SetCache(string, string, int64) error { return errStoreDown }
 
 // Parallel wrong guesses from one address must never be answered more than the

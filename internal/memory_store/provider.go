@@ -123,9 +123,10 @@ type Provider interface {
 	SetCacheNX(key string, value string, ttlSeconds int64) (bool, error)
 	// GetCache retrieves a cached value by key. Returns empty string and nil error if not found.
 	GetCache(key string) (string, error)
-	// DeleteCacheByPrefix removes all cache entries whose keys start with the given prefix.
-	// Used for cache invalidation when permissions/policies change.
-	DeleteCacheByPrefix(prefix string) error
+	// DeleteCache removes the cache entry at exactly key. A missing key is not
+	// an error. There is deliberately no prefix form: on Redis it has to walk
+	// every key in the store, and this runs on every login.
+	DeleteCache(key string) error
 	// IncrementCache atomically increments the integer counter at key (creating
 	// it at 1 if absent or expired) and (re)sets its TTL, returning the new
 	// value. Unlike a GetCache/SetCache pair, this is safe under concurrent

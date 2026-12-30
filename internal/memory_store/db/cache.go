@@ -316,29 +316,11 @@ func (p *provider) IncrementCacheBy(key string, delta int64, ttlSeconds int64) (
 	return next, nil
 }
 
-// DeleteCacheByPrefix removes the cache entry for the given key.
-//
-// IMPORTANT — this performs an EXACT-KEY delete, not prefix expansion, and so
-// diverges from the Redis and in-memory providers, which do expand a prefix.
-// That divergence is deliberate and is safe only because every caller today
-// passes a COMPLETE key, never a partial one:
-//
-//	authenticators/totp/totp.go   DeleteCacheByPrefix(totpPendingSecretKey(userID))
-//	service/verify_otp.go         DeleteCacheByPrefix(lockKey)
-//	service/verify_otp.go         DeleteCacheByPrefix(otpLockKey)
-//
-// The alternative — scanning every row and filtering in Go — would put an
-// O(table) query on a user-facing auth path (it runs on every successful OTP or
-// TOTP verification), and the storage interface exposes no prefix query to do it
-// indexed. An exact-key delete rides the (user_id, key_name) index instead.
-//
-// If a caller ever genuinely needs prefix expansion here it will silently no-op,
-// so: add a prefix-delete to storage.Provider (all 6 backends) and implement it
-// properly rather than reaching for GetAllSessionTokens.
-func (p *provider) DeleteCacheByPrefix(prefix string) error {
-	lock := cacheKeyLock(prefix)
+// DeleteCache removes the cache entry at key. A missing key is not an error.
+func (p *provider) DeleteCache(key string) error {
+	lock := cacheKeyLock(key)
 	lock.Lock()
 	defer lock.Unlock()
 	ctx := context.Background()
-	return p.deleteSessionTokenByUserIDAndKey(ctx, cacheNamespace, prefix)
+	return p.deleteSessionTokenByUserIDAndKey(ctx, cacheNamespace, key)
 }

@@ -125,8 +125,8 @@ func (p *errorBoundary) GetCache(key string) (string, error) {
 	return r0, wrapErr(err)
 }
 
-func (p *errorBoundary) DeleteCacheByPrefix(prefix string) error {
-	return wrapErr(p.next.DeleteCacheByPrefix(prefix))
+func (p *errorBoundary) DeleteCache(key string) error {
+	return wrapErr(p.next.DeleteCache(key))
 }
 
 func (p *errorBoundary) IncrementCache(key string, ttlSeconds int64) (int64, error) {

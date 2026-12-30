@@ -177,7 +177,7 @@ func (p *provider) ResetPassword(ctx context.Context, meta RequestMetadata, para
 			return nil, nil, InvalidArgument("otp expired")
 		}
 		// The code is right: a password rejected below must not use up attempts.
-		if cErr := p.MemoryStoreProvider.DeleteCacheByPrefix(lockKey); cErr != nil {
+		if cErr := p.MemoryStoreProvider.DeleteCache(lockKey); cErr != nil {
 			log.Debug().Err(cErr).Msg("Failed to reset reset-otp failed-attempt counter")
 		}
 	}

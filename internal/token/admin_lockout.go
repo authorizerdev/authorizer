@@ -174,9 +174,7 @@ func (p *provider) VerifyAdminSecret(clientIP, candidate string) (valid bool, lo
 		return false, false
 	}
 	if attempts > 0 {
-		// Clear the budget. An exact-key write, not DeleteCacheByPrefix: a
-		// prefix delete would also clear a neighbouring bucket ("…:1.2.3.4" is a
-		// prefix of "…:1.2.3.45").
+		// Clear the budget.
 		if err := store.SetCache(lockKey, "0", adminSecretLockoutWindowSeconds); err != nil {
 			p.dependencies.Log.Debug().Err(err).Msg("Failed to reset admin-secret failed-attempt counter")
 		}

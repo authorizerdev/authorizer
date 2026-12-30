@@ -2,7 +2,6 @@ package in_memory
 
 import (
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 )
@@ -113,13 +112,8 @@ func (c *provider) GetCache(key string) (string, error) {
 	return entry.Value, nil
 }
 
-// DeleteCacheByPrefix removes all cache entries whose keys start with the given prefix.
-func (c *provider) DeleteCacheByPrefix(prefix string) error {
-	cacheStore.Range(func(key, value any) bool {
-		if k, ok := key.(string); ok && strings.HasPrefix(k, prefix) {
-			cacheStore.Delete(key)
-		}
-		return true
-	})
+// DeleteCache removes the cache entry at key. A missing key is not an error.
+func (c *provider) DeleteCache(key string) error {
+	cacheStore.Delete(key)
 	return nil
 }

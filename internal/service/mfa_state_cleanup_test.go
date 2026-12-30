@@ -17,7 +17,7 @@ import (
 // everything carried with it — the roles request, the roles the server granted
 // and the interrupted SSO login — and nothing carried with another session.
 func TestDropMFARolesClearsTheWholeSession(t *testing.T) {
-	storetest.Each(t, func(t *testing.T, backend string, store memory_store.Provider) {
+	storetest.Each(t, func(t *testing.T, _ string, store memory_store.Provider) {
 		log := zerolog.Nop()
 		p := &provider{Dependencies: Dependencies{Log: &log, MemoryStoreProvider: store}}
 		spent, other := uuid.NewString(), uuid.NewString()
@@ -31,12 +31,6 @@ func TestDropMFARolesClearsTheWholeSession(t *testing.T) {
 		p.dropMFARoles(spent)
 
 		cleared := []string{mfaRolesKey(spent), mfaGrantedRolesKey(spent), mfaSSOLoginKey(spent)}
-		if backend == storetest.DB {
-			// Known gap: this backend deletes the exact key only, so the other
-			// two stay until they expire. They are unusable by then, because
-			// the MFA session they belong to is gone.
-			cleared = cleared[:1]
-		}
 		for _, key := range cleared {
 			got, err := store.GetCache(key)
 			require.NoError(t, err)
@@ -83,7 +77,7 @@ func TestLockoutCounterReset(t *testing.T) {
 			}
 		}
 
-		require.NoError(t, store.DeleteCacheByPrefix(reset))
+		require.NoError(t, store.DeleteCache(reset))
 
 		got, err := store.IncrementCache(reset, loginLockoutWindowSeconds)
 		require.NoError(t, err)
