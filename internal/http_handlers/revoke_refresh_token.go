@@ -114,10 +114,9 @@ func (h *httpProvider) RevokeRefreshTokenHandler() gin.HandlerFunc {
 		}
 
 		// RFC 7009 token-ownership: only revoke a token issued to the authenticated
-		// client. A token's aud is its client's client_id; when it does not match the
-		// resolved caller, respond 200 {} (RFC 7009 §2.2, no oracle) without touching
-		// the session — one client must not be able to revoke another client's token.
-		if !audienceMatchesIntrospect(claims["aud"], resolvedClient.ClientID) {
+		// client (see tokenIssuedTo). For any other token respond 200 {} (RFC 7009 §2.2,
+		// no oracle) without touching the session — one client must not be able to revoke another client's token.
+		if !h.tokenIssuedTo(claims, resolvedClient.ClientID) {
 			log.Debug().Msg("Token not issued to authenticated client, returning 200 per RFC 7009")
 			gc.JSON(http.StatusOK, gin.H{})
 			return

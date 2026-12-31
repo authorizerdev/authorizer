@@ -106,7 +106,7 @@ func (h *httpProvider) IntrospectHandler() gin.HandlerFunc {
 		// issued to that caller — validate against the resolved caller's client_id,
 		// not a single static Config.ClientID. A token minted for a different client
 		// yields {"active": false} (no oracle) rather than leaking its claims.
-		if !audienceMatchesIntrospect(claims["aud"], resolvedClient.ClientID) {
+		if !h.tokenIssuedTo(claims, resolvedClient.ClientID) {
 			gc.JSON(http.StatusOK, gin.H{"active": false})
 			return
 		}
@@ -149,8 +149,8 @@ func (h *httpProvider) IntrospectHandler() gin.HandlerFunc {
 		copyIfPresent("scope", "scope")
 		// RFC 7662 §2.2: client_id MUST be a string — set it to the resolved
 		// caller's client_id rather than copying from the `aud` claim, which may be
-		// a JSON array for multi-audience tokens. The audience check above already
-		// confirmed the resolved client's id is in the audience set.
+		// a JSON array for multi-audience tokens. The check above already matched
+		// the token to the resolved client.
 		resp["client_id"] = resolvedClient.ClientID
 		copyIfPresent("exp", "exp")
 		copyIfPresent("iat", "iat")
