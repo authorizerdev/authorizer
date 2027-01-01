@@ -1,6 +1,10 @@
 package http_handlers
 
 import (
+	"net/http"
+
+	"github.com/gin-gonic/gin"
+
 	"github.com/authorizerdev/authorizer/internal/crypto"
 	"github.com/authorizerdev/authorizer/internal/memory_store"
 )
@@ -55,4 +59,14 @@ func claimsSessionKey(claims map[string]interface{}) string {
 		return lm + ":" + sub
 	}
 	return sub
+}
+
+// answerUnavailable is the answer to a credential whose session could not be
+// looked up (token.ErrTemporarilyUnavailable). Calling it invalid would make the
+// client discard it.
+func answerUnavailable(gc *gin.Context) {
+	gc.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{
+		"error":             "temporarily_unavailable",
+		"error_description": "The request could not be checked; please retry",
+	})
 }

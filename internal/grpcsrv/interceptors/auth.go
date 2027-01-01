@@ -264,6 +264,9 @@ func Auth(tp token.Provider, log *zerolog.Logger, resolve TokenResolver, rec Age
 				return nil, status.Error(codes.Unauthenticated, "unauthorized")
 			}
 			claims, err := tp.ValidateBrowserSession(gc, sessionToken)
+			if errors.Is(err, token.ErrTemporarilyUnavailable) {
+				return nil, errCredentialUnverifiable
+			}
 			if err != nil || claims == nil || claims.Subject == "" {
 				return nil, status.Error(codes.Unauthenticated, "unauthorized")
 			}

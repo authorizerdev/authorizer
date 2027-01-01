@@ -3,10 +3,12 @@ package memory_store
 import (
 	"context"
 	"errors"
+	"math/rand/v2"
 	"runtime/debug"
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 
 	"github.com/authorizerdev/authorizer/internal/storage"
@@ -31,8 +33,7 @@ const (
 	pendingCleanupExpiresAt int64 = 253402300799
 	pendingCleanupLease           = "session_cleanup:"
 	// The lease outlives a deletion on all but the largest stores, where a second
-	// one could start meanwhile. It is left to expire: deleting it could remove
-	// the one of a server that took over.
+	// one could start meanwhile.
 	pendingCleanupLeaseSecs = 120
 	// pendingCleanupAge is how old a row must be before it is retried. A younger
 	// one may belong to a request that is still deleting, for the same reason. A
@@ -45,6 +46,11 @@ const (
 	// SessionCleanupInterval is how often RunSessionCleanup should retry.
 	SessionCleanupInterval = 30 * time.Second
 )
+
+// ErrRetryScheduled is part of the error of a DeleteUserSession that failed but
+// will be repeated until it succeeds. Without it, nothing ends the session unless
+// the caller tries again.
+var ErrRetryScheduled = errors.New("the session will be ended later")
 
 // cleanupRetrier makes DeleteAllUserSessions survive a Redis outage. The
 // credential change that calls it is already saved in the database by then, so
@@ -101,7 +107,7 @@ func (r *cleanupRetrier) DeleteUserSession(sessionKey, nonce string) error {
 		return err
 	}
 	r.log.Warn().Err(err).Str("session_key", sessionKey).Msg("failed to end a session; will retry")
-	return err
+	return errors.Join(ErrRetryScheduled, err)
 }
 
 func (r *cleanupRetrier) recordSignOut(ctx context.Context, key string) error {
@@ -120,7 +126,8 @@ func (r *cleanupRetrier) recordSignOut(ctx context.Context, key string) error {
 }
 
 // retrySignOuts ends the sessions DeleteUserSession could not. It gives up after
-// a few failures in a row, not the first: one part of a cluster may be down.
+// a few failures in a row, not the first: one part of a cluster may be down. The
+// order is random so that the same few never hold up the others.
 func (r *cleanupRetrier) retrySignOuts(ctx context.Context) {
 	listCtx, cancel := context.WithTimeout(ctx, pendingCleanupTimeout)
 	defer cancel()
@@ -131,6 +138,7 @@ func (r *cleanupRetrier) retrySignOuts(ctx context.Context) {
 		}
 		return
 	}
+	rand.Shuffle(len(rows), func(i, j int) { rows[i], rows[j] = rows[j], rows[i] })
 	failed := 0
 	for _, row := range rows {
 		if ctx.Err() != nil || failed == pendingSignOutMaxFailures {
@@ -201,7 +209,8 @@ func (r *cleanupRetrier) retry(ctx context.Context) {
 		}
 		// One server at a time: on Redis a cleanup scans every key.
 		lease := pendingCleanupLease + userID
-		claimed, err := r.SetCacheNX(lease, "1", pendingCleanupLeaseSecs)
+		holder := uuid.NewString()
+		claimed, err := r.SetCacheNX(lease, holder, pendingCleanupLeaseSecs)
 		if err != nil {
 			r.log.Warn().Err(err).Int("pending", len(due)).Msg("session cleanups are still waiting for the memory store")
 			return
@@ -214,6 +223,11 @@ func (r *cleanupRetrier) retry(ctx context.Context) {
 			for _, row := range byUser[userID] {
 				r.finish(row)
 			}
+		}
+		// Only after the rows are gone, so that no other server repeats them, and
+		// only if this one still holds it.
+		if v, getErr := r.GetCache(lease); getErr == nil && v == holder {
+			_ = r.DeleteCache(lease)
 		}
 		if err != nil {
 			r.log.Warn().Err(err).Str("user_id", userID).Msg("failed to end all of a user's sessions; will retry")

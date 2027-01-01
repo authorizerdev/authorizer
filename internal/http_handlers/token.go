@@ -118,12 +118,16 @@ func (h *httpProvider) setRefreshFamilyRecord(sessionKey, familyID string, rec r
 // DoS: replaying any single retired token can no longer wipe a user's other
 // sessions/login-methods. It also applies the benign double-submit grace
 // window so a legitimate multi-tab / retry race does not self-revoke.
-func (h *httpProvider) handleRefreshTokenReuse(gc *gin.Context, claims map[string]interface{}) {
+//
+// It returns false if the family could not be looked up, and so nothing was
+// revoked. The caller must then let the client retry: if the token is discarded
+// instead, the theft may never show again.
+func (h *httpProvider) handleRefreshTokenReuse(gc *gin.Context, claims map[string]interface{}) bool {
 	log := h.Log.With().Str("func", "handleRefreshTokenReuse").Logger()
 
 	sub, _ := claims["sub"].(string)
 	if sub == "" {
-		return
+		return true
 	}
 	sessionKey := sub
 	if lm, _ := claims["login_method"].(string); lm != "" {
@@ -139,25 +143,26 @@ func (h *httpProvider) handleRefreshTokenReuse(gc *gin.Context, claims map[strin
 	if familyID == "" {
 		metrics.RecordSecurityEvent("refresh_token_reuse_no_family", "token_endpoint")
 		log.Warn().Str("user_id", sub).Msg("refresh token reuse detected on a family-less (legacy) token — no lineage to revoke")
-		return
+		return true
 	}
 
 	recRaw, err := h.MemoryStoreProvider.GetUserSession(sessionKey, refreshFamilyKeyPrefix+familyID)
 	if err != nil && !memory_store.IsNotFound(err) {
 		log.Error().Err(err).Str("user_id", sub).Str("family_id", familyID).Msg("refresh token reuse detected, but its family cannot be looked up — nothing revoked")
-		return
+		metrics.RecordSecurityEvent("refresh_token_reuse_unchecked", "token_endpoint")
+		return false
 	}
 	if err != nil || recRaw == "" {
 		// No live lineage backing this family: it was never rotated, or was
 		// logged out / expired. Nothing live to revoke — and crucially, no other
 		// session or login-method for this user is touched.
 		metrics.RecordSecurityEvent("refresh_token_reuse_no_live_family", "token_endpoint")
-		return
+		return true
 	}
 	var rec refreshFamilyRecord
 	if err := json.Unmarshal([]byte(recRaw), &rec); err != nil {
 		log.Debug().Err(err).Msg("Failed to decode refresh family record")
-		return
+		return true
 	}
 
 	// The presented nonce IS the family's current live token: this is not a
@@ -171,7 +176,7 @@ func (h *httpProvider) handleRefreshTokenReuse(gc *gin.Context, claims map[strin
 	if replayedNonce == rec.LiveNonce {
 		metrics.RecordSecurityEvent("refresh_token_reuse_transient", "token_endpoint")
 		log.Debug().Msg("presented nonce matches the family's live token — likely a transient session-store error, not reuse; not revoking")
-		return
+		return true
 	}
 
 	// Benign double-submit grace window: only when the replayed token is the
@@ -184,7 +189,7 @@ func (h *httpProvider) handleRefreshTokenReuse(gc *gin.Context, claims map[strin
 	if replayedNonce == rec.PrevNonce && time.Now().Unix()-rec.RotatedAt <= int64(refreshReuseGraceWindow.Seconds()) {
 		metrics.RecordSecurityEvent("refresh_token_double_submit", "token_endpoint")
 		log.Debug().Msg("refresh token double-submit within grace window — treated as race, family not revoked")
-		return
+		return true
 	}
 
 	// Genuine reuse: revoke only this family's live session (session + access +
@@ -221,6 +226,7 @@ func (h *httpProvider) handleRefreshTokenReuse(gc *gin.Context, claims map[strin
 		IPAddress:    utils.GetIP(gc.Request),
 		UserAgent:    utils.GetUserAgent(gc.Request),
 	})
+	return true
 }
 
 // TokenHandler to handle /oauth/token requests
@@ -580,6 +586,10 @@ func (h *httpProvider) TokenHandler() gin.HandlerFunc {
 
 			// validate session
 			claims, err := h.TokenProvider.ValidateBrowserSession(gc, storedCode.Session)
+			if errors.Is(err, token.ErrTemporarilyUnavailable) {
+				answerUnavailable(gc)
+				return
+			}
 			if err != nil {
 				log.Debug().Err(err).Msg("Error validating session")
 				gc.JSON(http.StatusUnauthorized, gin.H{
@@ -649,7 +659,10 @@ func (h *httpProvider) TokenHandler() gin.HandlerFunc {
 				// login-methods (an unauthenticated DoS). handleRefreshTokenReuse
 				// also applies the benign double-submit grace window.
 				if errors.Is(err, token.ErrRefreshTokenReuse) {
-					h.handleRefreshTokenReuse(gc, claims)
+					if !h.handleRefreshTokenReuse(gc, claims) {
+						answerUnavailable(gc)
+						return
+					}
 				} else {
 					log.Debug().Err(err).Msg("Error validating refresh token")
 				}

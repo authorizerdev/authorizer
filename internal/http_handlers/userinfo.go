@@ -2,10 +2,13 @@ package http_handlers
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 
 	"github.com/gin-gonic/gin"
+
+	"github.com/authorizerdev/authorizer/internal/token"
 )
 
 // Claim name lists for each OIDC Core §5.4 scope group. Kept as []string
@@ -126,6 +129,10 @@ func (h *httpProvider) UserInfoHandler() gin.HandlerFunc {
 		// (including self-registered) clients, and its response is filtered
 		// by the token's scopes below.
 		claims, err := h.TokenProvider.ValidateUserInfoAccessToken(gc, accessToken)
+		if errors.Is(err, token.ErrTemporarilyUnavailable) {
+			answerUnavailable(gc)
+			return
+		}
 		if err != nil {
 			log.Debug().Msg("Error validating access token")
 			// RFC 6750 §3.1: Invalid token - return 401 with error details

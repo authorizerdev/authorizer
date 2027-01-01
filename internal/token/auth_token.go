@@ -1110,6 +1110,9 @@ func (p *provider) GetUserIDFromSessionOrAccessToken(gc *gin.Context) (*SessionO
 		// uses ValidateUserInfoAccessToken and does not take this fallback,
 		// so its behaviour stays spec-conformant.
 		delegatedClaims, dErr := p.ValidateDelegatedAccessToken(gc, token)
+		if errors.Is(dErr, ErrTemporarilyUnavailable) {
+			return nil, dErr
+		}
 		if dErr != nil {
 			p.dependencies.Log.Debug().Err(err).Msg("Failed to validate access token")
 			return nil, fmt.Errorf(`unauthorized`)

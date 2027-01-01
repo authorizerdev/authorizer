@@ -194,12 +194,13 @@ func (h *AuthorizerHandler) ListPermissions(ctx context.Context, req *authorizer
 // the call came in via REST), then returns the typed response.
 func (h *AuthorizerHandler) Logout(ctx context.Context, _ *authorizerv1.LogoutRequest) (*authorizerv1.LogoutResponse, error) {
 	res, side, err := h.Service.Logout(ctx, transport.MetaFromGRPC(ctx))
+	// Best-effort: cookie application is out-of-band; a SendHeader failure
+	// degrades to "user has to re-auth" rather than failing the request. Before
+	// the error, because a sign-out that will be finished later sets them too.
+	_ = transport.ApplyToGRPC(ctx, side)
 	if err != nil {
 		return nil, err
 	}
-	// Best-effort: cookie application is out-of-band; a SendHeader failure
-	// degrades to "user has to re-auth" rather than failing the request.
-	_ = transport.ApplyToGRPC(ctx, side)
 	return &authorizerv1.LogoutResponse{Message: res.Message}, nil
 }
 

@@ -3,6 +3,7 @@ package http_handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/authorizerdev/authorizer/internal/constants"
 	"github.com/authorizerdev/authorizer/internal/cookie"
 	"github.com/authorizerdev/authorizer/internal/crypto"
+	"github.com/authorizerdev/authorizer/internal/memory_store"
 	"github.com/authorizerdev/authorizer/internal/metrics"
 	"github.com/authorizerdev/authorizer/internal/parsers"
 	"github.com/authorizerdev/authorizer/internal/token"
@@ -116,15 +118,21 @@ func (h *httpProvider) LogoutHandler() gin.HandlerFunc {
 			sessionToken = loginMethod + ":" + userID
 		}
 
-		// A failure changes the answer, not the rest: this browser must still
-		// forget the session, and the other applications must still hear of it.
+		// A failure changes the answer, not the rest: the other applications must
+		// still hear of it, and this browser must forget the session, unless the
+		// cookie is the only way left to end it.
 		deleteErr := h.MemoryStoreProvider.DeleteUserSession(sessionToken, sessionData.Nonce)
 		status, metadata := metrics.StatusSuccess, ""
 		if deleteErr != nil {
 			log.Error().Err(deleteErr).Msg("failed to delete user session")
 			status, metadata = metrics.StatusFailure, `{"session_ended":"pending"}`
+			if !errors.Is(deleteErr, memory_store.ErrRetryScheduled) {
+				metadata = `{"session_ended":"failed"}`
+			}
 		}
-		cookie.DeleteSession(gc, h.Config.AppCookieSecure, cookie.ParseSameSite(h.Config.AppCookieSameSite))
+		if deleteErr == nil || errors.Is(deleteErr, memory_store.ErrRetryScheduled) {
+			cookie.DeleteSession(gc, h.Config.AppCookieSecure, cookie.ParseSameSite(h.Config.AppCookieSameSite))
+		}
 		metrics.RecordAuthEvent(metrics.EventLogout, status)
 		if deleteErr == nil {
 			metrics.ActiveSessions.Dec()
@@ -161,7 +169,7 @@ func (h *httpProvider) LogoutHandler() gin.HandlerFunc {
 		if deleteErr != nil {
 			gc.JSON(http.StatusServiceUnavailable, gin.H{
 				"error":             "temporarily_unavailable",
-				"error_description": "You are signed out of this browser, but the session could not be ended on the server yet",
+				"error_description": "The session could not be ended yet; please retry",
 			})
 			return
 		}

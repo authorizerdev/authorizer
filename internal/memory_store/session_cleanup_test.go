@@ -121,7 +121,8 @@ func TestSessionCleanupIsRetried(t *testing.T) {
 	store.down = true
 	require.ErrorIs(t, r.DeleteUserSession(key, "n"), errDown)
 	require.ErrorIs(t, r.DeleteUserSession(key, "n"), errDown)
-	require.ErrorIs(t, r.DeleteUserSession(key, strings.Repeat("n", 300)), errDown)
+	require.ErrorIs(t, r.DeleteUserSession(key, "n"), ErrRetryScheduled)
+	require.NotErrorIs(t, r.DeleteUserSession(key, strings.Repeat("n", 300)), ErrRetryScheduled)
 	rows, err := db.GetAllMFASessionsByUserID(ctx, pendingSignOutOwner)
 	require.NoError(t, err)
 	require.Len(t, rows, 1, "a repeated sign-out is recorded once, one that would be cut off never")

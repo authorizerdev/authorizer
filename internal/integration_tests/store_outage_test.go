@@ -20,7 +20,7 @@ import (
 type outageStore struct {
 	memory_store.Provider
 	down, failDelete bool
-	endedAll         []string
+	endedAll, tried  []string
 }
 
 var errStoreDown = errors.New("connection refused")
@@ -33,6 +33,7 @@ func (s *outageStore) GetUserSession(userID, key string) (string, error) {
 }
 
 func (s *outageStore) DeleteUserSession(userID, key string) error {
+	s.tried = append(s.tried, userID)
 	if s.down || s.failDelete {
 		return errStoreDown
 	}
@@ -84,7 +85,21 @@ func TestStoreOutageIsNotAVerdict(t *testing.T) {
 	_, err = ts.GraphQLProvider.Session(ctx, nil)
 	require.ErrorContains(t, err, "temporarily unavailable")
 	_, err = ts.GraphQLProvider.Logout(ctx)
-	require.ErrorContains(t, err, "temporarily unavailable")
+	require.ErrorContains(t, err, "could not end the session yet", "sign-out must be attempted even so")
+	require.NotEmpty(t, store.tried)
+
+	// An ID token has the session's nonce too, but revoking it ends nothing.
+	store.tried = nil
+	require.Equal(t, http.StatusServiceUnavailable, postRevoke(t, ts, authToken.IDToken.Token, "").Code)
+	require.Empty(t, store.tried)
+
+	router.GET("/userinfo", ts.HttpProvider.UserInfoHandler())
+	w = httptest.NewRecorder()
+	r, _ = http.NewRequest(http.MethodGet, "/userinfo", nil)
+	r.Host = "localhost"
+	r.Header.Set("Authorization", "Bearer "+access)
+	router.ServeHTTP(w, r)
+	require.Equal(t, http.StatusServiceUnavailable, w.Code, "userinfo: %s", w.Body.String())
 
 	// Nothing above ended the session or made it unusable.
 	store.down = false
