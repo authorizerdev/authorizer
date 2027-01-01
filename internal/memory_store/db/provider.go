@@ -157,16 +157,21 @@ func (p *provider) ClaimRefreshToken(userId, nonce string) (bool, error) {
 // DeleteUserSession deletes the user session
 func (p *provider) DeleteUserSession(userId, key string) error {
 	ctx := context.Background()
+	// The browser session goes last, and only if the tokens are gone. Nothing
+	// retries here, so the user has to, and signing out needs that session.
 	keys := []string{
-		constants.TokenTypeSessionToken + "_" + key,
 		constants.TokenTypeAccessToken + "_" + key,
 		constants.TokenTypeRefreshToken + "_" + key,
+		constants.TokenTypeSessionToken + "_" + key,
 	}
 
-	// One failure does not stop the rest, but the caller must know that part of
-	// the session is still valid. A row that is already gone is the goal.
+	// The caller must know that part of the session is still valid. A row that is
+	// already gone is the goal.
 	var errs []error
-	for _, k := range keys {
+	for i, k := range keys {
+		if i == len(keys)-1 && len(errs) > 0 {
+			break
+		}
 		err := p.deleteSessionTokenByUserIDAndKey(ctx, userId, k)
 		if err != nil && !storage.IsNotFound(err) {
 			p.dependencies.Log.Debug().Err(err).Msgf("Error deleting session token for user %s and key %s", userId, k)
