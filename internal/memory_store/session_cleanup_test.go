@@ -115,7 +115,7 @@ func TestSessionCleanupIsRetried(t *testing.T) {
 	require.Zero(t, pending())
 
 	// A single sign-out is retried too, and ends only that session.
-	id, key = signIn()
+	_, key = signIn()
 	const second = constants.TokenTypeSessionToken + "_second"
 	require.NoError(t, store.SetUserSession(key, second, "x", time.Now().Add(time.Hour).Unix()))
 	store.down = true
