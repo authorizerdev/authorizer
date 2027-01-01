@@ -18,13 +18,18 @@ type Dependencies struct {
 
 // New returns a new memory store provider. Every backend is wrapped in
 // errorBoundary so its errors are marked internal and masked by the transports,
-// and in revocationGuard so RevocationWatch can see revocations.
+// and in revocationGuard so RevocationWatch can see revocations. Redis is also
+// wrapped in cleanupRetrier, as it can fail while the database works.
 func New(cfg *config.Config, deps *Dependencies) (Provider, error) {
 	next, err := newBackend(cfg, deps)
 	if err != nil {
 		return nil, err
 	}
-	return &errorBoundary{next: &revocationGuard{next}}, nil
+	next = &revocationGuard{next}
+	if cfg.RedisURL != "" && deps.StorageProvider != nil {
+		next = &cleanupRetrier{Provider: next, storage: deps.StorageProvider, log: deps.Log, minAge: pendingCleanupAge}
+	}
+	return &errorBoundary{next: next}, nil
 }
 
 func newBackend(cfg *config.Config, deps *Dependencies) (Provider, error) {

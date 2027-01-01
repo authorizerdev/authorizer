@@ -918,6 +918,13 @@ func runRoot(c *cobra.Command, args []string) {
 		return nil
 	})
 
+	// Ends sessions that Redis could not delete when a password changed or an
+	// account was disabled. Returns at once without Redis.
+	g.Go(func() error {
+		memory_store.RunSessionCleanup(ctx, memoryStoreProvider, memory_store.SessionCleanupInterval)
+		return nil
+	})
+
 	// Setup signal handler to allow for graceful termination. SIGTERM is how
 	// container runtimes, Kubernetes and systemd stop a process; without it
 	// they killed the server outright, skipping the drain below.

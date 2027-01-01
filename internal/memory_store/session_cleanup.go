@@ -1,0 +1,193 @@
+package memory_store
+
+import (
+	"context"
+	"runtime/debug"
+	"time"
+
+	"github.com/rs/zerolog"
+
+	"github.com/authorizerdev/authorizer/internal/storage"
+	"github.com/authorizerdev/authorizer/internal/storage/schemas"
+)
+
+const (
+	// pendingCleanupOwner is the reserved user_id of unfinished cleanups. They
+	// are kept as rows of the MFA session table, which is otherwise unused with
+	// Redis, can be listed by user_id on every database and needs no new schema.
+	// It is never a real user's id, so no MFA lookup can match one.
+	pendingCleanupOwner = "__authorizer_session_cleanup__"
+	// pendingCleanupExpiresAt keeps the rows out of the expired-session reaper,
+	// should the server later run without Redis. 9999-12-31T23:59:59Z.
+	pendingCleanupExpiresAt int64 = 253402300799
+	pendingCleanupLease           = "session_cleanup:"
+	// The lease outlives any deletion: a second one started meanwhile could end a
+	// session the user has signed in to since.
+	pendingCleanupLeaseSecs = 120
+	// pendingCleanupAge is how old a row must be before it is retried. A younger
+	// one may belong to a request that is still deleting, for the same reason. A
+	// deletion that failed does not wait for it, see failedCleanupCreatedAt.
+	pendingCleanupAge = 10 * time.Minute
+	// failedCleanupCreatedAt marks a row as due at once. Not zero, which storage
+	// replaces with the current time.
+	failedCleanupCreatedAt int64 = 1
+	pendingCleanupTimeout        = 10 * time.Second
+	// SessionCleanupInterval is how often RunSessionCleanup should retry.
+	SessionCleanupInterval = 30 * time.Second
+)
+
+// cleanupRetrier makes DeleteAllUserSessions survive a Redis outage. The
+// credential change that calls it is already saved in the database by then, so
+// without a retry a session Redis could not delete would outlive it. Each
+// cleanup is written to the database first and removed once it has succeeded;
+// RunSessionCleanup repeats the ones left behind by an error, or by a server that
+// stopped while deleting. One that stops between saving the credential and
+// calling this leaves no record.
+//
+// A retry ends all of the user's sessions, including one started since the
+// failure. That user has to sign in once more.
+type cleanupRetrier struct {
+	Provider
+	storage storage.Provider
+	log     *zerolog.Logger
+	minAge  time.Duration
+}
+
+func (r *cleanupRetrier) DeleteAllUserSessions(userID string) error {
+	row := &schemas.MFASession{UserID: pendingCleanupOwner, KeyName: userID, ExpiresAt: pendingCleanupExpiresAt}
+	ctx, cancel := context.WithTimeout(context.Background(), pendingCleanupTimeout)
+	defer cancel()
+	// Not being able to record it is no reason not to try.
+	recordErr := r.storage.AddMFASession(ctx, row)
+	if recordErr != nil {
+		r.log.Error().Err(recordErr).Str("user_id", userID).Msg("failed to record a session cleanup; it will not be retried if it fails")
+	}
+	if err := r.Provider.DeleteAllUserSessions(userID); err != nil {
+		if recordErr == nil {
+			r.log.Warn().Err(err).Str("user_id", userID).Msg("failed to end all of a user's sessions; will retry")
+			r.markFailed(row)
+		}
+		return err
+	}
+	if recordErr == nil {
+		r.finish(row)
+	}
+	return nil
+}
+
+// markFailed makes row due for a retry now. If it cannot, the row is retried
+// once it is old enough.
+func (r *cleanupRetrier) markFailed(row *schemas.MFASession) {
+	ctx, cancel := context.WithTimeout(context.Background(), pendingCleanupTimeout)
+	defer cancel()
+	due := &schemas.MFASession{
+		UserID: pendingCleanupOwner, KeyName: row.KeyName,
+		ExpiresAt: pendingCleanupExpiresAt, CreatedAt: failedCleanupCreatedAt,
+	}
+	if err := r.storage.AddMFASession(ctx, due); err != nil {
+		r.log.Warn().Err(err).Str("user_id", row.KeyName).Msg("failed to schedule a session cleanup at once; it will be retried later")
+		return
+	}
+	r.finish(row)
+}
+
+// finish removes the record of a cleanup that succeeded. A failure is only
+// logged: the cleanup then runs once more.
+func (r *cleanupRetrier) finish(row *schemas.MFASession) {
+	ctx, cancel := context.WithTimeout(context.Background(), pendingCleanupTimeout)
+	defer cancel()
+	if err := r.storage.DeleteMFASession(ctx, row.ID); err != nil && !storage.IsNotFound(err) {
+		r.log.Warn().Err(err).Str("user_id", row.KeyName).Msg("failed to remove a finished session cleanup; it will run again")
+	}
+}
+
+// retry repeats the unfinished cleanups. It stops at the first failure: the
+// store is most likely still down, and the rest wait for the next run.
+func (r *cleanupRetrier) retry(ctx context.Context) {
+	listCtx, cancel := context.WithTimeout(ctx, pendingCleanupTimeout)
+	defer cancel()
+	rows, err := r.storage.GetAllMFASessionsByUserID(listCtx, pendingCleanupOwner)
+	if err != nil {
+		if ctx.Err() == nil {
+			r.log.Error().Err(err).Msg("failed to list unfinished session cleanups")
+		}
+		return
+	}
+	// One deletion covers every row a user has by now.
+	due := map[string][]*schemas.MFASession{}
+	for _, row := range rows {
+		if time.Since(time.Unix(row.CreatedAt, 0)) >= r.minAge {
+			due[row.KeyName] = append(due[row.KeyName], row)
+		}
+	}
+	for userID, rows := range due {
+		if ctx.Err() != nil {
+			return
+		}
+		// One server at a time: on Redis a cleanup scans every key.
+		lease := pendingCleanupLease + userID
+		claimed, err := r.SetCacheNX(lease, "1", pendingCleanupLeaseSecs)
+		if err != nil {
+			r.log.Warn().Err(err).Int("pending", len(due)).Msg("session cleanups are still waiting for the memory store")
+			return
+		}
+		if !claimed {
+			continue
+		}
+		err = r.Provider.DeleteAllUserSessions(userID)
+		if err == nil {
+			for _, row := range rows {
+				r.finish(row)
+			}
+		}
+		// Only after the rows are gone, so that no other server repeats them.
+		_ = r.DeleteCache(lease)
+		if err != nil {
+			r.log.Warn().Err(err).Str("user_id", userID).Msg("failed to end all of a user's sessions; will retry")
+			return
+		}
+		r.log.Info().Str("user_id", userID).Msg("ended a user's sessions after an earlier failure")
+	}
+}
+
+// RunSessionCleanup retries unfinished session cleanups, once at startup and
+// then every interval, until ctx is cancelled. It returns at once for a store
+// that does not need it: the in-memory one cannot fail, and the database-backed
+// one fails only together with the database that would hold the record.
+func RunSessionCleanup(ctx context.Context, p Provider, interval time.Duration) {
+	b, ok := p.(*errorBoundary)
+	if !ok {
+		return
+	}
+	r, ok := b.next.(*cleanupRetrier)
+	if !ok {
+		return
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		// Redis calls do not stop with ctx and can block for a minute while it is
+		// unreachable. Shutdown must not wait for that, as the rows remain, so this
+		// is not an asyncutil.Go goroutine: those are waited for.
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer func() {
+				if p := recover(); p != nil {
+					r.log.Error().Interface("panic", p).Str("stack", string(debug.Stack())).Msg("recovered panic in session cleanup")
+				}
+			}()
+			r.retry(ctx)
+		}()
+		select {
+		case <-ctx.Done():
+			return
+		case <-done:
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}

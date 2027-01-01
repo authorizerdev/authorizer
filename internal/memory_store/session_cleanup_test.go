@@ -1,0 +1,172 @@
+package memory_store
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/rs/zerolog"
+	"github.com/stretchr/testify/require"
+
+	"github.com/authorizerdev/authorizer/internal/config"
+	"github.com/authorizerdev/authorizer/internal/constants"
+	"github.com/authorizerdev/authorizer/internal/memory_store/in_memory"
+	"github.com/authorizerdev/authorizer/internal/memory_store/redis"
+	"github.com/authorizerdev/authorizer/internal/storage"
+	"github.com/authorizerdev/authorizer/internal/storage/schemas"
+)
+
+// flakyStore is a memory store that can be taken down.
+type flakyStore struct {
+	Provider
+	down      bool
+	deletions int
+}
+
+var errDown = errors.New("store is down")
+
+func (f *flakyStore) DeleteAllUserSessions(userID string) error {
+	if f.down {
+		return errDown
+	}
+	f.deletions++
+	return f.Provider.DeleteAllUserSessions(userID)
+}
+
+func (f *flakyStore) SetCacheNX(key, value string, ttl int64) (bool, error) {
+	if f.down {
+		return false, errDown
+	}
+	return f.Provider.SetCacheNX(key, value, ttl)
+}
+
+func TestSessionCleanupIsRetried(t *testing.T) {
+	log := zerolog.Nop()
+	ctx := context.Background()
+	cfg := &config.Config{
+		Env: constants.TestEnv, DatabaseType: constants.DbTypeSqlite,
+		DatabaseURL: filepath.Join(t.TempDir(), "cleanup.db"),
+	}
+	db, err := storage.New(cfg, &storage.Dependencies{Log: &log})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	mem, err := in_memory.NewInMemoryProvider(cfg, &in_memory.Dependencies{Log: &log})
+	require.NoError(t, err)
+	store := &flakyStore{Provider: mem}
+	r := &cleanupRetrier{Provider: store, storage: db, log: &log, minAge: pendingCleanupAge}
+
+	const entry = constants.TokenTypeSessionToken + "_n"
+	signIn := func() (id, key string) {
+		id = uuid.NewString()
+		key = constants.AuthRecipeMethodBasicAuth + ":" + id
+		require.NoError(t, store.SetUserSession(key, entry, "x", time.Now().Add(time.Hour).Unix()))
+		return id, key
+	}
+	alive := func(key string) bool {
+		_, err := store.GetUserSession(key, entry)
+		return err == nil
+	}
+	pending := func() int {
+		rows, err := db.GetAllMFASessionsByUserID(ctx, pendingCleanupOwner)
+		require.NoError(t, err)
+		return len(rows)
+	}
+
+	// A cleanup that works leaves nothing behind.
+	id, key := signIn()
+	require.NoError(t, r.DeleteAllUserSessions(id))
+	require.False(t, alive(key))
+	require.Zero(t, pending())
+
+	// One that fails still reports it, and waits while the store is down.
+	id, key = signIn()
+	_, other := signIn()
+	store.down = true
+	require.ErrorIs(t, r.DeleteAllUserSessions(id), errDown)
+	require.ErrorIs(t, r.DeleteAllUserSessions(id), errDown)
+	r.retry(ctx)
+	require.Equal(t, 2, pending())
+	require.True(t, alive(key))
+
+	// Another server is already on it.
+	store.down = false
+	_, err = store.SetCacheNX(pendingCleanupLease+id, "1", 60)
+	require.NoError(t, err)
+	r.retry(ctx)
+	require.True(t, alive(key))
+	require.NoError(t, store.DeleteCache(pendingCleanupLease+id))
+
+	store.deletions = 0
+	r.retry(ctx)
+	require.False(t, alive(key), "the session must end once the store is back")
+	require.Equal(t, 1, store.deletions, "one deletion covers both failures")
+	require.True(t, alive(other), "another user must not be signed out")
+	require.Zero(t, pending())
+
+	// A new record may belong to a request that is still deleting. Repeating that
+	// could end a session the user has signed in to since.
+	id, key = signIn()
+	running := &schemas.MFASession{UserID: pendingCleanupOwner, KeyName: id, ExpiresAt: pendingCleanupExpiresAt}
+	require.NoError(t, db.AddMFASession(ctx, running))
+	r.retry(ctx)
+	require.True(t, alive(key))
+	// Left behind by a server that stopped, it is due later.
+	r.minAge = 0
+	r.retry(ctx)
+	require.False(t, alive(key))
+	require.Zero(t, pending())
+}
+
+// Shutdown must not wait for a store that does not answer.
+func TestSessionCleanupStopsWhileBlocked(t *testing.T) {
+	log := zerolog.Nop()
+	release := make(chan struct{})
+	defer close(release)
+	entered := make(chan struct{})
+	r := &cleanupRetrier{storage: blockedStorage{entered: entered, release: release}, log: &log}
+	ctx, cancel := context.WithCancel(context.Background())
+	stopped := make(chan struct{})
+	go func() {
+		RunSessionCleanup(ctx, &errorBoundary{next: r}, time.Hour)
+		close(stopped)
+	}()
+	<-entered
+	cancel()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("still waiting for the store")
+	}
+}
+
+type blockedStorage struct {
+	storage.Provider
+	entered, release chan struct{}
+}
+
+func (b blockedStorage) GetAllMFASessionsByUserID(context.Context, string) ([]*schemas.MFASession, error) {
+	close(b.entered)
+	<-b.release
+	return nil, nil
+}
+
+// The record must not hide the Redis client from the distributed rate limiter.
+func TestRedisClientSeesThroughWrappers(t *testing.T) {
+	inner := &clientStore{}
+	p := &errorBoundary{next: &cleanupRetrier{Provider: &revocationGuard{inner}}}
+	RedisClient(p)
+	require.True(t, inner.asked)
+}
+
+type clientStore struct {
+	Provider
+	asked bool
+}
+
+func (c *clientStore) Client() redis.RedisClient {
+	c.asked = true
+	return nil
+}
