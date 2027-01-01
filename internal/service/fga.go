@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/authorizerdev/authorizer/internal/constants"
 	"github.com/authorizerdev/authorizer/internal/graph/model"
 	"github.com/authorizerdev/authorizer/internal/metrics"
+	"github.com/authorizerdev/authorizer/internal/token"
 )
 
 // ErrFgaNotEnabled is returned by every fine-grained-authorization (FGA)
@@ -172,7 +174,11 @@ func (p *provider) resolveFgaCaller(ctx context.Context, meta RequestMetadata) (
 		actorID = strings.TrimSpace(principal.ActorID)
 	} else if meta.Request != nil && p.TokenProvider != nil {
 		gc := &gin.Context{Request: meta.Request}
-		if tokenData, terr := p.TokenProvider.GetUserIDFromSessionOrAccessToken(gc); terr == nil && tokenData != nil && strings.TrimSpace(tokenData.UserID) != "" {
+		tokenData, terr := p.TokenProvider.GetUserIDFromSessionOrAccessToken(gc)
+		if errors.Is(terr, token.ErrTemporarilyUnavailable) {
+			return fgaCaller{}, callerError(terr)
+		}
+		if terr == nil && tokenData != nil && strings.TrimSpace(tokenData.UserID) != "" {
 			callerID = tokenData.UserID
 			loginMethod = tokenData.LoginMethod
 			actorID = strings.TrimSpace(tokenData.ActorID)
@@ -357,6 +363,10 @@ func (p *provider) enforceRequiredRelations(ctx context.Context, meta RequestMet
 	// [agent:<client_id>, user:<sub>] for a delegated one, with EVERY subject
 	// required to pass.
 	caller, err := p.resolveFgaCaller(ctx, meta)
+	var svcErr *Error
+	if errors.As(err, &svcErr) && svcErr.Kind == KindUnavailable {
+		return err
+	}
 	if err != nil {
 		return PermissionDenied("unauthorized")
 	}

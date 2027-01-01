@@ -152,6 +152,81 @@ func TestSessionCleanupIsRetried(t *testing.T) {
 	require.Zero(t, pending())
 }
 
+// signInRaceDB runs a hook after the first listing, as if another server had
+// worked meanwhile.
+type signInRaceDB struct {
+	storage.Provider
+	then func()
+}
+
+func (d *signInRaceDB) GetAllMFASessionsByUserID(ctx context.Context, id string) ([]*schemas.MFASession, error) {
+	rows, err := d.Provider.GetAllMFASessionsByUserID(ctx, id)
+	if then := d.then; then != nil {
+		d.then = nil
+		then()
+	}
+	return rows, err
+}
+
+// halfDownStore ends the sessions it can reach and reports that some are left.
+type halfDownStore struct{ Provider }
+
+func (s halfDownStore) DeleteAllUserSessions(userID string) error {
+	return errors.Join(errDown, s.Provider.DeleteAllUserSessions(userID))
+}
+
+// A retry may end a session the user has started since, but must not go on doing so.
+func TestSessionCleanupSparesNewSessions(t *testing.T) {
+	log := zerolog.Nop()
+	ctx := context.Background()
+	cfg := &config.Config{
+		Env: constants.TestEnv, DatabaseType: constants.DbTypeSqlite,
+		DatabaseURL: filepath.Join(t.TempDir(), "spare.db"),
+	}
+	db, err := storage.New(cfg, &storage.Dependencies{Log: &log})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	mem, err := in_memory.NewInMemoryProvider(cfg, &in_memory.Dependencies{Log: &log})
+	require.NoError(t, err)
+	server := func(store Provider, db storage.Provider) *cleanupRetrier {
+		return &cleanupRetrier{Provider: store, storage: db, log: &log, minAge: pendingCleanupAge}
+	}
+	const entry = constants.TokenTypeSessionToken + "_new"
+	signIn := func(user string) {
+		require.NoError(t, mem.SetUserSession("basic_auth:"+user, entry, "x", time.Now().Add(time.Hour).Unix()))
+	}
+	alive := func(user string) bool {
+		_, err := mem.GetUserSession("basic_auth:"+user, entry)
+		return err == nil
+	}
+
+	// Two servers read the same list. One finishes, and the user signs in again.
+	require.ErrorIs(t, server(&flakyStore{Provider: mem, down: true}, db).DeleteAllUserSessions("u1"), ErrRetryScheduled)
+	server(mem, &signInRaceDB{Provider: db, then: func() {
+		server(mem, db).retry(ctx)
+		signIn("u1")
+	}}).retry(ctx)
+	require.True(t, alive("u1"), "a finished cleanup must not be repeated from an old list")
+
+	// A part of the store stays down, so every attempt fails.
+	half := halfDownStore{mem}
+	require.ErrorIs(t, server(half, db).DeleteAllUserSessions("u2"), ErrRetryScheduled)
+	signIn("u2")
+	server(half, db).retry(ctx)
+	require.False(t, alive("u2"), "the old session may be anywhere, so all must end")
+	signIn("u2")
+	for range 3 {
+		server(half, db).retry(ctx)
+	}
+	require.True(t, alive("u2"), "no second attempt on any server while the lease lasts")
+	require.NoError(t, mem.DeleteCache(pendingCleanupLease+"u2"))
+	server(mem, db).retry(ctx)
+	require.False(t, alive("u2"), "it must be finished after that")
+	rows, err := db.GetAllMFASessionsByUserID(ctx, pendingCleanupOwner)
+	require.NoError(t, err)
+	require.Empty(t, rows)
+}
+
 // Shutdown must not wait for a store that does not answer.
 func TestSessionCleanupStopsWhileBlocked(t *testing.T) {
 	log := zerolog.Nop()

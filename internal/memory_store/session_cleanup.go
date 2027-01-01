@@ -61,7 +61,8 @@ var ErrRetryScheduled = errors.New("the session will be ended later")
 // calling this leaves no record.
 //
 // A retry ends all of the user's sessions, including one started since the
-// failure. That user has to sign in once more.
+// failure. That user has to sign in once more, or again after each attempt while
+// only a part of Redis is down: an old session may be in the part that is.
 type cleanupRetrier struct {
 	Provider
 	storage storage.Provider
@@ -186,23 +187,9 @@ func (r *cleanupRetrier) finish(row *schemas.MFASession) {
 // retry repeats the unfinished cleanups. It stops at the first failure: the
 // store is most likely still down, and the rest wait for the next run.
 func (r *cleanupRetrier) retry(ctx context.Context) {
-	listCtx, cancel := context.WithTimeout(ctx, pendingCleanupTimeout)
-	defer cancel()
-	rows, err := r.storage.GetAllMFASessionsByUserID(listCtx, pendingCleanupOwner)
+	_, due, err := r.unfinished(ctx)
 	if err != nil {
-		if ctx.Err() == nil {
-			r.log.Error().Err(err).Msg("failed to list unfinished session cleanups")
-		}
 		return
-	}
-	// One deletion covers every row a user has by now,
-	// also the recent ones: each was written after the change it belongs to.
-	byUser, due := map[string][]*schemas.MFASession{}, map[string]bool{}
-	for _, row := range rows {
-		byUser[row.KeyName] = append(byUser[row.KeyName], row)
-		if time.Since(time.Unix(row.CreatedAt, 0)) >= r.minAge {
-			due[row.KeyName] = true
-		}
 	}
 	for userID := range due {
 		if ctx.Err() != nil {
@@ -219,23 +206,52 @@ func (r *cleanupRetrier) retry(ctx context.Context) {
 		if !claimed {
 			continue
 		}
-		err = r.Provider.DeleteAllUserSessions(userID)
-		if err == nil {
+		// Read again now that no other server can be working on this user. One may
+		// have finished since, and the user may have signed in again.
+		byUser, stillDue, err := r.unfinished(ctx)
+		if err == nil && stillDue[userID] {
+			if err := r.Provider.DeleteAllUserSessions(userID); err != nil {
+				// The lease is left to expire. This may have ended a new session, so
+				// it must not repeat on every run of every server.
+				r.log.Warn().Err(err).Str("user_id", userID).Msg("failed to end all of a user's sessions; will retry")
+				return
+			}
 			for _, row := range byUser[userID] {
 				r.finish(row)
 			}
+			r.log.Info().Str("user_id", userID).Msg("ended a user's sessions after an earlier failure")
 		}
-		// Only after the rows are gone, so that no other server repeats them, and
-		// only if this one still holds it.
+		// Only after the rows are gone, and only if this server still holds it.
 		if v, getErr := r.GetCache(lease); getErr == nil && v == holder {
 			_ = r.DeleteCache(lease)
 		}
 		if err != nil {
-			r.log.Warn().Err(err).Str("user_id", userID).Msg("failed to end all of a user's sessions; will retry")
 			return
 		}
-		r.log.Info().Str("user_id", userID).Msg("ended a user's sessions after an earlier failure")
 	}
+}
+
+// unfinished returns the rows of every unfinished cleanup by user, and the users
+// for whom one is due. One deletion covers every row a user has by now, also the
+// recent ones: each was written after the change it belongs to.
+func (r *cleanupRetrier) unfinished(ctx context.Context) (byUser map[string][]*schemas.MFASession, due map[string]bool, err error) {
+	listCtx, cancel := context.WithTimeout(ctx, pendingCleanupTimeout)
+	defer cancel()
+	rows, err := r.storage.GetAllMFASessionsByUserID(listCtx, pendingCleanupOwner)
+	if err != nil {
+		if ctx.Err() == nil {
+			r.log.Error().Err(err).Msg("failed to list unfinished session cleanups")
+		}
+		return nil, nil, err
+	}
+	byUser, due = map[string][]*schemas.MFASession{}, map[string]bool{}
+	for _, row := range rows {
+		byUser[row.KeyName] = append(byUser[row.KeyName], row)
+		if time.Since(time.Unix(row.CreatedAt, 0)) >= r.minAge {
+			due[row.KeyName] = true
+		}
+	}
+	return byUser, due, nil
 }
 
 // RunSessionCleanup retries unfinished session cleanups, once at startup and

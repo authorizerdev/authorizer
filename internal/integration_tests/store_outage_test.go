@@ -17,6 +17,7 @@ import (
 
 	authorizerv1 "github.com/authorizerdev/authorizer/gen/go/authorizer/v1"
 	"github.com/authorizerdev/authorizer/internal/constants"
+	"github.com/authorizerdev/authorizer/internal/graph/model"
 	"github.com/authorizerdev/authorizer/internal/memory_store"
 	"github.com/authorizerdev/authorizer/internal/service"
 	"github.com/authorizerdev/authorizer/internal/token"
@@ -27,6 +28,7 @@ type outageStore struct {
 	memory_store.Provider
 	down, failDelete, failDeleteAll bool
 	failLookups                     int // how many of the next lookups fail
+	failLookupsAfter                int // if set, lookups fail after this many
 	endedAll, tried                 []string
 }
 
@@ -39,6 +41,11 @@ func (s *outageStore) GetUserSession(userID, key string) (string, error) {
 	}
 	if s.down {
 		return "", errStoreDown
+	}
+	if s.failLookupsAfter > 0 {
+		if s.failLookupsAfter--; s.failLookupsAfter == 0 {
+			s.down = true
+		}
 	}
 	return s.Provider.GetUserSession(userID, key)
 }
@@ -64,6 +71,20 @@ func (s *outageStore) DeleteAllUserSessions(userID string) error {
 		return errStoreDown
 	}
 	return s.Provider.DeleteAllUserSessions(userID)
+}
+
+func (s *outageStore) DeleteMfaSession(userID, key string) error {
+	if s.failDelete {
+		return errStoreDown
+	}
+	return s.Provider.DeleteMfaSession(userID, key)
+}
+
+func (s *outageStore) DeleteCache(key string) error {
+	if s.failDelete {
+		return errStoreDown
+	}
+	return s.Provider.DeleteCache(key)
 }
 
 func withOutageStore(t *testing.T) *outageStore {
@@ -104,6 +125,10 @@ func TestStoreOutageIsNotAVerdict(t *testing.T) {
 
 	ts.GinContext.Request.Header.Set("Cookie", constants.AppCookieName+"_session="+authToken.FingerPrintHash)
 	_, err = ts.GraphQLProvider.Session(ctx, nil)
+	require.ErrorContains(t, err, "temporarily unavailable")
+	_, err = ts.GraphQLProvider.ValidateSession(ctx, &model.ValidateSessionRequest{Cookie: authToken.FingerPrintHash})
+	require.ErrorContains(t, err, "temporarily unavailable")
+	_, err = ts.GraphQLProvider.ValidateJWTToken(ctx, &model.ValidateJWTTokenRequest{TokenType: constants.TokenTypeAccessToken, Token: access})
 	require.ErrorContains(t, err, "temporarily unavailable")
 	_, err = ts.GraphQLProvider.Logout(ctx)
 	require.ErrorContains(t, err, "could not end the session yet", "sign-out must be attempted even so")

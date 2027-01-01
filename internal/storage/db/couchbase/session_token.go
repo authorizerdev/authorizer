@@ -79,7 +79,7 @@ func (p *provider) DeleteSessionTokenByUserIDAndKey(ctx context.Context, userId,
 	for q.Next() {
 		var row idRow
 		if err := q.Row(&row); err != nil {
-			continue
+			return false, err
 		}
 		if _, rErr := p.db.Collection(schemas.Collections.SessionToken).Remove(row.ID, &gocb.RemoveOptions{Context: ctx}); rErr != nil {
 			if errors.Is(rErr, gocb.ErrDocumentNotFound) {
@@ -88,6 +88,10 @@ func (p *provider) DeleteSessionTokenByUserIDAndKey(ctx context.Context, userId,
 			return false, rErr
 		}
 		deleted = true
+	}
+	// Without this, a query that broke off would pass for a session that is gone.
+	if err := q.Err(); err != nil {
+		return false, err
 	}
 	return deleted, nil
 }
@@ -307,9 +311,12 @@ func (p *provider) GetAllMFASessionsByUserID(ctx context.Context, userId string)
 	for q.Next() {
 		var session schemas.MFASession
 		if err := q.Row(&session); err != nil {
-			continue
+			return nil, err
 		}
 		sessions = append(sessions, &session)
+	}
+	if err := q.Err(); err != nil {
+		return nil, err
 	}
 	return sessions, nil
 }
