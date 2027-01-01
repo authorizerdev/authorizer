@@ -252,21 +252,29 @@ func TestRestartKeepsIdentifierIndexesOfOlderReleases(t *testing.T) {
 			})
 			require.NoError(t, err)
 
+			list := func() map[string]string {
+				cursor, err := users.Indexes().List(ctx)
+				require.NoError(t, err)
+				var specs []bson.Raw
+				require.NoError(t, cursor.All(ctx, &specs))
+				byName := map[string]string{}
+				for _, s := range specs {
+					byName[s.Lookup("name").StringValue()] = s.String() // keeps the order of the filter
+				}
+				return byName
+			}
+			before := list()
+			require.Len(t, before, 4, "the three identifier indexes and _id")
 			logs.Reset()
 			again, err := NewProvider(cfg, &Dependencies{Log: &logger})
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = again.Close() })
 			assert.NotContains(t, logs.String(), "unique index")
 			require.NoError(t, again.EnsureIdentifierIndexes(ctx))
-			specs, err := users.Indexes().ListSpecifications(ctx)
-			require.NoError(t, err)
-			unchanged := 0
-			for _, s := range specs {
-				if s.Unique != nil && *s.Unique {
-					unchanged++
-				}
+			after := list()
+			for name, spec := range before {
+				assert.Equal(t, spec, after[name], "the restart must leave index %s as it was", name)
 			}
-			assert.Equal(t, 3, unchanged, "the restart must neither add nor drop a unique index")
 		})
 	}
 }
