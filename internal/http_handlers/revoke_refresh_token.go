@@ -158,7 +158,21 @@ func (h *httpProvider) RevokeRefreshTokenHandler() gin.HandlerFunc {
 		}
 		matched := false
 		for _, tokenType := range candidates {
-			if h.sessionEntryMatches(sessionToken, tokenType+"_"+nonce, tokenValue) {
+			live, err := h.sessionEntryMatches(sessionToken, tokenType+"_"+nonce, tokenValue)
+			if err != nil {
+				// The token may be live, so 200 would be false. Its signature and
+				// audience are verified, so try to end it all the same: with Redis
+				// that also schedules a retry.
+				_ = h.MemoryStoreProvider.DeleteUserSession(sessionToken, nonce)
+				log.Error().Err(err).Msg("failed to look up the token's session")
+				// RFC 7009 §2.2.1
+				gc.JSON(http.StatusServiceUnavailable, gin.H{
+					"error":             "server_error",
+					"error_description": "The server encountered an unexpected error",
+				})
+				return
+			}
+			if live {
 				matched = true
 				break
 			}

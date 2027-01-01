@@ -32,27 +32,34 @@ func (p *provider) Logout(ctx context.Context, meta RequestMetadata) (*model.Res
 	if tokenData.LoginMethod != "" {
 		sessionKey = tokenData.LoginMethod + ":" + tokenData.UserID
 	}
-	if err := p.MemoryStoreProvider.DeleteUserSession(sessionKey, tokenData.Nonce); err != nil {
-		// The session may still be valid, so the user must not be told otherwise.
-		log.Error().Err(err).Msg("Failed to delete user session")
-		return nil, nil, Unavailable("could not sign out, please try again")
-	}
-
 	for _, c := range cookie.BuildDeleteSessionCookies(meta.HostURL, p.Config.AppCookieSecure, cookie.ParseSameSite(p.Config.AppCookieSameSite)) {
 		side.AddCookie(c)
 	}
-
-	metrics.RecordAuthEvent(metrics.EventLogout, metrics.StatusSuccess)
-	metrics.ActiveSessions.Dec()
+	deleteErr := p.MemoryStoreProvider.DeleteUserSession(sessionKey, tokenData.Nonce)
+	status, metadata := metrics.StatusSuccess, ""
+	if deleteErr != nil {
+		log.Error().Err(deleteErr).Msg("Failed to delete user session")
+		status, metadata = metrics.StatusFailure, `{"session_ended":"pending"}`
+	} else {
+		metrics.ActiveSessions.Dec()
+	}
+	metrics.RecordAuthEvent(metrics.EventLogout, status)
 	p.AuditProvider.LogEvent(applyDelegationActor(tokenData, audit.Event{
 		Action:   constants.AuditLogoutEvent,
 		Protocol: meta.Protocol, ActorID: tokenData.UserID,
 		ActorType:    constants.AuditActorTypeUser,
 		ResourceType: constants.AuditResourceTypeSession,
 		ResourceID:   tokenData.UserID,
+		Metadata:     metadata,
 		IPAddress:    meta.IPAddress,
 		UserAgent:    meta.UserAgent,
 	}))
 
+	if deleteErr != nil {
+		// The session may still be valid, so the user must not be told otherwise.
+		// The side effects are returned as well: the cookie must go even so, or
+		// the next page would renew the session before it can be ended.
+		return nil, side, Unavailable("could not end the session yet, please try again")
+	}
 	return &model.Response{Message: "Logged out successfully"}, side, nil
 }

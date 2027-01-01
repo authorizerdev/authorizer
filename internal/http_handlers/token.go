@@ -143,6 +143,10 @@ func (h *httpProvider) handleRefreshTokenReuse(gc *gin.Context, claims map[strin
 	}
 
 	recRaw, err := h.MemoryStoreProvider.GetUserSession(sessionKey, refreshFamilyKeyPrefix+familyID)
+	if err != nil && !memory_store.IsNotFound(err) {
+		log.Error().Err(err).Str("user_id", sub).Str("family_id", familyID).Msg("refresh token reuse detected, but its family cannot be looked up — nothing revoked")
+		return
+	}
 	if err != nil || recRaw == "" {
 		// No live lineage backing this family: it was never rotated, or was
 		// logged out / expired. Nothing live to revoke — and crucially, no other
@@ -186,14 +190,27 @@ func (h *httpProvider) handleRefreshTokenReuse(gc *gin.Context, claims map[strin
 	// Genuine reuse: revoke only this family's live session (session + access +
 	// refresh entries for the current live nonce). DeleteUserSession is scoped to
 	// this exact (sessionKey, nonce), so other lineages/login-methods survive.
+	revoked := "family"
 	if err := h.MemoryStoreProvider.DeleteUserSession(sessionKey, rec.LiveNonce); err != nil {
-		log.Debug().Err(err).Str("session_key", sessionKey).Msg("Failed to revoke live session on refresh token reuse")
+		// A later retry is for this nonce, and whoever holds the live token can
+		// move the family to a new one before it. Ending all of the user's
+		// sessions reaches that too, and is itself retried with Redis.
+		revoked = "all_sessions"
+		if allErr := h.MemoryStoreProvider.DeleteAllUserSessions(sub); allErr != nil {
+			revoked = "pending"
+			err = errors.Join(err, allErr)
+		}
+		log.Error().Err(err).Str("session_key", sessionKey).Str("revoked", revoked).Msg("Failed to revoke live session on refresh token reuse")
 	}
 	metrics.RecordSecurityEvent("refresh_token_reuse", "token_endpoint")
 	clientID, _ := claims["aud"].(string)
 	log.Warn().Str("user_id", sub).Str("client_id", clientID).Str("family_id", familyID).
-		Msg("refresh token reuse detected — revoked the compromised token family only")
-	metadata, _ := json.Marshal(map[string]string{"client_id": clientID, "family_id": familyID})
+		Str("revoked", revoked).Msg("refresh token reuse detected")
+	meta := map[string]string{"client_id": clientID, "family_id": familyID}
+	if revoked != "family" {
+		meta["revoked"] = revoked
+	}
+	metadata, _ := json.Marshal(meta)
 	h.AuditProvider.LogEvent(audit.Event{
 		Action:       constants.AuditRefreshTokenReuseEvent,
 		ActorID:      sub,
@@ -613,6 +630,16 @@ func (h *httpProvider) TokenHandler() gin.HandlerFunc {
 			// bound to a different client, RFC 6749 §6) MUST be returned with
 			// HTTP 400, not 401.
 			claims, err := h.TokenProvider.ValidateRefreshToken(gc, refreshToken, resolvedClient.ClientID)
+			if errors.Is(err, token.ErrTemporarilyUnavailable) {
+				// Not a verdict on the token. invalid_grant would make the client
+				// discard it and sign the user out.
+				log.Error().Err(err).Msg("Could not validate refresh token")
+				gc.JSON(http.StatusServiceUnavailable, gin.H{
+					"error":             "temporarily_unavailable",
+					"error_description": "Could not complete token issuance",
+				})
+				return
+			}
 			if err != nil {
 				// OAuth 2.1 §6.1 / RFC 9700 §4.14.2 refresh-token reuse
 				// response: a genuine, already-rotated refresh token was

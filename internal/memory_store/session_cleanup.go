@@ -23,12 +23,16 @@ const (
 	// ended. Its rows hold the session's two keys, see DeleteUserSession.
 	pendingSignOutOwner     = "__authorizer_session_sign_out__"
 	pendingSignOutSeparator = "\n"
+	// pendingSignOutMaxKey is the size of the column.
+	pendingSignOutMaxKey      = 255
+	pendingSignOutMaxFailures = 3
 	// pendingCleanupExpiresAt keeps the rows out of the expired-session reaper,
 	// should the server later run without Redis. 9999-12-31T23:59:59Z.
 	pendingCleanupExpiresAt int64 = 253402300799
 	pendingCleanupLease           = "session_cleanup:"
-	// The lease outlives any deletion: a second one started meanwhile could end a
-	// session the user has signed in to since.
+	// The lease outlives a deletion on all but the largest stores, where a second
+	// one could start meanwhile. It is left to expire: deleting it could remove
+	// the one of a server that took over.
 	pendingCleanupLeaseSecs = 120
 	// pendingCleanupAge is how old a row must be before it is retried. A younger
 	// one may belong to a request that is still deleting, for the same reason. A
@@ -83,7 +87,8 @@ func (r *cleanupRetrier) DeleteAllUserSessions(userID string) error {
 
 // DeleteUserSession records the session for a retry if it could not be ended.
 // Unlike above, nothing is written up front: this runs on every token refresh.
-// The retry ends that session only, so it can run at any time.
+// The retry ends the session under that nonce only. It does not follow one that
+// was refreshed meanwhile, so callers must not rely on it against a token thief.
 func (r *cleanupRetrier) DeleteUserSession(sessionKey, nonce string) error {
 	err := r.Provider.DeleteUserSession(sessionKey, nonce)
 	if err == nil {
@@ -91,10 +96,7 @@ func (r *cleanupRetrier) DeleteUserSession(sessionKey, nonce string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), pendingCleanupTimeout)
 	defer cancel()
-	row := &schemas.MFASession{
-		UserID: pendingSignOutOwner, KeyName: sessionKey + pendingSignOutSeparator + nonce, ExpiresAt: pendingCleanupExpiresAt,
-	}
-	if recordErr := r.storage.AddMFASession(ctx, row); recordErr != nil {
+	if recordErr := r.recordSignOut(ctx, sessionKey+pendingSignOutSeparator+nonce); recordErr != nil {
 		r.log.Error().Err(errors.Join(err, recordErr)).Str("session_key", sessionKey).Msg("failed to end a session, and to record it for a retry")
 		return err
 	}
@@ -102,7 +104,23 @@ func (r *cleanupRetrier) DeleteUserSession(sessionKey, nonce string) error {
 	return err
 }
 
-// retrySignOuts ends the sessions DeleteUserSession could not.
+func (r *cleanupRetrier) recordSignOut(ctx context.Context, key string) error {
+	// A nonce can be the client's own, of any length. Some databases would cut it
+	// off, and the retry would then end nothing.
+	if len(key) > pendingSignOutMaxKey {
+		return errors.New("the session's key is too long to record")
+	}
+	// The same old cookie can be sent again and again.
+	if _, err := r.storage.GetMFASessionByUserIDAndKey(ctx, pendingSignOutOwner, key); err == nil {
+		return nil
+	}
+	return r.storage.AddMFASession(ctx, &schemas.MFASession{
+		UserID: pendingSignOutOwner, KeyName: key, ExpiresAt: pendingCleanupExpiresAt,
+	})
+}
+
+// retrySignOuts ends the sessions DeleteUserSession could not. It gives up after
+// a few failures in a row, not the first: one part of a cluster may be down.
 func (r *cleanupRetrier) retrySignOuts(ctx context.Context) {
 	listCtx, cancel := context.WithTimeout(ctx, pendingCleanupTimeout)
 	defer cancel()
@@ -113,15 +131,18 @@ func (r *cleanupRetrier) retrySignOuts(ctx context.Context) {
 		}
 		return
 	}
+	failed := 0
 	for _, row := range rows {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || failed == pendingSignOutMaxFailures {
 			return
 		}
 		sessionKey, nonce, _ := strings.Cut(row.KeyName, pendingSignOutSeparator)
 		if err := r.Provider.DeleteUserSession(sessionKey, nonce); err != nil {
 			r.log.Warn().Err(err).Int("pending", len(rows)).Msg("sessions that could not be ended are still waiting for the memory store")
-			return
+			failed++
+			continue
 		}
+		failed = 0
 		r.finish(row)
 		r.log.Info().Str("session_key", sessionKey).Msg("ended a session after an earlier failure")
 	}
@@ -149,7 +170,7 @@ func (r *cleanupRetrier) finish(row *schemas.MFASession) {
 	ctx, cancel := context.WithTimeout(context.Background(), pendingCleanupTimeout)
 	defer cancel()
 	if err := r.storage.DeleteMFASession(ctx, row.ID); err != nil && !storage.IsNotFound(err) {
-		r.log.Warn().Err(err).Str("user_id", row.KeyName).Msg("failed to remove a finished session cleanup; it will run again")
+		r.log.Warn().Err(err).Str("row_id", row.ID).Msg("failed to remove a finished session cleanup; it will run again")
 	}
 }
 
@@ -165,14 +186,16 @@ func (r *cleanupRetrier) retry(ctx context.Context) {
 		}
 		return
 	}
-	// One deletion covers every row a user has by now.
-	due := map[string][]*schemas.MFASession{}
+	// One deletion covers every row a user has by now,
+	// also the recent ones: each was written after the change it belongs to.
+	byUser, due := map[string][]*schemas.MFASession{}, map[string]bool{}
 	for _, row := range rows {
+		byUser[row.KeyName] = append(byUser[row.KeyName], row)
 		if time.Since(time.Unix(row.CreatedAt, 0)) >= r.minAge {
-			due[row.KeyName] = append(due[row.KeyName], row)
+			due[row.KeyName] = true
 		}
 	}
-	for userID, rows := range due {
+	for userID := range due {
 		if ctx.Err() != nil {
 			return
 		}
@@ -188,12 +211,10 @@ func (r *cleanupRetrier) retry(ctx context.Context) {
 		}
 		err = r.Provider.DeleteAllUserSessions(userID)
 		if err == nil {
-			for _, row := range rows {
+			for _, row := range byUser[userID] {
 				r.finish(row)
 			}
 		}
-		// Only after the rows are gone, so that no other server repeats them.
-		_ = r.DeleteCache(lease)
 		if err != nil {
 			r.log.Warn().Err(err).Str("user_id", userID).Msg("failed to end all of a user's sessions; will retry")
 			return

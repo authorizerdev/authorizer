@@ -26,8 +26,8 @@ func (failingSignOut) DeleteUserSession(string, string) error {
 }
 
 // TestSignOutReportsAnOutage: a session that could not be ended is still valid,
-// so neither sign-out may answer that it was, or drop the cookie that a second
-// try needs.
+// so neither sign-out may answer that it was. This browser must forget it even
+// so: the next page would otherwise renew it, past any retry.
 func TestSignOutReportsAnOutage(t *testing.T) {
 	cfg := getTestConfig()
 	ts := withServiceDeps(t, func(d *service.Dependencies) { d.MemoryStoreProvider = failingSignOut{d.MemoryStoreProvider} },
@@ -50,7 +50,8 @@ func TestSignOutReportsAnOutage(t *testing.T) {
 	t.Run("graphql", func(t *testing.T) {
 		req.Header.Set("Cookie", cookie.String())
 		_, err := ts.GraphQLProvider.Logout(ctx)
-		require.ErrorContains(t, err, "could not sign out")
+		require.ErrorContains(t, err, "could not end the session yet")
+		require.Empty(t, latestAppSessionCookie(ts))
 	})
 
 	t.Run("browser", func(t *testing.T) {
@@ -66,6 +67,10 @@ func TestSignOutReportsAnOutage(t *testing.T) {
 		r.AddCookie(cookie)
 		router.ServeHTTP(w, r)
 		require.Equal(t, http.StatusServiceUnavailable, w.Code)
-		require.Empty(t, w.Header().Values("Set-Cookie"))
+		require.Contains(t, w.Header().Get("Set-Cookie"), cookie.Name+"=;")
+		// The attempt is on record, as unfinished.
+		rows := userRows(t, ts, user.ID)[constants.AuditSessionTerminatedEvent]
+		require.Len(t, rows, 1)
+		require.Equal(t, "pending", rows[0]["session_ended"])
 	})
 }

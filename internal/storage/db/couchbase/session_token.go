@@ -124,17 +124,24 @@ func (p *provider) DeleteAllSessionTokensByUserID(ctx context.Context, userId st
 		ID     string `json:"_id"`
 		UserID string `json:"user_id"`
 	}
+	// One failure does not stop the rest, but the caller must know that a session
+	// was left.
+	var errs []error
 	for q.Next() {
 		var row idRow
 		if err := q.Row(&row); err != nil {
+			errs = append(errs, err)
 			continue
 		}
 		if row.UserID != userId && !strings.HasSuffix(row.UserID, ":"+userId) {
 			continue
 		}
-		_, _ = p.db.Collection(schemas.Collections.SessionToken).Remove(row.ID, &gocb.RemoveOptions{Context: ctx})
+		_, err := p.db.Collection(schemas.Collections.SessionToken).Remove(row.ID, &gocb.RemoveOptions{Context: ctx})
+		if err != nil && !errors.Is(err, gocb.ErrDocumentNotFound) {
+			errs = append(errs, err)
+		}
 	}
-	return nil
+	return errors.Join(append(errs, q.Err())...)
 }
 
 // DeleteSessionTokensByNamespace deletes all session tokens for a namespace

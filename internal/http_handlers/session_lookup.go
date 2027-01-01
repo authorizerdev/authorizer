@@ -2,6 +2,7 @@ package http_handlers
 
 import (
 	"github.com/authorizerdev/authorizer/internal/crypto"
+	"github.com/authorizerdev/authorizer/internal/memory_store"
 )
 
 // The memory-store session entry IS the revocation record in this codebase.
@@ -25,15 +26,20 @@ import (
 // Note it does NOT demote a merely superseded token: the refresh grant mints a
 // fresh nonce and leaves the previous nonce's entries alone, so a still-unexpired
 // predecessor legitimately keeps its own live entry until it expires.
-func (h *httpProvider) sessionEntryMatches(sessionKey, entryKey, presented string) bool {
+//
+// An error means that the store could not answer, so the token may be live.
+func (h *httpProvider) sessionEntryMatches(sessionKey, entryKey, presented string) (bool, error) {
 	stored, err := h.MemoryStoreProvider.GetUserSession(sessionKey, entryKey)
+	if memory_store.IsNotFound(err) {
+		return false, nil
+	}
 	if err != nil {
-		return false
+		return false, err
 	}
 	// Dual-read against the stored digest — see crypto.VerifySessionValue. The
 	// client_credentials path writes the raw token rather than a digest, which
 	// that function's legacy branch handles.
-	return crypto.VerifySessionValue(presented, stored)
+	return crypto.VerifySessionValue(presented, stored), nil
 }
 
 // claimsSessionKey derives the memory-store session key a token addresses.

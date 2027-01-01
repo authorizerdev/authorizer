@@ -116,25 +116,26 @@ func (h *httpProvider) LogoutHandler() gin.HandlerFunc {
 			sessionToken = loginMethod + ":" + userID
 		}
 
-		if err := h.MemoryStoreProvider.DeleteUserSession(sessionToken, sessionData.Nonce); err != nil {
-			// The session may still be valid, so the user must not be told
-			// otherwise. The cookie stays, so that trying again can end it.
-			log.Error().Err(err).Msg("failed to delete user session")
-			gc.JSON(http.StatusServiceUnavailable, gin.H{
-				"error":             "temporarily_unavailable",
-				"error_description": "could not sign out; please retry",
-			})
-			return
+		// A failure changes the answer, not the rest: this browser must still
+		// forget the session, and the other applications must still hear of it.
+		deleteErr := h.MemoryStoreProvider.DeleteUserSession(sessionToken, sessionData.Nonce)
+		status, metadata := metrics.StatusSuccess, ""
+		if deleteErr != nil {
+			log.Error().Err(deleteErr).Msg("failed to delete user session")
+			status, metadata = metrics.StatusFailure, `{"session_ended":"pending"}`
 		}
 		cookie.DeleteSession(gc, h.Config.AppCookieSecure, cookie.ParseSameSite(h.Config.AppCookieSameSite))
-		metrics.RecordAuthEvent(metrics.EventLogout, metrics.StatusSuccess)
-		metrics.ActiveSessions.Dec()
+		metrics.RecordAuthEvent(metrics.EventLogout, status)
+		if deleteErr == nil {
+			metrics.ActiveSessions.Dec()
+		}
 		h.AuditProvider.LogEvent(audit.Event{
 			Action:       constants.AuditSessionTerminatedEvent,
 			ActorID:      userID,
 			ActorType:    constants.AuditActorTypeUser,
 			ResourceType: constants.AuditResourceTypeSession,
 			ResourceID:   userID,
+			Metadata:     metadata,
 			IPAddress:    utils.GetIP(gc.Request),
 			UserAgent:    utils.GetUserAgent(gc.Request),
 		})
@@ -155,6 +156,14 @@ func (h *httpProvider) LogoutHandler() gin.HandlerFunc {
 					log.Debug().Err(err).Msg("backchannel logout notification failed")
 				}
 			})
+		}
+
+		if deleteErr != nil {
+			gc.JSON(http.StatusServiceUnavailable, gin.H{
+				"error":             "temporarily_unavailable",
+				"error_description": "You are signed out of this browser, but the session could not be ended on the server yet",
+			})
+			return
 		}
 
 		if redirectURL != "" {

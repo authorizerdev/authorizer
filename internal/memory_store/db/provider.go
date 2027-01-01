@@ -310,15 +310,18 @@ func (p *provider) DeleteMfaSession(userId, key string) error {
 	ctx := context.Background()
 	sessions, err := p.getAllMFASessionsByUserID(ctx, userId)
 	if err != nil {
-		return nil
+		return err
 	}
 	prefix := key + mfaPurposeSeparator
+	var errs []error
 	for _, session := range sessions {
 		if strings.HasPrefix(session.KeyName, prefix) {
-			_ = p.deleteMFASession(ctx, session.ID)
+			if err := p.deleteMFASession(ctx, session.ID); err != nil && !storage.IsNotFound(err) {
+				errs = append(errs, err)
+			}
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // GetMfaSessionOwner resolves the userID and purpose for a bare mfa session

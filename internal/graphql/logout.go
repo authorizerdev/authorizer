@@ -19,9 +19,11 @@ func (g *graphqlProvider) Logout(ctx context.Context) (*model.Response, error) {
 		return nil, err
 	}
 	res, side, err := g.ServiceProvider.Logout(ctx, service.MetaFromGin(gc))
+	if side != nil { // also set when the session could not be ended
+		service.ApplyToGin(gc, side)
+	}
 	if err != nil {
 		return nil, err
 	}
-	service.ApplyToGin(gc, side)
 	return res, nil
 }

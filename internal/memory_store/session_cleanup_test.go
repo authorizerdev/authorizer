@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -119,6 +120,11 @@ func TestSessionCleanupIsRetried(t *testing.T) {
 	require.NoError(t, store.SetUserSession(key, second, "x", time.Now().Add(time.Hour).Unix()))
 	store.down = true
 	require.ErrorIs(t, r.DeleteUserSession(key, "n"), errDown)
+	require.ErrorIs(t, r.DeleteUserSession(key, "n"), errDown)
+	require.ErrorIs(t, r.DeleteUserSession(key, strings.Repeat("n", 300)), errDown)
+	rows, err := db.GetAllMFASessionsByUserID(ctx, pendingSignOutOwner)
+	require.NoError(t, err)
+	require.Len(t, rows, 1, "a repeated sign-out is recorded once, one that would be cut off never")
 	r.retrySignOuts(ctx)
 	require.True(t, alive(key))
 	store.down = false
@@ -126,7 +132,7 @@ func TestSessionCleanupIsRetried(t *testing.T) {
 	require.False(t, alive(key))
 	_, err = store.GetUserSession(key, second)
 	require.NoError(t, err, "the user's other session must survive")
-	rows, err := db.GetAllMFASessionsByUserID(ctx, pendingSignOutOwner)
+	rows, err = db.GetAllMFASessionsByUserID(ctx, pendingSignOutOwner)
 	require.NoError(t, err)
 	require.Empty(t, rows)
 

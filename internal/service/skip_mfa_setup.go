@@ -126,7 +126,11 @@ func (p *provider) SkipMFASetup(ctx context.Context, meta RequestMetadata, param
 	}
 	p.auditUser(meta, user, constants.AuditMFASetupSkippedEvent, constants.AuditResourceTypeUser, nil)
 	// Single-use: drop the session so a captured cookie cannot be replayed.
-	_ = p.MemoryStoreProvider.DeleteMfaSession(user.ID, mfaSession)
+	// Nothing else here is, so it must be gone before tokens are issued.
+	if err := p.MemoryStoreProvider.DeleteMfaSession(user.ID, mfaSession); err != nil {
+		log.Error().Err(err).Msg("Failed to delete mfa session")
+		return nil, nil, Unavailable("temporarily unavailable, please sign in again")
+	}
 	p.dropMFARoles(mfaSession)
 
 	// Known simplification: issueAuthResponse always stamps loginMethod into

@@ -242,7 +242,7 @@ func (p *provider) UpdateClient(ctx context.Context, meta RequestMetadata, param
 	if deactivating {
 		if err := p.MemoryStoreProvider.DeleteAllUserSessions(updated.ID); err != nil {
 			log.Warn().Err(err).Str("client_id", updated.ID).
-				Msg("failed to purge sessions for deactivated service account; its live tokens remain valid until they expire")
+				Msg("failed to purge sessions for deactivated service account; its live tokens remain valid until they expire or, with Redis, a retry succeeds")
 		}
 	}
 

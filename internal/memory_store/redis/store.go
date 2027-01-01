@@ -201,14 +201,15 @@ func (p *provider) GetAllMfaSessions(userId string) ([]string, error) {
 
 // DeleteMfaSession deletes given mfa session from in-memory store.
 func (p *provider) DeleteMfaSession(userId, key string) error {
-	if err := p.store.Del(p.ctx, fmt.Sprintf("%s%s:%s", mfaSessionPrefix, userId, key)).Err(); err != nil {
+	// The session decides; its owner entry alone proves nothing.
+	err := p.store.Del(p.ctx, fmt.Sprintf("%s%s:%s", mfaSessionPrefix, userId, key)).Err()
+	if err != nil {
 		p.dependencies.Log.Debug().Err(err).Msg("Error deleting mfa session from redis")
-		// continue
 	}
 	if err := p.store.Del(p.ctx, mfaOwnerPrefix+key).Err(); err != nil {
 		p.dependencies.Log.Debug().Err(err).Msg("Error deleting mfa session owner from redis")
 	}
-	return nil
+	return err
 }
 
 // GetMfaSessionOwner resolves the userID and purpose for a bare mfa session
