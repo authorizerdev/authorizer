@@ -2,6 +2,7 @@ package interceptors
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -32,6 +33,11 @@ type stubTokenProvider struct {
 	superAdminChecks int
 	userChecks       int
 	sessionChecks    int
+}
+
+// GetAccessToken reports that the request carries no bearer token.
+func (s *stubTokenProvider) GetAccessToken(_ *gin.Context) (string, error) {
+	return "", errors.New("no access token")
 }
 
 func (s *stubTokenProvider) IsSuperAdmin(_ *gin.Context) bool {
