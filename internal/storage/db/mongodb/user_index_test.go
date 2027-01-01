@@ -216,3 +216,57 @@ func TestAddUserEmailUniquenessWhenPhoneAlsoSupplied(t *testing.T) {
 }
 
 func strPtr(s string) *string { return &s }
+
+// TestRestartKeepsIdentifierIndexesOfOlderReleases: earlier releases created
+// these indexes with the two filter conditions in either order, and a start that
+// used the other one warned of duplicate accounts that did not exist.
+func TestRestartKeepsIdentifierIndexesOfOlderReleases(t *testing.T) {
+	if !mongoSelected() {
+		t.Skip("skipping: TEST_DBS does not include mongodb")
+	}
+	isString, notEmpty := bson.E{Key: "$type", Value: "string"}, bson.E{Key: "$gt", Value: ""}
+	for name, filter := range map[string]bson.D{"type first": {isString, notEmpty}, "gt first": {notEmpty, isString}} {
+		t.Run(name, func(t *testing.T) {
+			var logs bytes.Buffer
+			logger := zerolog.New(&logs)
+			cfg := &config.Config{
+				DatabaseType: constants.DbTypeMongoDB,
+				DatabaseURL:  mongoTestURL,
+				DatabaseName: "authorizer_ixorder_test_" + strings.ReplaceAll(uuid.New().String(), "-", ""),
+			}
+			p, err := NewProvider(cfg, &Dependencies{Log: &logger})
+			require.NoError(t, err)
+			ctx := context.Background()
+			t.Cleanup(func() { _ = p.db.Drop(ctx); _ = p.Close() })
+
+			users := p.db.Collection(schemas.Collections.User)
+			_, err = users.Indexes().DropAll(ctx)
+			require.NoError(t, err)
+			unique := func(field string, opts *options.IndexOptions) mongo.IndexModel {
+				return mongo.IndexModel{Keys: bson.D{{Key: field, Value: 1}},
+					Options: opts.SetUnique(true).SetPartialFilterExpression(bson.D{{Key: field, Value: filter}})}
+			}
+			_, err = users.Indexes().CreateMany(ctx, []mongo.IndexModel{
+				unique("email", options.Index()), unique("phone_number", options.Index()),
+				unique("email", options.Index().SetName(emailCIIndexName).SetCollation(&options.Collation{Locale: "en", Strength: 2})),
+			})
+			require.NoError(t, err)
+
+			logs.Reset()
+			again, err := NewProvider(cfg, &Dependencies{Log: &logger})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = again.Close() })
+			assert.NotContains(t, logs.String(), "unique index")
+			require.NoError(t, again.EnsureIdentifierIndexes(ctx))
+			specs, err := users.Indexes().ListSpecifications(ctx)
+			require.NoError(t, err)
+			unchanged := 0
+			for _, s := range specs {
+				if s.Unique != nil && *s.Unique {
+					unchanged++
+				}
+			}
+			assert.Equal(t, 3, unchanged, "the restart must neither add nor drop a unique index")
+		})
+	}
+}

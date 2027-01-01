@@ -71,14 +71,7 @@ func NewProvider(config *config.Config, deps *Dependencies) (*provider, error) {
 	// added `$gt: ""` excludes the empty string too — partialFilterExpression
 	// doesn't support $ne, but "" is the lexicographic minimum for BSON strings,
 	// so $gt:"" matches every non-empty string while still filtering "" out.
-	if _, err := userCollection.Indexes().CreateMany(ctx, []mongo.IndexModel{
-		{
-			Keys: bson.M{"email": 1},
-			Options: options.Index().SetUnique(true).SetPartialFilterExpression(bson.M{
-				"email": bson.M{"$type": "string", "$gt": ""},
-			}),
-		},
-	}, options.CreateIndexes()); err != nil {
+	if err := createNonEmptyUniqueIndex(ctx, userCollection, "email", options.Index()); err != nil {
 		// Do not fail startup: an upgraded self-hosted deployment may already hold
 		// duplicate emails (possible only because this index was silently never
 		// created before this fix). Warn clearly instead of crash-looping.
@@ -92,19 +85,12 @@ func NewProvider(config *config.Config, deps *Dependencies) (*provider, error) {
 	// one written by an instance still on an older release during a rolling
 	// upgrade, which bypasses the storage layer's identity guard. Same partial
 	// filter: absent and empty emails stay unconstrained.
-	if _, err := userCollection.Indexes().CreateOne(ctx, emailCIIndexModel()); err != nil {
+	if err := createEmailCIIndex(ctx, userCollection); err != nil {
 		if deps != nil && deps.Log != nil {
 			deps.Log.Warn().Err(err).Msg("failed to create case-insensitive unique index on authorizer_users(email) - two accounts likely store one address in different letter case; uniqueness is enforced at the application layer only until you resolve them and restart")
 		}
 	}
-	if _, err := userCollection.Indexes().CreateMany(ctx, []mongo.IndexModel{
-		{
-			Keys: bson.M{"phone_number": 1},
-			Options: options.Index().SetUnique(true).SetPartialFilterExpression(bson.M{
-				"phone_number": bson.M{"$type": "string", "$gt": ""},
-			}),
-		},
-	}, options.CreateIndexes()); err != nil {
+	if err := createNonEmptyUniqueIndex(ctx, userCollection, "phone_number", options.Index()); err != nil {
 		if deps != nil && deps.Log != nil {
 			deps.Log.Warn().Err(err).Msg("failed to create unique index on authorizer_users(phone_number) - duplicate phone_number values likely exist; uniqueness is enforced at the application layer only until you dedupe and restart")
 		}
@@ -458,20 +444,42 @@ func ensureNonEmptyUniqueIndex(ctx context.Context, coll *mongo.Collection, fiel
 // authorizer_users.email.
 const emailCIIndexName = "email_ci_unique"
 
-func emailCIIndexModel() mongo.IndexModel {
-	return mongo.IndexModel{
-		Keys: bson.D{{Key: "email", Value: 1}},
-		Options: options.Index().SetName(emailCIIndexName).SetUnique(true).
-			SetCollation(&options.Collation{Locale: "en", Strength: 2}).
-			SetPartialFilterExpression(bson.M{"email": bson.M{"$type": "string", "$gt": ""}}),
+func createEmailCIIndex(ctx context.Context, users *mongo.Collection) error {
+	return createNonEmptyUniqueIndex(ctx, users, "email", options.Index().SetName(emailCIIndexName).
+		SetCollation(&options.Collation{Locale: "en", Strength: 2}))
+}
+
+// createNonEmptyUniqueIndex makes field unique among its non-empty strings,
+// unless that index exists.
+//
+// MongoDB compares the filter of an existing index with its conditions in order.
+// Releases up to 2.5.4 sent them in the random order of a Go map, so an existing
+// index may have either, and a restart reported a conflict about every other time.
+// The other order is therefore tried as well. That cannot add a second index: a
+// conflict means that one with this name exists.
+func createNonEmptyUniqueIndex(ctx context.Context, coll *mongo.Collection, field string, opts *options.IndexOptions) error {
+	isString, notEmpty := bson.E{Key: "$type", Value: "string"}, bson.E{Key: "$gt", Value: ""}
+	var conflict error
+	for _, filter := range []bson.D{{isString, notEmpty}, {notEmpty, isString}} {
+		_, err := coll.Indexes().CreateOne(ctx, mongo.IndexModel{
+			Keys:    bson.D{{Key: field, Value: 1}},
+			Options: opts.SetUnique(true).SetPartialFilterExpression(bson.D{{Key: field, Value: filter}}),
+		})
+		var cmdErr mongo.CommandError
+		if !errors.As(err, &cmdErr) || cmdErr.Name != "IndexOptionsConflict" {
+			return err
+		}
+		if conflict == nil {
+			conflict = err
+		}
 	}
+	return conflict
 }
 
 // EnsureIdentifierIndexes creates the case-insensitive unique email index if
 // it does not exist (NewProvider already tries at startup).
 func (p *provider) EnsureIdentifierIndexes(ctx context.Context) error {
-	_, err := p.db.Collection(schemas.Collections.User).Indexes().CreateOne(ctx, emailCIIndexModel())
-	return err
+	return createEmailCIIndex(ctx, p.db.Collection(schemas.Collections.User))
 }
 
 // DropIdentifierIndexes removes the case-insensitive unique email index. Tests
