@@ -1,6 +1,7 @@
 package integration_tests
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -10,26 +11,43 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
+	authorizerv1 "github.com/authorizerdev/authorizer/gen/go/authorizer/v1"
 	"github.com/authorizerdev/authorizer/internal/constants"
 	"github.com/authorizerdev/authorizer/internal/memory_store"
+	"github.com/authorizerdev/authorizer/internal/service"
 	"github.com/authorizerdev/authorizer/internal/token"
 )
 
 // outageStore is a session store whose lookups and deletions can be failed.
 type outageStore struct {
 	memory_store.Provider
-	down, failDelete bool
-	endedAll, tried  []string
+	down, failDelete, failDeleteAll bool
+	failLookups                     int // how many of the next lookups fail
+	endedAll, tried                 []string
 }
 
 var errStoreDown = errors.New("connection refused")
 
 func (s *outageStore) GetUserSession(userID, key string) (string, error) {
+	if s.failLookups > 0 {
+		s.failLookups--
+		return "", errStoreDown
+	}
 	if s.down {
 		return "", errStoreDown
 	}
 	return s.Provider.GetUserSession(userID, key)
+}
+
+func (s *outageStore) GetAndRemoveState(key string) (string, error) {
+	if s.down {
+		return "", errStoreDown
+	}
+	return s.Provider.GetAndRemoveState(key)
 }
 
 func (s *outageStore) DeleteUserSession(userID, key string) error {
@@ -42,6 +60,9 @@ func (s *outageStore) DeleteUserSession(userID, key string) error {
 
 func (s *outageStore) DeleteAllUserSessions(userID string) error {
 	s.endedAll = append(s.endedAll, userID)
+	if s.failDeleteAll {
+		return errStoreDown
+	}
 	return s.Provider.DeleteAllUserSessions(userID)
 }
 
@@ -114,6 +135,11 @@ func TestRefreshDuringStoreOutage(t *testing.T) {
 	registerTestClient(t, ts, "outage-client", "outage-secret")
 	basic := []string{"outage-client", "outage-secret"}
 	router, code, verifier := offlineAccessSessionForEmail(t, ts, "outage-client", signupUser(t, ts))
+	// The code is still there, so the client is told to try again with it.
+	store.down = true
+	form := url.Values{"grant_type": {"authorization_code"}, "code": {code}, "code_verifier": {verifier}, "redirect_uri": {"http://localhost:3000/callback"}}
+	require.Equal(t, http.StatusServiceUnavailable, exchangeCode(router, form, basic).Code)
+	store.down = false
 	stolen := exchangeForRefresh(t, router, code, verifier, basic)
 
 	store.down = true
@@ -131,4 +157,64 @@ func TestRefreshDuringStoreOutage(t *testing.T) {
 	rows := userRows(t, ts, sub)[constants.AuditRefreshTokenReuseEvent]
 	require.NotEmpty(t, rows)
 	require.Equal(t, "all_sessions", rows[0]["revoked"])
+
+	// Nothing could be revoked and nothing will retry: the client must keep the
+	// token, so that the theft is noticed again.
+	router, code, verifier = offlineAccessSessionForEmail(t, ts, "outage-client", signupUser(t, ts))
+	stolen = exchangeForRefresh(t, router, code, verifier, basic)
+	live = refreshOK(t, router, refreshOK(t, router, stolen, basic), basic)
+	store.failDelete, store.failDeleteAll = true, true
+	require.Equal(t, http.StatusServiceUnavailable, doRefresh(router, stolen, basic).Code)
+	store.failDelete, store.failDeleteAll = false, false
+	sub = decodeJWTPayloadUnverified(t, live)["sub"].(string)
+	require.Equal(t, "failed", userRows(t, ts, sub)[constants.AuditRefreshTokenReuseEvent][0]["revoked"])
+	require.Equal(t, http.StatusBadRequest, doRefresh(router, stolen, basic).Code)
+	require.Equal(t, http.StatusBadRequest, doRefresh(router, live, basic).Code, "the second try must end the family")
+}
+
+// TestAgentGateHoldsWhenALookupFails: a public RPC resolves the caller twice,
+// for the gate and again in the handler. If only the first fails, an agent's
+// token must still be refused, or it could add its own passkey to the user.
+func TestAgentGateHoldsWhenALookupFails(t *testing.T) {
+	store := withOutageStore(t)
+	ts := initTestSetup(t, getTestConfig())
+	router := gin.New()
+	router.POST("/oauth/token", ts.HttpProvider.TokenHandler())
+	delegated, _, _ := mintDelegatedViaEndpoint(t, ts, router, testAuthorizerHost(ts))
+	ctx := metadata.NewOutgoingContext(context.Background(), metadata.Pairs(
+		"authorization", "Bearer "+delegated, "x-authorizer-url", testAuthorizerHost(ts)))
+	client := publicClientForSetup(t, ts)
+
+	store.failLookups = 2 // as a first-party token, then as an agent's
+	_, err := client.WebauthnRegistrationOptions(ctx, &authorizerv1.WebauthnRegistrationOptionsRequest{})
+	require.Zero(t, store.failLookups, "both lookups of the gate must have failed")
+	require.Equal(t, codes.Unavailable, status.Code(err), "%v", err)
+
+	// The service refuses it too, whatever a transport lets through.
+	req, _ := http.NewRequest(http.MethodPost, "/", nil)
+	req.Host = strings.TrimPrefix(testAuthorizerHost(ts), "http://")
+	req.Header.Set("Authorization", "Bearer "+delegated)
+	_, err = ts.ServiceProvider.WebauthnRegistrationOptions(context.Background(), service.RequestMetadata{Request: req, HostURL: testAuthorizerHost(ts)}, nil, nil)
+	require.ErrorContains(t, err, "a delegated token may not register a passkey")
+}
+
+// TestSilentSignInDuringStoreOutage: login_required makes an application sign its
+// user out, so prompt=none must not answer it for a session it could not check.
+func TestSilentSignInDuringStoreOutage(t *testing.T) {
+	store := withOutageStore(t)
+	ts, _, authToken := setupIntrospectTest(t)
+	router := gin.New()
+	router.GET("/authorize", ts.HttpProvider.AuthorizeHandler())
+	ask := func() string {
+		w := doAuthorizeGET(router, url.Values{
+			"client_id": {ts.Config.ClientID}, "response_type": {"code"}, "redirect_uri": {"http://localhost:3000/callback"},
+			"state": {"s"}, "response_mode": {"query"}, "scope": {"openid"}, "prompt": {"none"},
+			"code_challenge": {strings.Repeat("a", 43)}, "code_challenge_method": {"S256"},
+		}, authToken.FingerPrintHash)
+		return w.Header().Get("Location")
+	}
+	store.down = true
+	require.Contains(t, ask(), "error=temporarily_unavailable")
+	store.down = false
+	require.Contains(t, ask(), "code=", "the session must have survived")
 }

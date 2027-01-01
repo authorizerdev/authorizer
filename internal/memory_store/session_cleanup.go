@@ -47,9 +47,9 @@ const (
 	SessionCleanupInterval = 30 * time.Second
 )
 
-// ErrRetryScheduled is part of the error of a DeleteUserSession that failed but
-// will be repeated until it succeeds. Without it, nothing ends the session unless
-// the caller tries again.
+// ErrRetryScheduled is part of the error of a DeleteUserSession or
+// DeleteAllUserSessions that failed but will be repeated until it succeeds.
+// Without it, nothing ends the sessions unless the caller tries again.
 var ErrRetryScheduled = errors.New("the session will be ended later")
 
 // cleanupRetrier makes DeleteAllUserSessions survive a Redis outage. The
@@ -82,6 +82,7 @@ func (r *cleanupRetrier) DeleteAllUserSessions(userID string) error {
 		if recordErr == nil {
 			r.log.Warn().Err(err).Str("user_id", userID).Msg("failed to end all of a user's sessions; will retry")
 			r.markFailed(row)
+			return errors.Join(ErrRetryScheduled, err)
 		}
 		return err
 	}

@@ -834,6 +834,9 @@ func (h *httpProvider) AuthorizeHandler() gin.HandlerFunc {
 		refuseRevoked := func(err error) {
 			log.Debug().Err(err).Msg("Session is revoked or cannot be checked")
 			if prompt == "none" {
+				if !errors.Is(err, memory_store.ErrRevoked) {
+					promptNoneError, promptNoneDescription = "temporarily_unavailable", "the session could not be checked"
+				}
 				promptNoneLoginRequired("session revoked")
 				return
 			}
@@ -1621,7 +1624,9 @@ func (h *httpProvider) revokeBrowserSession(gc *gin.Context, sessionToken string
 			if sd.LoginMethod != "" {
 				revokeKey = sd.LoginMethod + ":" + sd.Subject
 			}
-			_ = h.MemoryStoreProvider.DeleteUserSession(revokeKey, sd.Nonce)
+			if err := h.MemoryStoreProvider.DeleteUserSession(revokeKey, sd.Nonce); err != nil {
+				h.Log.Error().Err(err).Str("session_key", revokeKey).Msg("failed to end the browser session before signing in again")
+			}
 		}
 	}
 	cookie.DeleteSession(gc, h.Config.AppCookieSecure, cookie.ParseSameSite(h.Config.AppCookieSameSite))

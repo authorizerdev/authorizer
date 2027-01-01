@@ -94,7 +94,8 @@ func TestSessionCleanupIsRetried(t *testing.T) {
 	_, other := signIn()
 	store.down = true
 	require.ErrorIs(t, r.DeleteAllUserSessions(id), errDown)
-	require.ErrorIs(t, r.DeleteAllUserSessions(id), errDown)
+	// Callers see it through the error boundary that New puts around the store.
+	require.ErrorIs(t, (&errorBoundary{next: r}).DeleteAllUserSessions(id), ErrRetryScheduled)
 	r.retry(ctx)
 	require.Equal(t, 2, pending())
 	require.True(t, alive(key))

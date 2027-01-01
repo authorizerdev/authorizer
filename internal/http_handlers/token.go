@@ -119,8 +119,8 @@ func (h *httpProvider) setRefreshFamilyRecord(sessionKey, familyID string, rec r
 // sessions/login-methods. It also applies the benign double-submit grace
 // window so a legitimate multi-tab / retry race does not self-revoke.
 //
-// It returns false if the family could not be looked up, and so nothing was
-// revoked. The caller must then let the client retry: if the token is discarded
+// It returns false if nothing was revoked, nor will be, because the store was
+// unreachable. The caller must then let the client retry: if the token is discarded
 // instead, the theft may never show again.
 func (h *httpProvider) handleRefreshTokenReuse(gc *gin.Context, claims map[string]interface{}) bool {
 	log := h.Log.With().Str("func", "handleRefreshTokenReuse").Logger()
@@ -203,6 +203,9 @@ func (h *httpProvider) handleRefreshTokenReuse(gc *gin.Context, claims map[strin
 		revoked = "all_sessions"
 		if allErr := h.MemoryStoreProvider.DeleteAllUserSessions(sub); allErr != nil {
 			revoked = "pending"
+			if !errors.Is(allErr, memory_store.ErrRetryScheduled) {
+				revoked = "failed"
+			}
 			err = errors.Join(err, allErr)
 		}
 		log.Error().Err(err).Str("session_key", sessionKey).Str("revoked", revoked).Msg("Failed to revoke live session on refresh token reuse")
@@ -226,7 +229,7 @@ func (h *httpProvider) handleRefreshTokenReuse(gc *gin.Context, claims map[strin
 		IPAddress:    utils.GetIP(gc.Request),
 		UserAgent:    utils.GetUserAgent(gc.Request),
 	})
-	return true
+	return revoked != "failed"
 }
 
 // TokenHandler to handle /oauth/token requests
@@ -410,6 +413,12 @@ func (h *httpProvider) TokenHandler() gin.HandlerFunc {
 			var err error
 			if codestate.IsCode(code) {
 				sessionData, err = h.MemoryStoreProvider.GetAndRemoveState(code)
+			}
+			if err != nil && !memory_store.IsNotFound(err) {
+				// The code may still be there, so the client can try again with it.
+				log.Error().Err(err).Msg("Could not look up the authorization code")
+				answerUnavailable(gc)
+				return
 			}
 			if sessionData == "" || err != nil {
 				log.Debug().Err(err).Msg("Error getting session data")
