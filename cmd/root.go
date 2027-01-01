@@ -80,6 +80,9 @@ var (
 	defaultRateLimitBurst = 20
 	// One year of audit history (PCI DSS v4.0 10.5.1), cleaned once a day.
 	defaultAuditLogRetentionPeriod = 365 * 24 * time.Hour
+	// Enough to keep a busy server from reconnecting all the time, while a few
+	// servers still fit in PostgreSQL's default limit of 100.
+	defaultDatabaseMaxConnections  = 25
 	defaultAuditLogCleanupInterval = 24 * time.Hour
 )
 
@@ -216,6 +219,10 @@ func init() {
 	f.StringVar(&rootArgs.config.DatabaseCert, "database-cert", "", "Certificate for the database")
 	f.StringVar(&rootArgs.config.DatabaseCACert, "database-ca-cert", "", "CA certificate for the database")
 	f.StringVar(&rootArgs.config.DatabaseCertKey, "database-cert-key", "", "Certificate key for the database")
+	f.IntVar(&rootArgs.config.DatabaseMaxConnections, "database-max-connections", defaultDatabaseMaxConnections,
+		"Most connections each server opens to a SQL database, and how many it keeps open for reuse. "+
+			"Keep the total across all servers below the database's own limit, with room for fine-grained authorization (--fga-store), which opens its own connections. "+
+			"0 means no limit. Ignored by SQLite, libSQL and NoSQL databases")
 	f.StringVar(&rootArgs.config.CouchBaseBucket, "couchbase-bucket", "", "Bucket for the database")
 	f.StringVar(&rootArgs.config.CouchBaseRamQuota, "couchbase-ram-quota", "", "RAM quota for the database")
 	f.StringVar(&rootArgs.config.CouchBaseScope, "couchbase-scope", "", "Scope for the database")
