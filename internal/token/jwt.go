@@ -51,7 +51,7 @@ func (p *provider) signJWTTokenRaw(jwtclaims jwt.MapClaims, typ string) (string,
 	case jwt.SigningMethodHS256, jwt.SigningMethodHS384, jwt.SigningMethodHS512:
 		return t.SignedString([]byte(p.config.JWTSecret))
 	case jwt.SigningMethodRS256, jwt.SigningMethodRS384, jwt.SigningMethodRS512:
-		key, err := crypto.ParseRsaPrivateKeyFromPemStr(p.config.JWTPrivateKey)
+		key, err := cachedKey(&p.keys, "rsa-private", p.config.JWTPrivateKey, crypto.ParseRsaPrivateKeyFromPemStr)
 		if err != nil {
 			return "", err
 		}
@@ -60,7 +60,7 @@ func (p *provider) signJWTTokenRaw(jwtclaims jwt.MapClaims, typ string) (string,
 		}
 		return t.SignedString(key)
 	case jwt.SigningMethodES256, jwt.SigningMethodES384, jwt.SigningMethodES512:
-		key, err := crypto.ParseEcdsaPrivateKeyFromPemStr(p.config.JWTPrivateKey)
+		key, err := cachedKey(&p.keys, "ecdsa-private", p.config.JWTPrivateKey, crypto.ParseEcdsaPrivateKeyFromPemStr)
 		if err != nil {
 			return "", err
 		}
@@ -118,7 +118,7 @@ func (p *provider) parseJWTWithKeyUsing(parser *jwt.Parser, token, algo, secret,
 			if t.Method.Alg() != signingMethod.Alg() {
 				return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
 			}
-			key, err := crypto.ParseRsaPublicKeyFromPemStr(publicKey)
+			key, err := cachedKey(&p.keys, "rsa-public", publicKey, crypto.ParseRsaPublicKeyFromPemStr)
 			if err != nil {
 				return nil, err
 			}
@@ -129,7 +129,7 @@ func (p *provider) parseJWTWithKeyUsing(parser *jwt.Parser, token, algo, secret,
 			if t.Method.Alg() != signingMethod.Alg() {
 				return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
 			}
-			key, err := crypto.ParseEcdsaPublicKeyFromPemStr(publicKey)
+			key, err := cachedKey(&p.keys, "ecdsa-public", publicKey, crypto.ParseEcdsaPublicKeyFromPemStr)
 			if err != nil {
 				return nil, err
 			}
