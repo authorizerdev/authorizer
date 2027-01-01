@@ -36,6 +36,13 @@ func (f *flakyStore) DeleteAllUserSessions(userID string) error {
 	return f.Provider.DeleteAllUserSessions(userID)
 }
 
+func (f *flakyStore) DeleteUserSession(sessionKey, nonce string) error {
+	if f.down {
+		return errDown
+	}
+	return f.Provider.DeleteUserSession(sessionKey, nonce)
+}
+
 func (f *flakyStore) SetCacheNX(key, value string, ttl int64) (bool, error) {
 	if f.down {
 		return false, errDown
@@ -105,6 +112,23 @@ func TestSessionCleanupIsRetried(t *testing.T) {
 	require.Equal(t, 1, store.deletions, "one deletion covers both failures")
 	require.True(t, alive(other), "another user must not be signed out")
 	require.Zero(t, pending())
+
+	// A single sign-out is retried too, and ends only that session.
+	id, key = signIn()
+	const second = constants.TokenTypeSessionToken + "_second"
+	require.NoError(t, store.SetUserSession(key, second, "x", time.Now().Add(time.Hour).Unix()))
+	store.down = true
+	require.ErrorIs(t, r.DeleteUserSession(key, "n"), errDown)
+	r.retrySignOuts(ctx)
+	require.True(t, alive(key))
+	store.down = false
+	r.retrySignOuts(ctx)
+	require.False(t, alive(key))
+	_, err = store.GetUserSession(key, second)
+	require.NoError(t, err, "the user's other session must survive")
+	rows, err := db.GetAllMFASessionsByUserID(ctx, pendingSignOutOwner)
+	require.NoError(t, err)
+	require.Empty(t, rows)
 
 	// A new record may belong to a request that is still deleting. Repeating that
 	// could end a session the user has signed in to since.

@@ -68,14 +68,16 @@ func (p *provider) DeleteUserSession(userId, key string) error {
 		constants.TokenTypeAccessToken + "_" + key,
 		constants.TokenTypeRefreshToken + "_" + key,
 	}
+	// One failure does not stop the rest, but the caller must know that part of
+	// the session is still valid.
+	var errs []error
 	for _, k := range keys {
 		if err := p.store.Del(p.ctx, fmt.Sprintf("%s:%s", userId, k)).Err(); err != nil {
 			p.dependencies.Log.Debug().Err(err).Msg("Error deleting user session from redis")
-			// continue
+			errs = append(errs, err)
 		}
 	}
-
-	return nil
+	return errors.Join(errs...)
 }
 
 // DeleteAllUserSessions deletes all of a user's sessions from redis.

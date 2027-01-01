@@ -33,8 +33,9 @@ func (p *provider) Logout(ctx context.Context, meta RequestMetadata) (*model.Res
 		sessionKey = tokenData.LoginMethod + ":" + tokenData.UserID
 	}
 	if err := p.MemoryStoreProvider.DeleteUserSession(sessionKey, tokenData.Nonce); err != nil {
-		log.Debug().Err(err).Msg("Failed to delete user session")
-		return nil, nil, err
+		// The session may still be valid, so the user must not be told otherwise.
+		log.Error().Err(err).Msg("Failed to delete user session")
+		return nil, nil, Unavailable("could not sign out, please try again")
 	}
 
 	for _, c := range cookie.BuildDeleteSessionCookies(meta.HostURL, p.Config.AppCookieSecure, cookie.ParseSameSite(p.Config.AppCookieSameSite)) {

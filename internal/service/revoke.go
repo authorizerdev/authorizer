@@ -65,8 +65,8 @@ func (p *provider) Revoke(ctx context.Context, meta RequestMetadata, params *mod
 	}
 
 	if err := p.MemoryStoreProvider.DeleteUserSession(sessionKey, nonce); err != nil {
-		log.Debug().Err(err).Msg("failed to delete user session")
-		return nil, nil, err
+		log.Error().Err(err).Msg("failed to delete user session")
+		return nil, nil, Unavailable("could not revoke the token, please try again")
 	}
 	metrics.RecordAuthEvent(metrics.EventTokenRevoke, metrics.StatusSuccess)
 	clientID, _ := claims["aud"].(string)

@@ -116,7 +116,16 @@ func (h *httpProvider) LogoutHandler() gin.HandlerFunc {
 			sessionToken = loginMethod + ":" + userID
 		}
 
-		_ = h.MemoryStoreProvider.DeleteUserSession(sessionToken, sessionData.Nonce)
+		if err := h.MemoryStoreProvider.DeleteUserSession(sessionToken, sessionData.Nonce); err != nil {
+			// The session may still be valid, so the user must not be told
+			// otherwise. The cookie stays, so that trying again can end it.
+			log.Error().Err(err).Msg("failed to delete user session")
+			gc.JSON(http.StatusServiceUnavailable, gin.H{
+				"error":             "temporarily_unavailable",
+				"error_description": "could not sign out; please retry",
+			})
+			return
+		}
 		cookie.DeleteSession(gc, h.Config.AppCookieSecure, cookie.ParseSameSite(h.Config.AppCookieSameSite))
 		metrics.RecordAuthEvent(metrics.EventLogout, metrics.StatusSuccess)
 		metrics.ActiveSessions.Dec()

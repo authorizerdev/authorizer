@@ -57,7 +57,8 @@ type Provider interface {
 	SetUserSession(userId, key, token string, expiration int64) error
 	// GetUserSession returns the session token for given token
 	GetUserSession(userId, key string) (string, error)
-	// DeleteUserSession deletes the user session
+	// DeleteUserSession deletes the session, access and refresh entries of one
+	// session. An error means that some of them may still be valid.
 	DeleteUserSession(userId, key string) error
 	// ClaimRefreshToken atomically consumes the refresh-token entry for
 	// (userId, nonce) and reports whether THIS call consumed it. It is the

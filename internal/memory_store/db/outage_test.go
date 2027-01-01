@@ -46,6 +46,10 @@ func (s *faultyStorage) DeleteOAuthStateByKey(context.Context, string) (bool, er
 	return s.state != nil, nil
 }
 
+func (s *faultyStorage) DeleteSessionTokenByUserIDAndKey(context.Context, string, string) (bool, error) {
+	return false, s.err
+}
+
 func newFaultyDBStore(t *testing.T, st *faultyStorage) *provider {
 	t.Helper()
 	log := zerolog.Nop()
@@ -64,6 +68,9 @@ func TestDBStore_OutageIsNotAMiss(t *testing.T) {
 	_, err := p.GetUserSession("u", "k")
 	assert.ErrorIs(t, err, outage)
 	assert.NotErrorIs(t, err, memerr.ErrNotFound)
+
+	// A session that could not be deleted is still valid.
+	assert.ErrorIs(t, p.DeleteUserSession("u", "n"), outage)
 
 	_, err = p.GetMfaSession("u", "k")
 	assert.NotErrorIs(t, err, memerr.ErrNotFound)

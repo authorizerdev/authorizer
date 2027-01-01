@@ -2,7 +2,9 @@ package memory_store
 
 import (
 	"context"
+	"errors"
 	"runtime/debug"
+	"strings"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -17,6 +19,10 @@ const (
 	// Redis, can be listed by user_id on every database and needs no new schema.
 	// It is never a real user's id, so no MFA lookup can match one.
 	pendingCleanupOwner = "__authorizer_session_cleanup__"
+	// pendingSignOutOwner is the same for a single session that could not be
+	// ended. Its rows hold the session's two keys, see DeleteUserSession.
+	pendingSignOutOwner     = "__authorizer_session_sign_out__"
+	pendingSignOutSeparator = "\n"
 	// pendingCleanupExpiresAt keeps the rows out of the expired-session reaper,
 	// should the server later run without Redis. 9999-12-31T23:59:59Z.
 	pendingCleanupExpiresAt int64 = 253402300799
@@ -73,6 +79,52 @@ func (r *cleanupRetrier) DeleteAllUserSessions(userID string) error {
 		r.finish(row)
 	}
 	return nil
+}
+
+// DeleteUserSession records the session for a retry if it could not be ended.
+// Unlike above, nothing is written up front: this runs on every token refresh.
+// The retry ends that session only, so it can run at any time.
+func (r *cleanupRetrier) DeleteUserSession(sessionKey, nonce string) error {
+	err := r.Provider.DeleteUserSession(sessionKey, nonce)
+	if err == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), pendingCleanupTimeout)
+	defer cancel()
+	row := &schemas.MFASession{
+		UserID: pendingSignOutOwner, KeyName: sessionKey + pendingSignOutSeparator + nonce, ExpiresAt: pendingCleanupExpiresAt,
+	}
+	if recordErr := r.storage.AddMFASession(ctx, row); recordErr != nil {
+		r.log.Error().Err(errors.Join(err, recordErr)).Str("session_key", sessionKey).Msg("failed to end a session, and to record it for a retry")
+		return err
+	}
+	r.log.Warn().Err(err).Str("session_key", sessionKey).Msg("failed to end a session; will retry")
+	return err
+}
+
+// retrySignOuts ends the sessions DeleteUserSession could not.
+func (r *cleanupRetrier) retrySignOuts(ctx context.Context) {
+	listCtx, cancel := context.WithTimeout(ctx, pendingCleanupTimeout)
+	defer cancel()
+	rows, err := r.storage.GetAllMFASessionsByUserID(listCtx, pendingSignOutOwner)
+	if err != nil {
+		if ctx.Err() == nil {
+			r.log.Error().Err(err).Msg("failed to list sessions that could not be ended")
+		}
+		return
+	}
+	for _, row := range rows {
+		if ctx.Err() != nil {
+			return
+		}
+		sessionKey, nonce, _ := strings.Cut(row.KeyName, pendingSignOutSeparator)
+		if err := r.Provider.DeleteUserSession(sessionKey, nonce); err != nil {
+			r.log.Warn().Err(err).Int("pending", len(rows)).Msg("sessions that could not be ended are still waiting for the memory store")
+			return
+		}
+		r.finish(row)
+		r.log.Info().Str("session_key", sessionKey).Msg("ended a session after an earlier failure")
+	}
 }
 
 // markFailed makes row due for a retry now. If it cannot, the row is retried
@@ -177,6 +229,7 @@ func RunSessionCleanup(ctx context.Context, p Provider, interval time.Duration) 
 					r.log.Error().Interface("panic", p).Str("stack", string(debug.Stack())).Msg("recovered panic in session cleanup")
 				}
 			}()
+			r.retrySignOuts(ctx)
 			r.retry(ctx)
 		}()
 		select {
