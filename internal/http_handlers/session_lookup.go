@@ -70,3 +70,17 @@ func answerUnavailable(gc *gin.Context) {
 		"error_description": "The request could not be checked; please retry",
 	})
 }
+
+// tokenIssuedTo reports whether the token was issued to this client.
+//
+// A token's aud is its client's client_id, except for client_credentials
+// tokens. Their aud is the deployment's client_id (see
+// machineAccessTokenAudience), and client_id names the service account.
+// A resource-bound token still belongs to no client here.
+func (h *httpProvider) tokenIssuedTo(claims map[string]interface{}, clientID string) bool {
+	if audienceMatchesIntrospect(claims["aud"], clientID) {
+		return true
+	}
+	issuedTo, _ := claims["client_id"].(string)
+	return issuedTo != "" && issuedTo == clientID && audienceMatchesIntrospect(claims["aud"], h.Config.ClientID)
+}
