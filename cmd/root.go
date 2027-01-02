@@ -225,7 +225,7 @@ func init() {
 			"0 means no limit. Ignored by SQLite, libSQL and NoSQL databases")
 	f.StringVar(&rootArgs.config.PasswordHash, "password-hash", crypto.PasswordHashBcrypt,
 		"How new passwords are hashed: bcrypt or argon2id. Existing passwords keep working with either. "+
-			"argon2id needs 64 MiB per login in progress, at most one per CPU. "+
+			"argon2id needs 64 MiB per password being hashed or checked, for at most GOMAXPROCS at once, which Go sets to 2 or more even in a container limited to one CPU. "+
 			"Switch to it only once every server runs a version with this flag: older ones cannot check its hashes")
 	f.StringVar(&rootArgs.config.CouchBaseBucket, "couchbase-bucket", "", "Bucket for the database")
 	f.StringVar(&rootArgs.config.CouchBaseRamQuota, "couchbase-ram-quota", "", "RAM quota for the database")
