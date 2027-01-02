@@ -68,14 +68,16 @@ func (p *provider) DeleteUserSession(userId, key string) error {
 		constants.TokenTypeAccessToken + "_" + key,
 		constants.TokenTypeRefreshToken + "_" + key,
 	}
+	// One failure does not stop the rest, but the caller must know that part of
+	// the session is still valid.
+	var errs []error
 	for _, k := range keys {
 		if err := p.store.Del(p.ctx, fmt.Sprintf("%s:%s", userId, k)).Err(); err != nil {
 			p.dependencies.Log.Debug().Err(err).Msg("Error deleting user session from redis")
-			// continue
+			errs = append(errs, err)
 		}
 	}
-
-	return nil
+	return errors.Join(errs...)
 }
 
 // DeleteAllUserSessions deletes all of a user's sessions from redis.
@@ -199,14 +201,15 @@ func (p *provider) GetAllMfaSessions(userId string) ([]string, error) {
 
 // DeleteMfaSession deletes given mfa session from in-memory store.
 func (p *provider) DeleteMfaSession(userId, key string) error {
-	if err := p.store.Del(p.ctx, fmt.Sprintf("%s%s:%s", mfaSessionPrefix, userId, key)).Err(); err != nil {
+	// The session decides; its owner entry alone proves nothing.
+	err := p.store.Del(p.ctx, fmt.Sprintf("%s%s:%s", mfaSessionPrefix, userId, key)).Err()
+	if err != nil {
 		p.dependencies.Log.Debug().Err(err).Msg("Error deleting mfa session from redis")
-		// continue
 	}
 	if err := p.store.Del(p.ctx, mfaOwnerPrefix+key).Err(); err != nil {
 		p.dependencies.Log.Debug().Err(err).Msg("Error deleting mfa session owner from redis")
 	}
-	return nil
+	return err
 }
 
 // GetMfaSessionOwner resolves the userID and purpose for a bare mfa session

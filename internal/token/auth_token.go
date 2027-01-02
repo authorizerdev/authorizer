@@ -22,6 +22,7 @@ import (
 	"github.com/authorizerdev/authorizer/internal/cookie"
 	"github.com/authorizerdev/authorizer/internal/crypto"
 	"github.com/authorizerdev/authorizer/internal/internalerr"
+	"github.com/authorizerdev/authorizer/internal/memory_store"
 	"github.com/authorizerdev/authorizer/internal/parsers"
 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
 	"github.com/authorizerdev/authorizer/internal/utils"
@@ -44,6 +45,12 @@ var ErrRefreshTokenReuse = errors.New("refresh token reuse detected")
 // as a logged-out session, so a database blip would otherwise sign out every
 // user of the affected client. It is never treated as acceptance either.
 var ErrTemporarilyUnavailable = errors.New("temporarily unavailable")
+
+// sessionStoreUnavailable is for a session lookup that failed, as opposed to one
+// that found nothing. Answering "unauthorized" would sign the caller out.
+func sessionStoreUnavailable(err error) error {
+	return fmt.Errorf("session cannot be looked up: %w", errors.Join(ErrTemporarilyUnavailable, err))
+}
 
 // reservedClaims are security-critical JWT claims that custom scripts must not override.
 var reservedClaims = map[string]bool{
@@ -705,6 +712,9 @@ func (p *provider) validateStatefulAccessToken(
 	}
 
 	token, err := p.dependencies.MemoryStoreProvider.GetUserSession(sessionKey, constants.TokenTypeAccessToken+"_"+nonce)
+	if nonce != "" && err != nil && !memory_store.IsNotFound(err) {
+		return res, sessionStoreUnavailable(err)
+	}
 	if nonce == "" || err != nil {
 		p.dependencies.Log.Debug().Err(err).Msgf("invalid access token: %v, key: %s", err, sessionKey+":"+constants.TokenTypeAccessToken+"_"+nonce)
 		return res, fmt.Errorf(`unauthorized`)
@@ -792,6 +802,10 @@ func (p *provider) ValidateRefreshToken(gc *gin.Context, refreshToken string, ex
 		sessionKey = loginMethod + ":" + userID
 	}
 	token, err := p.dependencies.MemoryStoreProvider.GetUserSession(sessionKey, constants.TokenTypeRefreshToken+"_"+nonce)
+	if nonce != "" && err != nil && !memory_store.IsNotFound(err) {
+		// Not reuse either: whether the token is still live is unknown.
+		return res, sessionStoreUnavailable(err)
+	}
 	if nonce == "" || err != nil {
 		p.dependencies.Log.Debug().Err(err).Msgf("invalid refresh token: %v, key: %s", err, sessionKey+":"+constants.TokenTypeRefreshToken+"_"+nonce)
 		// Reuse detection (OAuth 2.1 §6.1 / RFC 9700 §4.14.2): ParseJWTToken
@@ -856,6 +870,9 @@ func (p *provider) ValidateBrowserSession(gc *gin.Context, encryptedSession stri
 		sessionStoreKey = res.LoginMethod + ":" + res.Subject
 	}
 	token, err := p.dependencies.MemoryStoreProvider.GetUserSession(sessionStoreKey, constants.TokenTypeSessionToken+"_"+res.Nonce)
+	if err != nil && !memory_store.IsNotFound(err) {
+		return nil, sessionStoreUnavailable(err)
+	}
 	if token == "" || err != nil {
 		p.dependencies.Log.Debug().Err(err).Msgf("invalid session token: %v, key: %s", err, sessionStoreKey+":"+constants.TokenTypeSessionToken+"_"+res.Nonce)
 		return nil, fmt.Errorf(`unauthorized`)
@@ -1060,6 +1077,9 @@ func (p *provider) GetUserIDFromSessionOrAccessToken(gc *gin.Context) (*SessionO
 	}
 	if isSession {
 		claims, err := p.ValidateBrowserSession(gc, token)
+		if errors.Is(err, ErrTemporarilyUnavailable) {
+			return nil, err
+		}
 		if err != nil {
 			p.dependencies.Log.Debug().Err(err).Msg("Failed to validate session token")
 			return nil, fmt.Errorf(`unauthorized`)
@@ -1090,6 +1110,9 @@ func (p *provider) GetUserIDFromSessionOrAccessToken(gc *gin.Context) (*SessionO
 		// uses ValidateUserInfoAccessToken and does not take this fallback,
 		// so its behaviour stays spec-conformant.
 		delegatedClaims, dErr := p.ValidateDelegatedAccessToken(gc, token)
+		if errors.Is(dErr, ErrTemporarilyUnavailable) {
+			return nil, dErr
+		}
 		if dErr != nil {
 			p.dependencies.Log.Debug().Err(err).Msg("Failed to validate access token")
 			return nil, fmt.Errorf(`unauthorized`)

@@ -167,7 +167,9 @@ func Auth(tp token.Provider, log *zerolog.Logger, resolve TokenResolver, rec Age
 			// operation.
 			if tp != nil {
 				meta := transport.MetaFromGRPC(ctx)
-				if tokenData, err := resolve(&gin.Context{Request: meta.Request}); err == nil &&
+				gc := &gin.Context{Request: meta.Request}
+				tokenData, err := resolve(gc)
+				if err == nil &&
 					tokenData != nil && tokenData.UserID != "" {
 					ctx = authctx.WithPrincipal(ctx, &authctx.Principal{
 						UserID:      tokenData.UserID,
@@ -178,6 +180,17 @@ func Auth(tp token.Provider, log *zerolog.Logger, resolve TokenResolver, rec Age
 						TokenID:     tokenData.TokenID,
 					})
 					return callGated(ctx, req, info, tokenData, handler)
+				}
+				// An agent's token must not skip the gate because this lookup
+				// failed: the handler does its own, which may succeed. Like the
+				// GraphQL gate, this is decided from the signed token alone.
+				if raw, rawErr := tp.GetAccessToken(gc); rawErr == nil && raw != "" {
+					if claims, parseErr := tp.ParseJWTToken(raw); parseErr == nil && token.ImmediateActor(claims) != "" {
+						if errors.Is(err, token.ErrTemporarilyUnavailable) {
+							return nil, errCredentialUnverifiable
+						}
+						return nil, status.Error(codes.Unauthenticated, "unauthorized")
+					}
 				}
 			}
 			return handler(ctx, req)
@@ -264,6 +277,9 @@ func Auth(tp token.Provider, log *zerolog.Logger, resolve TokenResolver, rec Age
 				return nil, status.Error(codes.Unauthenticated, "unauthorized")
 			}
 			claims, err := tp.ValidateBrowserSession(gc, sessionToken)
+			if errors.Is(err, token.ErrTemporarilyUnavailable) {
+				return nil, errCredentialUnverifiable
+			}
 			if err != nil || claims == nil || claims.Subject == "" {
 				return nil, status.Error(codes.Unauthenticated, "unauthorized")
 			}

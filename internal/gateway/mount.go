@@ -134,8 +134,16 @@ func Handler(ctx context.Context, grpcSrv *grpc.Server) (http.Handler, func(), e
 // so e.g. InvalidArgument -> 400, Unauthenticated -> 401, PermissionDenied ->
 // 403, NotFound -> 404, Internal -> 500. The `code` token is snake_case to
 // match the rest of the API's naming.
-func errorHandler(_ context.Context, _ *runtime.ServeMux, _ runtime.Marshaler, w http.ResponseWriter, _ *http.Request, err error) {
+//
+// Cookies set by a call that then failed are kept, as they are for one that
+// succeeded.
+func errorHandler(ctx context.Context, _ *runtime.ServeMux, _ runtime.Marshaler, w http.ResponseWriter, _ *http.Request, err error) {
 	st := status.Convert(err)
+	if md, ok := runtime.ServerMetadataFromContext(ctx); ok {
+		for _, c := range md.HeaderMD.Get("set-cookie") {
+			w.Header().Add("Set-Cookie", c)
+		}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(runtime.HTTPStatusFromCode(st.Code()))
 	_ = json.NewEncoder(w).Encode(map[string]string{

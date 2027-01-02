@@ -9,6 +9,7 @@ import (
 	"github.com/authorizerdev/authorizer/internal/constants"
 	"github.com/authorizerdev/authorizer/internal/crypto"
 	"github.com/authorizerdev/authorizer/internal/graph/model"
+	"github.com/authorizerdev/authorizer/internal/memory_store"
 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
 	"github.com/authorizerdev/authorizer/internal/token"
 	"github.com/authorizerdev/authorizer/internal/utils"
@@ -80,6 +81,10 @@ func (p *provider) ValidateJwtToken(ctx context.Context, meta RequestMetadata, p
 			sessionKey = lm + ":" + userID
 		}
 		tok, err := p.MemoryStoreProvider.GetUserSession(sessionKey, tokenType+"_"+nonceVal)
+		if err != nil && !memory_store.IsNotFound(err) {
+			log.Error().Err(err).Msg("Failed to get token from session store")
+			return nil, nil, Unavailable("temporarily unavailable, please retry")
+		}
 		if err != nil || tok == "" {
 			log.Debug().Err(err).Msg("Failed to get token from session store")
 			return nil, nil, Unauthenticated("invalid token")

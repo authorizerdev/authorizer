@@ -121,7 +121,16 @@ func (h *httpProvider) IntrospectHandler() gin.HandlerFunc {
 		// kept accepting it.
 		//
 		// Placed before the user lookup below so a revoked token costs no DB read.
-		if !h.tokenSessionIsLive(claims, tokenValue) {
+		live, err := h.tokenSessionIsLive(claims, tokenValue)
+		if err != nil {
+			log.Error().Err(err).Msg("failed to look up the token's session")
+			gc.JSON(http.StatusServiceUnavailable, gin.H{
+				"error":             "temporarily_unavailable",
+				"error_description": "could not check the token; please retry",
+			})
+			return
+		}
+		if !live {
 			gc.JSON(http.StatusOK, gin.H{"active": false})
 			return
 		}
@@ -217,10 +226,10 @@ func respondResourceClientAuthError(gc *gin.Context, err error, hasBasicAuth boo
 // is the documented contract (see CreateDelegatedAccessToken: "NOT via
 // /oauth/introspect"). It also never reaches this far in practice — its `aud` is
 // a resource URI, which the audience check above already rejects.
-func (h *httpProvider) tokenSessionIsLive(claims map[string]interface{}, presented string) bool {
+func (h *httpProvider) tokenSessionIsLive(claims map[string]interface{}, presented string) (bool, error) {
 	tokenType, _ := claims["token_type"].(string)
 	if tokenType != constants.TokenTypeAccessToken && tokenType != constants.TokenTypeRefreshToken {
-		return true
+		return true, nil
 	}
 	nonce, _ := claims["nonce"].(string)
 	sessionKey := claimsSessionKey(claims)
@@ -228,7 +237,7 @@ func (h *httpProvider) tokenSessionIsLive(claims map[string]interface{}, present
 		// Every stateful token this server mints carries both, so something that
 		// cannot be checked must not report active. Same rule as
 		// validateStatefulAccessToken's `nonce == ""` guard.
-		return false
+		return false, nil
 	}
 	return h.sessionEntryMatches(sessionKey, tokenType+"_"+nonce, presented)
 }

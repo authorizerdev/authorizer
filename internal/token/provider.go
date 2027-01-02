@@ -36,6 +36,8 @@ type provider struct {
 	dependencies *Dependencies
 	// clientKinds caches firstPartyAudienceOK's client-registry lookups.
 	clientKinds clientKindCache
+	// keys caches the parsed JWT keys from config.
+	keys keyCache
 }
 
 var _ Provider = &provider{}

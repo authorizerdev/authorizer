@@ -165,6 +165,9 @@ type provider struct {
 	*config.Config
 	Dependencies
 
+	// verified spares a client bcrypt once its secret has been checked.
+	verified verifiedSecrets
+
 	// maxAssertionLifetime bounds a client_assertion's exp−iat span (§5.2 H4).
 	// Defaults to defaultMaxClientAssertionLifetime; in-package tests may override.
 	maxAssertionLifetime time.Duration
@@ -356,11 +359,15 @@ func (p *provider) ResolveClient(ctx context.Context, params ResolveParams) (*sc
 		return client, ErrInvalidClient
 	}
 
-	// bcrypt.CompareHashAndPassword is itself constant-time with respect to the
-	// secret; running it before the IsActive check keeps a wrong-secret and an
-	// inactive-account rejection timing-indistinguishable.
+	// A wrong secret always costs a full bcrypt comparison. An inactive client is
+	// rejected either way, so it always pays for one too: a fast rejection would
+	// tell the caller that a leaked secret is the right one.
 	if doVerify {
-		if bcrypt.CompareHashAndPassword([]byte(client.ClientSecret), []byte(secret)) != nil {
+		matches := bcryptMatches
+		if client.IsActive {
+			matches = p.verified.matches
+		}
+		if !matches(client.ClientSecret, secret) {
 			log.Debug().Msg("client secret mismatch")
 			// Return the resolved client so the caller can attribute an audit event.
 			return client, ErrInvalidClient

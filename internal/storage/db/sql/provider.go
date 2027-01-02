@@ -155,6 +155,10 @@ func NewProviderWithOptions(
 		return nil, err
 	}
 
+	if err := setPoolLimits(sqlDB, dbType, config.DatabaseMaxConnections); err != nil {
+		return nil, err
+	}
+
 	// Older Authorizer releases (< 2.3.0) declared the email and phone_number
 	// columns of authorizer_users and authorizer_otps as UNIQUE. v2 keeps plain
 	// (non-unique) indexes and enforces uniqueness in the application layer (see

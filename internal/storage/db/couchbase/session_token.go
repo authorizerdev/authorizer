@@ -79,7 +79,7 @@ func (p *provider) DeleteSessionTokenByUserIDAndKey(ctx context.Context, userId,
 	for q.Next() {
 		var row idRow
 		if err := q.Row(&row); err != nil {
-			continue
+			return false, err
 		}
 		if _, rErr := p.db.Collection(schemas.Collections.SessionToken).Remove(row.ID, &gocb.RemoveOptions{Context: ctx}); rErr != nil {
 			if errors.Is(rErr, gocb.ErrDocumentNotFound) {
@@ -88,6 +88,10 @@ func (p *provider) DeleteSessionTokenByUserIDAndKey(ctx context.Context, userId,
 			return false, rErr
 		}
 		deleted = true
+	}
+	// Without this, a query that broke off would pass for a session that is gone.
+	if err := q.Err(); err != nil {
+		return false, err
 	}
 	return deleted, nil
 }
@@ -124,17 +128,24 @@ func (p *provider) DeleteAllSessionTokensByUserID(ctx context.Context, userId st
 		ID     string `json:"_id"`
 		UserID string `json:"user_id"`
 	}
+	// One failure does not stop the rest, but the caller must know that a session
+	// was left.
+	var errs []error
 	for q.Next() {
 		var row idRow
 		if err := q.Row(&row); err != nil {
+			errs = append(errs, err)
 			continue
 		}
 		if row.UserID != userId && !strings.HasSuffix(row.UserID, ":"+userId) {
 			continue
 		}
-		_, _ = p.db.Collection(schemas.Collections.SessionToken).Remove(row.ID, &gocb.RemoveOptions{Context: ctx})
+		_, err := p.db.Collection(schemas.Collections.SessionToken).Remove(row.ID, &gocb.RemoveOptions{Context: ctx})
+		if err != nil && !errors.Is(err, gocb.ErrDocumentNotFound) {
+			errs = append(errs, err)
+		}
 	}
-	return nil
+	return errors.Join(append(errs, q.Err())...)
 }
 
 // DeleteSessionTokensByNamespace deletes all session tokens for a namespace
@@ -300,9 +311,12 @@ func (p *provider) GetAllMFASessionsByUserID(ctx context.Context, userId string)
 	for q.Next() {
 		var session schemas.MFASession
 		if err := q.Row(&session); err != nil {
-			continue
+			return nil, err
 		}
 		sessions = append(sessions, &session)
+	}
+	if err := q.Err(); err != nil {
+		return nil, err
 	}
 	return sessions, nil
 }

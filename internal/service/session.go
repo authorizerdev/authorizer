@@ -41,7 +41,7 @@ func (p *provider) Session(ctx context.Context, meta RequestMetadata, params *mo
 	claims, err := p.TokenProvider.ValidateBrowserSession(gc, sessionToken)
 	if err != nil {
 		log.Debug().Err(err).Msg("Failed to validate session token")
-		return nil, nil, Unauthenticated("unauthorized")
+		return nil, nil, callerError(err)
 	}
 	userID := claims.Subject
 	log = log.With().Str("user_id", userID).Logger()

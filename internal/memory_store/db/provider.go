@@ -157,20 +157,28 @@ func (p *provider) ClaimRefreshToken(userId, nonce string) (bool, error) {
 // DeleteUserSession deletes the user session
 func (p *provider) DeleteUserSession(userId, key string) error {
 	ctx := context.Background()
+	// The browser session goes last, and only if the tokens are gone. Nothing
+	// retries here, so the user has to, and signing out needs that session.
 	keys := []string{
-		constants.TokenTypeSessionToken + "_" + key,
 		constants.TokenTypeAccessToken + "_" + key,
 		constants.TokenTypeRefreshToken + "_" + key,
+		constants.TokenTypeSessionToken + "_" + key,
 	}
 
-	for _, k := range keys {
+	// The caller must know that part of the session is still valid. A row that is
+	// already gone is the goal.
+	var errs []error
+	for i, k := range keys {
+		if i == len(keys)-1 && len(errs) > 0 {
+			break
+		}
 		err := p.deleteSessionTokenByUserIDAndKey(ctx, userId, k)
-		if err != nil {
+		if err != nil && !storage.IsNotFound(err) {
 			p.dependencies.Log.Debug().Err(err).Msgf("Error deleting session token for user %s and key %s", userId, k)
-			// Continue
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // DeleteAllUserSessions deletes all of a user's sessions and pending MFA
@@ -307,15 +315,18 @@ func (p *provider) DeleteMfaSession(userId, key string) error {
 	ctx := context.Background()
 	sessions, err := p.getAllMFASessionsByUserID(ctx, userId)
 	if err != nil {
-		return nil
+		return err
 	}
 	prefix := key + mfaPurposeSeparator
+	var errs []error
 	for _, session := range sessions {
 		if strings.HasPrefix(session.KeyName, prefix) {
-			_ = p.deleteMFASession(ctx, session.ID)
+			if err := p.deleteMFASession(ctx, session.ID); err != nil && !storage.IsNotFound(err) {
+				errs = append(errs, err)
+			}
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // GetMfaSessionOwner resolves the userID and purpose for a bare mfa session

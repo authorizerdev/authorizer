@@ -208,6 +208,10 @@ type Config struct {
 	DatabaseCACert string
 	// DatabaseCertKey is the certificate key for the database
 	DatabaseCertKey string
+	// DatabaseMaxConnections is the most connections this server opens to a SQL
+	// database, and how many it keeps open for reuse. 0 means no limit, with two
+	// kept open. SQLite, libSQL and the NoSQL databases ignore it.
+	DatabaseMaxConnections int
 
 	// CouchBase flags
 	// CouchBaseBucket is the bucket for the database
