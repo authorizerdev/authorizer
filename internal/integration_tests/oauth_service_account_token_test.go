@@ -97,5 +97,10 @@ func TestServiceAccountIntrospectsAndRevokesOwnToken(t *testing.T) {
 	assert.True(t, accessTokenStillValidates(t, ts, second), "and leaves the account's other tokens alone")
 	assert.False(t, active(owner, accessToken))
 
+	revoked := actionRows(t, ts, constants.AuditTokenRevokedEvent)
+	require.Len(t, revoked, 1)
+	assert.Equal(t, owner.ID, revoked[0].ActorID)
+	assert.Equal(t, constants.AuditActorTypeServiceAccount, revoked[0].ActorType)
+
 	assert.False(t, active(owner, mint("https://api.example.com")), "a resource-bound token stays inactive here")
 }

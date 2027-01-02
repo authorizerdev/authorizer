@@ -200,10 +200,15 @@ func (h *httpProvider) RevokeRefreshTokenHandler() gin.HandlerFunc {
 		}
 		metrics.RecordAuthEvent(metrics.EventTokenRevoke, metrics.StatusSuccess)
 		metadata, _ := json.Marshal(map[string]string{"client_id": resolvedClient.ClientID})
+		// For a service account's token, sub names the service account.
+		actorType := constants.AuditActorTypeUser
+		if loginMethod == constants.AuthRecipeMethodServiceAccount {
+			actorType = constants.AuditActorTypeServiceAccount
+		}
 		h.AuditProvider.LogEvent(audit.Event{
 			Action:       constants.AuditTokenRevokedEvent,
 			ActorID:      userID,
-			ActorType:    constants.AuditActorTypeUser,
+			ActorType:    actorType,
 			ResourceType: constants.AuditResourceTypeToken,
 			ResourceID:   userID,
 			Metadata:     string(metadata),
