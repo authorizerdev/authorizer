@@ -29,7 +29,7 @@ A security and performance release for deployments that use Redis, above all Red
 - **The signing key is read once, not for every token** ([#1025](https://github.com/authorizerdev/authorizer/pull/1025)).
 - **A correct client secret is not checked with bcrypt on every request** ([#1026](https://github.com/authorizerdev/authorizer/pull/1026)). After the first check a server compares it with a keyed hash in its own memory. Wrong secrets still pay the full cost, and a changed secret takes effect at once.
 - **MongoDB no longer warns about duplicate accounts that do not exist** ([#1027](https://github.com/authorizerdev/authorizer/pull/1027)).
-- **A service account can introspect and revoke its own `client_credentials` token** ([#1022](https://github.com/authorizerdev/authorizer/pull/1022), by [@draarivpatel-ui](https://github.com/draarivpatel-ui)). `/oauth/introspect` called a valid token inactive, and `/oauth/revoke` answered 200 but left it working.
+- **A service account can introspect and revoke its own `client_credentials` token** ([#1022](https://github.com/authorizerdev/authorizer/pull/1022), by [@draarivpatel-ui](https://github.com/draarivpatel-ui)). `/oauth/introspect` called a valid token inactive, and `/oauth/revoke` answered 200 but left it working. This is still so for tokens bound to a `resource`.
 
 ### Changed
 
