@@ -223,6 +223,10 @@ func init() {
 		"Most connections each server opens to a SQL database, and how many it keeps open for reuse. "+
 			"Keep the total across all servers below the database's own limit, with room for fine-grained authorization (--fga-store), which opens its own connections. "+
 			"0 means no limit. Ignored by SQLite, libSQL and NoSQL databases")
+	f.StringVar(&rootArgs.config.PasswordHash, "password-hash", crypto.PasswordHashBcrypt,
+		"How new passwords are hashed: bcrypt or argon2id. Existing passwords keep working with either. "+
+			"argon2id needs 64 MiB per password being hashed or checked, for at most GOMAXPROCS at once, which Go sets to 2 or more even in a container limited to one CPU. "+
+			"Switch to it only once every server runs a version with this flag: older ones cannot check its hashes")
 	f.StringVar(&rootArgs.config.CouchBaseBucket, "couchbase-bucket", "", "Bucket for the database")
 	f.StringVar(&rootArgs.config.CouchBaseRamQuota, "couchbase-ram-quota", "", "RAM quota for the database")
 	f.StringVar(&rootArgs.config.CouchBaseScope, "couchbase-scope", "", "Scope for the database")

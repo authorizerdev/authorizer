@@ -213,6 +213,10 @@ type Config struct {
 	// kept open. SQLite, libSQL and the NoSQL databases ignore it.
 	DatabaseMaxConnections int
 
+	// PasswordHash is the algorithm for new password hashes: bcrypt (also if
+	// empty) or argon2id. Existing hashes of either kind keep working.
+	PasswordHash string
+
 	// CouchBase flags
 	// CouchBaseBucket is the bucket for the database
 	// Used only for CouchBase database

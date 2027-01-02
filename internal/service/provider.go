@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"fmt"
+	"sync/atomic"
 
 	"github.com/rs/zerolog"
 
@@ -10,6 +12,7 @@ import (
 	"github.com/authorizerdev/authorizer/internal/authenticators/webauthn"
 	"github.com/authorizerdev/authorizer/internal/authorization/engine"
 	"github.com/authorizerdev/authorizer/internal/config"
+	"github.com/authorizerdev/authorizer/internal/crypto"
 	"github.com/authorizerdev/authorizer/internal/email"
 	"github.com/authorizerdev/authorizer/internal/events"
 	"github.com/authorizerdev/authorizer/internal/graph/model"
@@ -223,6 +226,11 @@ type Provider interface {
 
 // New constructs a new service provider.
 func New(cfg *config.Config, deps *Dependencies) (Provider, error) {
+	switch cfg.PasswordHash {
+	case "", crypto.PasswordHashBcrypt, crypto.PasswordHashArgon2id:
+	default:
+		return nil, fmt.Errorf("--password-hash=%s is not supported: use %s or %s", cfg.PasswordHash, crypto.PasswordHashBcrypt, crypto.PasswordHashArgon2id)
+	}
 	return &provider{
 		Config:       cfg,
 		Dependencies: *deps,
@@ -237,6 +245,10 @@ type provider struct {
 	// `agent` type, which is what enables agent-subject intersection for RFC
 	// 8693 delegated tokens. Keyed on model id — see fga_agent.go.
 	agentSubjects agentSubjectsState
+
+	// argon2idSeen is set once a login meets an Argon2id hash. See
+	// mayHaveArgon2id.
+	argon2idSeen atomic.Bool
 }
 
 // Compile-time check that provider satisfies Provider.
