@@ -174,14 +174,16 @@ func (r *cleanupRetrier) markFailed(row *schemas.MFASession) {
 	r.finish(row)
 }
 
-// finish removes the record of a cleanup that succeeded. A failure is only
-// logged: the cleanup then runs once more.
-func (r *cleanupRetrier) finish(row *schemas.MFASession) {
+// finish removes the record of a cleanup that succeeded, and reports whether it
+// is gone. If not, the cleanup runs once more.
+func (r *cleanupRetrier) finish(row *schemas.MFASession) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), pendingCleanupTimeout)
 	defer cancel()
 	if err := r.storage.DeleteMFASession(ctx, row.ID); err != nil && !storage.IsNotFound(err) {
 		r.log.Warn().Err(err).Str("row_id", row.ID).Msg("failed to remove a finished session cleanup; it will run again")
+		return false
 	}
+	return true
 }
 
 // retry repeats the unfinished cleanups. It stops at the first failure: the
@@ -216,8 +218,13 @@ func (r *cleanupRetrier) retry(ctx context.Context) {
 				r.log.Warn().Err(err).Str("user_id", userID).Msg("failed to end all of a user's sessions; will retry")
 				return
 			}
+			finished := true
 			for _, row := range byUser[userID] {
-				r.finish(row)
+				finished = r.finish(row) && finished
+			}
+			if !finished {
+				// Keep the lease here too: the cleanup will run again.
+				continue
 			}
 			r.log.Info().Str("user_id", userID).Msg("ended a user's sessions after an earlier failure")
 		}

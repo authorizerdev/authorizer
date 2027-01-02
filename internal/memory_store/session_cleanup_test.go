@@ -168,6 +168,11 @@ func (d *signInRaceDB) GetAllMFASessionsByUserID(ctx context.Context, id string)
 	return rows, err
 }
 
+// stuckRowsDB cannot remove rows.
+type stuckRowsDB struct{ storage.Provider }
+
+func (stuckRowsDB) DeleteMFASession(context.Context, string) error { return errDown }
+
 // halfDownStore ends the sessions it can reach and reports that some are left.
 type halfDownStore struct{ Provider }
 
@@ -222,6 +227,17 @@ func TestSessionCleanupSparesNewSessions(t *testing.T) {
 	require.NoError(t, mem.DeleteCache(pendingCleanupLease+"u2"))
 	server(mem, db).retry(ctx)
 	require.False(t, alive("u2"), "it must be finished after that")
+
+	// The sessions are ended, but the record of it cannot be removed.
+	require.ErrorIs(t, server(&flakyStore{Provider: mem, down: true}, db).DeleteAllUserSessions("u3"), ErrRetryScheduled)
+	signIn("u3")
+	server(mem, stuckRowsDB{db}).retry(ctx)
+	require.False(t, alive("u3"))
+	signIn("u3")
+	server(mem, db).retry(ctx)
+	require.True(t, alive("u3"), "the lease must be kept while the record is still there")
+	require.NoError(t, mem.DeleteCache(pendingCleanupLease+"u3"))
+	server(mem, db).retry(ctx)
 	rows, err := db.GetAllMFASessionsByUserID(ctx, pendingCleanupOwner)
 	require.NoError(t, err)
 	require.Empty(t, rows)
