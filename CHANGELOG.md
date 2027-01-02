@@ -32,7 +32,7 @@ A security and performance release for deployments that use Redis, above all Red
 
 ### Changed
 
-- **Each server opens at most 25 connections to a SQL database** ([#1024](https://github.com/authorizerdev/authorizer/pull/1024)). There was no limit before. The new flag `--database-max-connections` changes it, and `0` removes it.
+- **Each server opens at most 25 connections to a SQL database**, except SQLite and libSQL ([#1024](https://github.com/authorizerdev/authorizer/pull/1024)). There was no limit before. The new flag `--database-max-connections` changes it, and `0` removes it.
 - The OpenTelemetry libraries are updated to 1.48.0 ([#1013](https://github.com/authorizerdev/authorizer/pull/1013)).
 
 ### Upgrade notes
@@ -41,8 +41,8 @@ A security and performance release for deployments that use Redis, above all Red
 - **Users completing MFA during the upgrade may need to sign in again.** Upgrade at a quiet time if possible. Users who are already signed in are not affected.
 - **Apps that refresh a token while the user's password is being changed must sign in again.** While a user's sessions are being ended, that user cannot refresh a token, complete MFA or continue through `/authorize`. If a server stops in the middle of it, this lasts up to five minutes.
 - **The protection during password changes takes full effect once every server is upgraded.** Several servers that share a database as their session store, without Redis, can still miss a password change in rare cases. Use Redis when you run more than one server.
-- **Check the database connection limit.** A server that needs more than 25 connections at once now waits for a free one. Keep the number of servers times the limit below what your database allows. Fine-grained permissions (OpenFGA) use connections of their own, which this limit does not count. SQLite and the non-SQL databases are not affected.
-- **Clients should treat 503 and `temporarily_unavailable` as "try again",** and keep their token. During a Redis outage they used to get 400 or 401.
+- **Check the database connection limit.** A server that needs more than 25 connections at once now waits for a free one. Keep the number of servers times the limit below what your database allows. Fine-grained permissions (OpenFGA) use connections of their own, which this limit does not count. SQLite, libSQL and the non-SQL databases are not affected.
+- **Clients should treat 503 and `temporarily_unavailable` as "try again",** and keep their token. During a Redis outage they used to get 400 or 401. GraphQL reports it as `UNAVAILABLE` in `extensions.code`, possibly with HTTP 200, and gRPC as `Unavailable`. If Redis fails in the middle of a token refresh, the refresh token may already be used up, and the user has to sign in again.
 - **After a Redis outage, some users may have to sign in again.** Ending the sessions left from a password change can also end newer ones of that user.
 
 ## [2.5.4] - 2026-12-28
