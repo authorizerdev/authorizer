@@ -1,7 +1,9 @@
 package crypto
 
 import (
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -42,4 +44,22 @@ func TestComparePasswordRefusesMalformedHashes(t *testing.T) {
 	} {
 		require.Error(t, ComparePassword([]byte(hash), []byte("x")), hash)
 	}
+}
+
+// Used blocks must not pile up: a burst of logins would run the server out of
+// memory.
+func TestArgon2idGivesItsMemoryBack(t *testing.T) {
+	heap := func() uint64 {
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		return m.HeapAlloc
+	}
+	runtime.GC()
+	before := heap()
+	var wg sync.WaitGroup
+	for range 2 * cap(argon2idSlots) {
+		wg.Go(func() { _ = ComparePassword(DecoyArgon2idHash, []byte("x")) })
+	}
+	wg.Wait()
+	require.Less(t, heap(), before+argon2idMemoryKiB*1024/2)
 }

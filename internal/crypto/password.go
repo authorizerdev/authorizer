@@ -40,7 +40,14 @@ var argon2idSlots = make(chan struct{}, runtime.GOMAXPROCS(0))
 
 func argon2idKey(password string, salt []byte, iterations, memoryKiB uint32, threads uint8, keyLen uint32) []byte {
 	argon2idSlots <- struct{}{}
-	defer func() { <-argon2idSlots }()
+	defer func() {
+		// Give the memory back before the next one starts. Left to itself, the
+		// garbage collector lets used blocks pile up to twice the live heap,
+		// which got servers with 512 MB killed under load. This costs about a
+		// tenth of the computation.
+		runtime.GC()
+		<-argon2idSlots
+	}()
 	return argon2.IDKey([]byte(password), salt, iterations, memoryKiB, threads, keyLen)
 }
 
