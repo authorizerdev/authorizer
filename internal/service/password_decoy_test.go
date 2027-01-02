@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/bcrypt"
 
+	"github.com/authorizerdev/authorizer/internal/config"
 	"github.com/authorizerdev/authorizer/internal/constants"
 	"github.com/authorizerdev/authorizer/internal/crypto"
 	"github.com/authorizerdev/authorizer/internal/graph/model"
@@ -53,14 +54,14 @@ func TestLoginDecoyCostMatchesPasswordHashCost(t *testing.T) {
 	assert.Equal(t, crypto.PasswordHashCost, cost)
 
 	costs := recordCompareCosts(t)
-	loginPerformDummyPasswordCheck("anything")
+	(&provider{Config: &config.Config{}}).performDecoyLoginCheck("anything")
 	assert.Equal(t, []int{crypto.PasswordHashCost}, *costs)
 }
 
 // Signup's "address already registered" path uses the same decoy.
 func TestSignupDecoyCostMatchesPasswordHashCost(t *testing.T) {
 	costs := recordCompareCosts(t)
-	performDecoyPasswordCheck("timing-equalization")
+	(&provider{Config: &config.Config{}}).performDecoySignupHash()
 	assert.Equal(t, []int{crypto.PasswordHashCost}, *costs)
 }
 

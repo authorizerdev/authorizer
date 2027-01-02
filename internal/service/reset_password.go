@@ -215,7 +215,11 @@ func (p *provider) ResetPassword(ctx context.Context, meta RequestMetadata, para
 			user.Email = nil
 		}
 	}
-	password, _ := crypto.EncryptPassword(params.Password)
+	password, err := crypto.HashPassword(p.PasswordHash, params.Password)
+	if err != nil {
+		log.Debug().Err(err).Msg("Failed to hash password")
+		return nil, nil, err
+	}
 	user.Password = &password
 	signupMethod := user.SignupMethods
 	if !strings.Contains(signupMethod, constants.AuthRecipeMethodBasicAuth) && isTokenVerification {

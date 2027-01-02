@@ -7,8 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"golang.org/x/crypto/bcrypt"
-
 	"github.com/authorizerdev/authorizer/internal/asyncutil"
 	"github.com/authorizerdev/authorizer/internal/audit"
 	"github.com/authorizerdev/authorizer/internal/constants"
@@ -171,7 +169,7 @@ func (p *provider) UpdateProfile(ctx context.Context, meta RequestMetadata, para
 	}
 
 	if isPasswordChanging && user.Password != nil && params.OldPassword != nil {
-		if err = bcrypt.CompareHashAndPassword([]byte(refs.StringValue(user.Password)), []byte(refs.StringValue(params.OldPassword))); err != nil {
+		if err = crypto.ComparePassword([]byte(refs.StringValue(user.Password)), []byte(refs.StringValue(params.OldPassword))); err != nil {
 			log.Debug().Err(err).Msg("Failed to compare hash and old password")
 			return nil, nil, InvalidArgument("incorrect old password")
 		}
@@ -207,7 +205,11 @@ func (p *provider) UpdateProfile(ctx context.Context, meta RequestMetadata, para
 			return nil, nil, InvalidArgument(err.Error())
 		}
 
-		password, _ := crypto.EncryptPassword(refs.StringValue(params.NewPassword))
+		password, err := crypto.HashPassword(p.PasswordHash, refs.StringValue(params.NewPassword))
+		if err != nil {
+			log.Debug().Err(err).Msg("Failed to hash password")
+			return nil, nil, err
+		}
 		user.Password = &password
 		passwordChanged = true
 

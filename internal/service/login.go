@@ -338,14 +338,6 @@ func (p *provider) armMFASession(meta RequestMetadata, side *ResponseSideEffects
 	return mfaSession, nil
 }
 
-// loginPerformDummyPasswordCheck runs a decoy bcrypt comparison whose result is
-// intentionally discarded. Call it on the user-not-found / no-password branches
-// so the request does the same bcrypt work as a real authentication attempt;
-// without it, "no such user" answers measurably faster than "wrong password".
-func loginPerformDummyPasswordCheck(password string) {
-	performDecoyPasswordCheck(password)
-}
-
 // totpEnrollment is a freshly generated (unverified) TOTP enrollment
 // payload, shared by both the mfaGateBlockEnroll (forced) and
 // mfaGateOfferAll (optional) paths of the TOTP MFA branch below.
@@ -423,7 +415,7 @@ func (p *provider) Login(ctx context.Context, meta RequestMetadata, params *mode
 		metrics.RecordAuthEvent(metrics.EventLogin, metrics.StatusFailure)
 		// Equalise response timing with the real bcrypt path so an attacker
 		// cannot distinguish "no such user" from "wrong password" by latency.
-		loginPerformDummyPasswordCheck(params.Password)
+		p.performDecoyLoginCheck(params.Password)
 		return nil, nil, Unauthenticated(loginGenericErrMsg)
 	}
 	// A password change revokes sessions after storing the new hash. Watching
@@ -444,7 +436,7 @@ func (p *provider) Login(ctx context.Context, meta RequestMetadata, params *mode
 		metrics.RecordAuthEvent(metrics.EventLogin, metrics.StatusFailure)
 		metrics.RecordSecurityEvent("account_revoked", "login_attempt")
 		p.auditLoginFailed(meta, user, passwordLoginMethod(isEmailLogin), auditReasonAccountRevoked)
-		loginPerformDummyPasswordCheck(params.Password)
+		p.performDecoyLoginCheck(params.Password)
 		return nil, nil, Unauthenticated(loginGenericErrMsg)
 	}
 	isEmailServiceEnabled := p.Config.IsEmailServiceEnabled
@@ -463,13 +455,13 @@ func (p *provider) Login(ctx context.Context, meta RequestMetadata, params *mode
 	if isEmailLogin {
 		if !strings.Contains(user.SignupMethods, constants.AuthRecipeMethodBasicAuth) {
 			log.Debug().Str("reason", "wrong_signup_method").Msg("login failed")
-			loginPerformDummyPasswordCheck(params.Password)
+			p.performDecoyLoginCheck(params.Password)
 			return nil, nil, Unauthenticated(loginGenericErrMsg)
 		}
 	} else {
 		if !strings.Contains(user.SignupMethods, constants.AuthRecipeMethodMobileBasicAuth) {
 			log.Debug().Str("reason", "wrong_signup_method_phone").Msg("login failed")
-			loginPerformDummyPasswordCheck(params.Password)
+			p.performDecoyLoginCheck(params.Password)
 			return nil, nil, Unauthenticated(loginGenericErrMsg)
 		}
 	}
@@ -498,11 +490,10 @@ func (p *provider) Login(ctx context.Context, meta RequestMetadata, params *mode
 		// A basic_auth user with no stored hash (e.g. a pre-fix Couchbase
 		// record that never persisted one) must fail the same way as a
 		// wrong password, not nil-pointer-dereference.
-		loginPerformDummyPasswordCheck(params.Password)
+		p.performDecoyLoginCheck(params.Password)
 		err = bcrypt.ErrMismatchedHashAndPassword
 	} else {
-		err = compareHashAndPassword([]byte(*user.Password), []byte(params.Password))
-		padPasswordCheck([]byte(*user.Password), params.Password)
+		err = p.checkPassword(*user.Password, params.Password)
 	}
 	if err != nil {
 		log.Debug().Str("reason", "bad_password").Msg("login failed")

@@ -122,7 +122,7 @@ func (p *provider) SignUp(ctx context.Context, meta RequestMetadata, params *mod
 		}
 		if existingUser != nil && (existingUser.EmailVerifiedAt != nil || existingUser.ID != "") {
 			log.Debug().Msg("Email is already signed up.")
-			performDecoyPasswordCheck("timing-equalization")
+			p.performDecoySignupHash()
 			// Timing was already equalised above, but the RESPONSE still
 			// differed — a distinct error for a taken address versus
 			// "check your inbox" for a free one is a plain account-existence
@@ -148,14 +148,18 @@ func (p *provider) SignUp(ctx context.Context, meta RequestMetadata, params *mod
 		}
 		if existingUser != nil && (existingUser.PhoneNumberVerifiedAt != nil || existingUser.ID != "") {
 			log.Debug().Msg("Phone number is already signed up.")
-			performDecoyPasswordCheck("timing-equalization")
+			p.performDecoySignupHash()
 			return nil, nil, InvalidArgument("signup failed. please check your credentials or try a different method")
 		}
 	}
 
 	user := &schemas.User{}
 	user.Roles = strings.Join(inputRoles, ",")
-	password, _ := crypto.EncryptPassword(params.Password)
+	password, err := crypto.HashPassword(p.PasswordHash, params.Password)
+	if err != nil {
+		log.Debug().Err(err).Msg("Failed to hash password")
+		return nil, nil, err
+	}
 	user.Password = &password
 	if email != "" {
 		user.SignupMethods = constants.AuthRecipeMethodBasicAuth
@@ -231,7 +235,7 @@ func (p *provider) SignUp(ctx context.Context, meta RequestMetadata, params *mod
 		now := time.Now().Unix()
 		user.PhoneNumberVerifiedAt = &now
 	}
-	user, err := p.StorageProvider.AddUser(ctx, user)
+	user, err = p.StorageProvider.AddUser(ctx, user)
 	if err != nil {
 		log.Debug().Err(err).Msg("failed to add user")
 		// The pre-checks above cover only the identifier being signed up
