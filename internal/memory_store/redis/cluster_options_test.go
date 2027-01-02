@@ -3,6 +3,7 @@ package redis
 import (
 	"crypto/tls"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -25,4 +26,15 @@ func TestClusterOptionsKeepTLSAndCredentials(t *testing.T) {
 	require.Nil(t, opt.TLSConfig)
 	require.Empty(t, opt.Username)
 	require.Empty(t, opt.Password)
+}
+
+// TestClusterOptionsRecoverFromADeadNode: waiting 60 seconds for a dead node kept
+// requests failing for a minute after its replica had taken over.
+func TestClusterOptionsRecoverFromADeadNode(t *testing.T) {
+	opt, err := clusterOptions([]string{"redis://a.example:6379", "b.example:6379"})
+	require.NoError(t, err)
+	require.LessOrEqual(t, opt.DialTimeout*time.Duration(opt.DialerRetries), 5*time.Second)
+	require.Positive(t, opt.DialerRetries, "0 means the client's default of 5")
+	require.Positive(t, opt.ClusterStateReloadInterval, "0 means the client's default of 60s")
+	require.LessOrEqual(t, opt.ClusterStateReloadInterval, 10*time.Second)
 }

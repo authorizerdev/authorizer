@@ -12,7 +12,16 @@ import (
 )
 
 const (
-	dialTimeout = 60 * time.Second
+	// dialTimeout is the client's own default, and the least AWS advises with TLS.
+	// Requests for a node that is gone wait for it, and hold a pooled connection
+	// that requests for healthy nodes then lack.
+	dialTimeout = 5 * time.Second
+	// startTimeout bounds the connection check at startup.
+	startTimeout = 60 * time.Second
+	// clusterReloadInterval is how often the client asks which node serves which
+	// keys. It does not always ask again after a failed dial, so this bounds how
+	// long it keeps calling a node that Redis has already replaced.
+	clusterReloadInterval = 10 * time.Second
 )
 
 // Dependencies struct for redis provider
@@ -69,6 +78,10 @@ func clusterOptions(nodes []string) (*redis.ClusterOptions, error) {
 		Password:    opt.Password,
 		TLSConfig:   opt.TLSConfig,
 		DialTimeout: dialTimeout,
+		// One attempt: by default a dial that hangs is repeated five times before
+		// the request can move on to the node that took over.
+		DialerRetries:              1,
+		ClusterStateReloadInterval: clusterReloadInterval,
 	}, nil
 }
 
@@ -83,9 +96,9 @@ func NewRedisProvider(cfg *config.Config, deps *Dependencies) (*provider, error)
 		}
 		rdb := redis.NewClusterClient(clusterOpt)
 		ctx := context.Background()
-		// Bounded as a whole: retries across nodes otherwise multiply dialTimeout,
+		// Bounded as a whole: retries across nodes otherwise add up,
 		// and rediss:// against a plaintext cluster hangs until every one expires.
-		pingCtx, cancel := context.WithTimeout(ctx, dialTimeout)
+		pingCtx, cancel := context.WithTimeout(ctx, startTimeout)
 		defer cancel()
 		_, err = rdb.Ping(pingCtx).Result()
 		if err != nil {
