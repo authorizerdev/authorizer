@@ -18,13 +18,18 @@ type Dependencies struct {
 
 // New returns a new memory store provider. Every backend is wrapped in
 // errorBoundary so its errors are marked internal and masked by the transports,
-// and in revocationGuard so RevocationWatch can see revocations.
+// and in revocationGuard so RevocationWatch can see revocations. Redis is also
+// wrapped in cleanupRetrier, as it can fail while the database works.
 func New(cfg *config.Config, deps *Dependencies) (Provider, error) {
 	next, err := newBackend(cfg, deps)
 	if err != nil {
 		return nil, err
 	}
-	return &errorBoundary{next: &revocationGuard{next}}, nil
+	next = &revocationGuard{next}
+	if cfg.RedisURL != "" && deps.StorageProvider != nil {
+		next = &cleanupRetrier{Provider: next, storage: deps.StorageProvider, log: deps.Log, minAge: pendingCleanupAge}
+	}
+	return &errorBoundary{next: next}, nil
 }
 
 func newBackend(cfg *config.Config, deps *Dependencies) (Provider, error) {
@@ -52,7 +57,8 @@ type Provider interface {
 	SetUserSession(userId, key, token string, expiration int64) error
 	// GetUserSession returns the session token for given token
 	GetUserSession(userId, key string) (string, error)
-	// DeleteUserSession deletes the user session
+	// DeleteUserSession deletes the session, access and refresh entries of one
+	// session. An error means that some of them may still be valid.
 	DeleteUserSession(userId, key string) error
 	// ClaimRefreshToken atomically consumes the refresh-token entry for
 	// (userId, nonce) and reports whether THIS call consumed it. It is the

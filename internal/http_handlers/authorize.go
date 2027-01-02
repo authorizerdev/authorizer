@@ -636,10 +636,11 @@ func (h *httpProvider) AuthorizeHandler() gin.HandlerFunc {
 		// login_required error to the client's redirect_uri via the
 		// configured response_mode. Used whenever prompt=none cannot
 		// complete silently (missing session, expired session, etc).
+		promptNoneError, promptNoneDescription := "login_required", "prompt=none was requested but the user is not authenticated"
 		promptNoneLoginRequired := func(reason string) {
-			log.Debug().Str("reason", reason).Msg("prompt=none cannot complete silently — returning login_required")
-			errParams := "error=login_required" +
-				"&error_description=" + url.QueryEscape("prompt=none was requested but the user is not authenticated") +
+			log.Debug().Str("reason", reason).Msg("prompt=none cannot complete silently — returning " + promptNoneError)
+			errParams := "error=" + promptNoneError +
+				"&error_description=" + url.QueryEscape(promptNoneDescription) +
 				"&state=" + url.QueryEscape(state)
 			errRedirectURI := redirectURI
 			switch responseMode {
@@ -659,8 +660,8 @@ func (h *httpProvider) AuthorizeHandler() gin.HandlerFunc {
 			errData := map[string]interface{}{
 				"type": "authorization_response",
 				"response": map[string]interface{}{
-					"error":             "login_required",
-					"error_description": "prompt=none was requested but the user is not authenticated",
+					"error":             promptNoneError,
+					"error_description": promptNoneDescription,
 					"state":             state,
 				},
 			}
@@ -701,6 +702,10 @@ func (h *httpProvider) AuthorizeHandler() gin.HandlerFunc {
 			// session must still return login_required to the client,
 			// not redirect the user-agent to the login UI.
 			if prompt == "none" {
+				if errors.Is(err, token.ErrTemporarilyUnavailable) {
+					// login_required makes the application sign its user out.
+					promptNoneError, promptNoneDescription = "temporarily_unavailable", "the session could not be checked"
+				}
 				promptNoneLoginRequired("session validation failed")
 				return
 			}
@@ -829,6 +834,9 @@ func (h *httpProvider) AuthorizeHandler() gin.HandlerFunc {
 		refuseRevoked := func(err error) {
 			log.Debug().Err(err).Msg("Session is revoked or cannot be checked")
 			if prompt == "none" {
+				if !errors.Is(err, memory_store.ErrRevoked) {
+					promptNoneError, promptNoneDescription = "temporarily_unavailable", "the session could not be checked"
+				}
 				promptNoneLoginRequired("session revoked")
 				return
 			}
@@ -1616,7 +1624,9 @@ func (h *httpProvider) revokeBrowserSession(gc *gin.Context, sessionToken string
 			if sd.LoginMethod != "" {
 				revokeKey = sd.LoginMethod + ":" + sd.Subject
 			}
-			_ = h.MemoryStoreProvider.DeleteUserSession(revokeKey, sd.Nonce)
+			if err := h.MemoryStoreProvider.DeleteUserSession(revokeKey, sd.Nonce); err != nil {
+				h.Log.Error().Err(err).Str("session_key", revokeKey).Msg("failed to end the browser session before signing in again")
+			}
 		}
 	}
 	cookie.DeleteSession(gc, h.Config.AppCookieSecure, cookie.ParseSameSite(h.Config.AppCookieSameSite))

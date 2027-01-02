@@ -12,6 +12,7 @@ import (
 
 	"github.com/authorizerdev/authorizer/internal/audit"
 	"github.com/authorizerdev/authorizer/internal/constants"
+	"github.com/authorizerdev/authorizer/internal/memory_store"
 	"github.com/authorizerdev/authorizer/internal/metrics"
 	"github.com/authorizerdev/authorizer/internal/parsers"
 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
@@ -256,7 +257,11 @@ func (h *httpProvider) handleTokenExchangeGrant(gc *gin.Context, agent *schemas.
 	if onBehalfOfType == constants.AuditActorTypeUser && sessionID != "" {
 		if sessionKey, sessionNonce, ok := token.ParseDelegationSessionID(sessionID); ok {
 			if _, sErr := h.MemoryStoreProvider.GetUserSession(
-				sessionKey, constants.TokenTypeAccessToken+"_"+sessionNonce); sErr != nil {
+				sessionKey, constants.TokenTypeAccessToken+"_"+sessionNonce); sErr != nil && !memory_store.IsNotFound(sErr) {
+				log.Error().Err(sErr).Msg("could not look up the subject's originating session")
+				answerUnavailable(gc)
+				return
+			} else if sErr != nil {
 				log.Debug().Msg("rejected: the subject's originating session is no longer live")
 				// Deliberately the same opaque invalid_grant the invalid-subject_token
 				// path returns, so this is not an oracle for whether a given user is

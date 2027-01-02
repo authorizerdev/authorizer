@@ -156,12 +156,32 @@ func (h *httpProvider) RevokeRefreshTokenHandler() gin.HandlerFunc {
 		if tokenTypeHint == constants.TokenTypeAccessToken {
 			candidates = []string{constants.TokenTypeAccessToken, constants.TokenTypeRefreshToken}
 		}
-		matched := false
+		matched, unknown := false, false
 		for _, tokenType := range candidates {
-			if h.sessionEntryMatches(sessionToken, tokenType+"_"+nonce, tokenValue) {
+			live, err := h.sessionEntryMatches(sessionToken, tokenType+"_"+nonce, tokenValue)
+			if err != nil {
+				unknown = true
+				log.Error().Err(err).Msg("failed to look up the token's session")
+				// The token may be live, so answering 200 here would be false. Its
+				// signature and audience are verified, so try to end it: with Redis
+				// that also schedules a retry. Not for an ID token, which carries the
+				// same nonce but must not end anything.
+				if t, _ := claims["token_type"].(string); t == constants.TokenTypeAccessToken || t == constants.TokenTypeRefreshToken {
+					live = true
+				}
+			}
+			if live {
 				matched = true
 				break
 			}
+		}
+		if !matched && unknown {
+			// RFC 7009 §2.2.1
+			gc.JSON(http.StatusServiceUnavailable, gin.H{
+				"error":             "server_error",
+				"error_description": "The server encountered an unexpected error",
+			})
+			return
 		}
 		if !matched {
 			// RFC 7009 §2.2: Token not found or mismatch - return 200

@@ -21,8 +21,10 @@ import (
 // The embedded nil Provider satisfies the rest of the interface.
 type faultyStorage struct {
 	storage.Provider
-	err   error
-	state *schemas.OAuthState
+	err     error
+	state   *schemas.OAuthState
+	failKey string // if set, only deleting this key fails
+	deleted []string
 }
 
 func (s *faultyStorage) CleanExpiredSessionTokens(context.Context) error { return nil }
@@ -46,6 +48,14 @@ func (s *faultyStorage) DeleteOAuthStateByKey(context.Context, string) (bool, er
 	return s.state != nil, nil
 }
 
+func (s *faultyStorage) DeleteSessionTokenByUserIDAndKey(_ context.Context, _, key string) (bool, error) {
+	if s.failKey != "" && key != s.failKey {
+		s.deleted = append(s.deleted, key)
+		return true, nil
+	}
+	return false, s.err
+}
+
 func newFaultyDBStore(t *testing.T, st *faultyStorage) *provider {
 	t.Helper()
 	log := zerolog.Nop()
@@ -64,6 +74,9 @@ func TestDBStore_OutageIsNotAMiss(t *testing.T) {
 	_, err := p.GetUserSession("u", "k")
 	assert.ErrorIs(t, err, outage)
 	assert.NotErrorIs(t, err, memerr.ErrNotFound)
+
+	// A session that could not be deleted is still valid.
+	assert.ErrorIs(t, p.DeleteUserSession("u", "n"), outage)
 
 	_, err = p.GetMfaSession("u", "k")
 	assert.NotErrorIs(t, err, memerr.ErrNotFound)
@@ -96,4 +109,16 @@ func TestDBStore_ExpiredStateIsAMiss(t *testing.T) {
 	assert.ErrorIs(t, err, memerr.ErrNotFound)
 	_, err = p.GetAndRemoveState("k")
 	assert.ErrorIs(t, err, memerr.ErrNotFound)
+}
+
+// TestDBStore_PartlyFailedSignOutCanBeRetried: signing out again needs the
+// browser session, so it must outlive a token that could not be deleted.
+func TestDBStore_PartlyFailedSignOutCanBeRetried(t *testing.T) {
+	outage := errors.New("connection reset")
+	for _, key := range []string{"access_token_n", "refresh_token_n"} {
+		st := &faultyStorage{err: outage, failKey: key}
+		require.ErrorIs(t, newFaultyDBStore(t, st).DeleteUserSession("u", "n"), outage)
+		assert.Len(t, st.deleted, 1, "the other token must be gone")
+		assert.NotContains(t, st.deleted, "session_token_n")
+	}
 }

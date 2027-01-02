@@ -19,6 +19,9 @@ func RedisClient(p Provider) goredis.Cmdable {
 	if b, ok := p.(*errorBoundary); ok {
 		p = b.next
 	}
+	if r, ok := p.(*cleanupRetrier); ok {
+		p = r.Provider
+	}
 	if g, ok := p.(*revocationGuard); ok {
 		p = g.Provider
 	}

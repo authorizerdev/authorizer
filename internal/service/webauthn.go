@@ -34,6 +34,11 @@ func (p *provider) resolveWebauthnSetupCaller(ctx context.Context, meta RequestM
 		if tokenData.LoginMethod == constants.AuthRecipeMethodServiceAccount {
 			return nil, false, Unauthenticated("unauthorized")
 		}
+		// A passkey signs in as the user, so an agent must never add one. The
+		// transports refuse it already; this holds if one ever forgets.
+		if strings.TrimSpace(tokenData.ActorID) != "" {
+			return nil, false, PermissionDenied("a delegated token may not register a passkey")
+		}
 		user, err := p.StorageProvider.GetUserByID(ctx, tokenData.UserID)
 		if err != nil {
 			return nil, false, err

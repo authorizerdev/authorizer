@@ -1,9 +1,12 @@
 package http_handlers
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+
+	"github.com/authorizerdev/authorizer/internal/token"
 )
 
 // ProtectedResourceMetadataHandler serves OAuth 2.0 Protected Resource Metadata
@@ -135,7 +138,10 @@ func (h *httpProvider) MCPAuthMiddleware() gin.HandlerFunc {
 			return
 		}
 
-		if _, vErr := h.TokenProvider.ValidateMCPAccessToken(c, accessToken, resource); vErr != nil {
+		if _, vErr := h.TokenProvider.ValidateMCPAccessToken(c, accessToken, resource); errors.Is(vErr, token.ErrTemporarilyUnavailable) {
+			answerUnavailable(c)
+			return
+		} else if vErr != nil {
 			// Debug, not warn: a wrong-audience or expired token at this endpoint
 			// is the ordinary steady state of a client that needs to refresh, not
 			// evidence of an attack.

@@ -81,7 +81,9 @@ func (p *provider) AdminLogout(ctx context.Context, meta RequestMetadata) (*mode
 	// already exfiltrated, which is the case logout exists for.
 	if sessionID, err := p.adminSessionID(meta); err == nil && sessionID != "" {
 		if err := p.TokenProvider.RevokeAdminSession(sessionID); err != nil {
-			p.Log.Debug().Err(err).Msg("Failed to revoke admin session")
+			// It may still be valid. The cookie stays, so that the admin can try again.
+			p.Log.Error().Err(err).Msg("Failed to revoke admin session")
+			return nil, nil, Unavailable("could not sign out, please try again")
 		}
 	}
 	side := &ResponseSideEffects{}

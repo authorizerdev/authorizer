@@ -10,6 +10,7 @@ import (
 
 	"github.com/authorizerdev/authorizer/internal/audit"
 	"github.com/authorizerdev/authorizer/internal/constants"
+	"github.com/authorizerdev/authorizer/internal/memory_store"
 	"github.com/authorizerdev/authorizer/internal/metrics"
 	"github.com/authorizerdev/authorizer/internal/parsers"
 	"github.com/authorizerdev/authorizer/internal/storage"
@@ -191,7 +192,11 @@ func (p *provider) validateDelegatedForAudience(gc *gin.Context, accessToken str
 	// (in-process or Redis) while the subject lookup hits the database, so a
 	// token whose delegation has already been revoked is rejected without
 	// spending a DB read.
-	if !p.delegationSessionIsLive(res) {
+	live, err := p.delegationSessionIsLive(res)
+	if err != nil {
+		return res, err
+	}
+	if !live {
 		// The revocation lever firing. Metered because it is the ONLY externally
 		// visible signal that logout / password reset / admin revoke is actually
 		// taking an agent's access down with the user's session — everything else
@@ -287,23 +292,25 @@ func (p *provider) recordDelegatedRejection(gc *gin.Context, claims map[string]i
 // subject that had no session cannot be checked, and something uncheckable must
 // not authenticate at Authorizer's own API — it stays usable at the downstream
 // resource server it was actually bound to, which is where it belongs.
-func (p *provider) delegationSessionIsLive(claims map[string]interface{}) bool {
+func (p *provider) delegationSessionIsLive(claims map[string]interface{}) (bool, error) {
 	if p.dependencies.MemoryStoreProvider == nil {
-		return false
+		return false, nil
 	}
 	sid, _ := claims["sid"].(string)
 	sessionKey, nonce, ok := ParseDelegationSessionID(sid)
 	if !ok {
 		p.dependencies.Log.Debug().
 			Msg("delegated token rejected: no usable sid claim, so the originating session cannot be verified")
-		return false
+		return false, nil
 	}
-	if _, err := p.dependencies.MemoryStoreProvider.GetUserSession(sessionKey, constants.TokenTypeAccessToken+"_"+nonce); err != nil {
+	if _, err := p.dependencies.MemoryStoreProvider.GetUserSession(sessionKey, constants.TokenTypeAccessToken+"_"+nonce); err != nil && !memory_store.IsNotFound(err) {
+		return false, sessionStoreUnavailable(err)
+	} else if err != nil {
 		p.dependencies.Log.Debug().Err(err).Str("session_key", sessionKey).
 			Msg("delegated token rejected: originating session is gone (logout, password reset or admin revoke)")
-		return false
+		return false, nil
 	}
-	return true
+	return true, nil
 }
 
 // sameAudience compares an audience claim with this server's URL, tolerating a
