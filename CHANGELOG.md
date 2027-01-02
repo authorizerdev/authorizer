@@ -15,15 +15,24 @@ A security and performance release for deployments that use Redis, above all Red
 - **Redis Cluster connections use the TLS setting and credentials of `--redis-url`** ([#1018](https://github.com/authorizerdev/authorizer/pull/1018)). With more than one address in the URL, `rediss://`, the username and the password were ignored, so the server connected without encryption and without logging in.
 - **A session refreshed during a password change ends with the others** ([#1020](https://github.com/authorizerdev/authorizer/pull/1020)). Ending a user's sessions takes time, seconds on a large Redis, and a token, code, session or MFA step exchanged meanwhile could yield a new session that stayed active. The exchange is now refused. Sign-ins through social providers, SSO, SAML, passkeys and magic links are not covered.
 - **A made-up MFA cookie no longer makes Redis search every key** ([#1019](https://github.com/authorizerdev/authorizer/pull/1019)). Anyone could trigger that search without signing in. A `*` in the cookie is no longer treated as a wildcard either.
+- **Sessions are still ended if Redis fails during a password change** ([#1023](https://github.com/authorizerdev/authorizer/pull/1023)). They used to stay active, because nothing tried again. They are now recorded in the main database and retried every 30 seconds. This also covers revoked access, SCIM and single sign-out.
+- **An agent cannot skip its scope check while sessions cannot be looked up** ([#1023](https://github.com/authorizerdev/authorizer/pull/1023)). Over gRPC and REST, a delegated token could use methods outside its scope if one lookup failed and the next one worked, and so register a passkey for the user. Affects 2.4.2 and later; GraphQL was not affected.
+- **Signing out no longer reports success when the session is still active** ([#1023](https://github.com/authorizerdev/authorizer/pull/1023)). The answer is now 503.
 
 ### Fixed
 
 - **Logging in no longer scans all of Redis** ([#1016](https://github.com/authorizerdev/authorizer/pull/1016)). Every login with a correct password walked the whole key space. In our tests with 4 million keys, a login went from 5.6 to 10 seconds to about 0.2.
 - **MFA steps that identify the user by cookie alone work on Redis Cluster** ([#1019](https://github.com/authorizerdev/authorizer/pull/1019)). They failed whenever the session was stored on another node than the one searched.
 - **The database session store clears all of a login's pending MFA data at once** ([#1016](https://github.com/authorizerdev/authorizer/pull/1016)). Two of three entries used to stay until they expired.
+- **A short Redis outage no longer signs users out of their apps** ([#1023](https://github.com/authorizerdev/authorizer/pull/1023)). Valid tokens were called invalid or revoked. The answer is now 503 or `temporarily_unavailable`, and access is still refused.
+- **SQL database connections are kept open** ([#1024](https://github.com/authorizerdev/authorizer/pull/1024)). Under load, every server kept reconnecting, which used most of the database's CPU.
+- **The signing key is read once, not for every token** ([#1025](https://github.com/authorizerdev/authorizer/pull/1025)).
+- **A correct client secret is not checked with bcrypt on every request** ([#1026](https://github.com/authorizerdev/authorizer/pull/1026)). After the first check a server compares it with a keyed hash in its own memory. Wrong secrets still pay the full cost, and a changed secret takes effect at once.
+- **MongoDB no longer warns about duplicate accounts that do not exist** ([#1027](https://github.com/authorizerdev/authorizer/pull/1027)).
 
 ### Changed
 
+- **Each server opens at most 25 connections to a SQL database**, except SQLite and libSQL ([#1024](https://github.com/authorizerdev/authorizer/pull/1024)). There was no limit before. The new flag `--database-max-connections` changes it, and `0` removes it.
 - The OpenTelemetry libraries are updated to 1.48.0 ([#1013](https://github.com/authorizerdev/authorizer/pull/1013)).
 
 ### Upgrade notes
@@ -32,6 +41,9 @@ A security and performance release for deployments that use Redis, above all Red
 - **Users completing MFA during the upgrade may need to sign in again.** Upgrade at a quiet time if possible. Users who are already signed in are not affected.
 - **Apps that refresh a token while the user's password is being changed must sign in again.** While a user's sessions are being ended, that user cannot refresh a token, complete MFA or continue through `/authorize`. If a server stops in the middle of it, this lasts up to five minutes.
 - **The protection during password changes takes full effect once every server is upgraded.** Several servers that share a database as their session store, without Redis, can still miss a password change in rare cases. Use Redis when you run more than one server.
+- **Check the database connection limit.** A server that needs more than 25 connections at once now waits for a free one. Keep the number of servers times the limit below what your database allows. Fine-grained permissions (OpenFGA) use connections of their own, which this limit does not count. SQLite, libSQL and the non-SQL databases are not affected.
+- **Clients should treat 503 and `temporarily_unavailable` as "try again",** and keep their token. During a Redis outage they used to get 400 or 401. GraphQL reports it as `UNAVAILABLE` in `extensions.code`, possibly with HTTP 200, and gRPC as `Unavailable`. If Redis fails in the middle of an exchange, the refresh token or authorization code may already be used up. Trying again then gives `invalid_grant`, and the user has to sign in again.
+- **After a Redis outage, some users may have to sign in again.** Ending the sessions left from a password change can also end newer ones of that user.
 
 ## [2.5.4] - 2026-12-28
 
